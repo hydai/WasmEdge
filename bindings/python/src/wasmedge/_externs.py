@@ -276,13 +276,12 @@ class Tag(_Extern):
             return self._type()
 
 
-def resolve_export(store, module, name: str):
+def resolve_export(store, module, key, name: str, access):
     api = _extern_api(store._runtime)
-    key = String.wrap(name.encode("utf-8"))
     for cls in (Memory, Global, Table, Tag):
         handle = api.find[cls.__name__](module, key)
         if handle:
-            return cls._borrow(store, handle, store._operation)
+            return cls._borrow(store, handle, access)
     raise KeyError(name)
 
 

@@ -69,6 +69,36 @@ class RuntimeServiceTests(unittest.TestCase):
             store.unregister("guest")
             self.assertIs(store["old"], guest)
 
+    def test_frame_exports_borrow_data_and_retain_function_references(self):
+        retained = []
+        with Store() as store:
+            host = store.host_module("env")
+
+            @host.function(
+                "add",
+                params=(ValType.I32, ValType.I32),
+                results=(ValType.I32,),
+                with_caller=True,
+            )
+            def add(caller, left, right):
+                exports = caller.exports
+                memory = exports["memory"]
+                self.assertEqual(memory.read(0, 5), b"guest")
+                target = exports["double"]
+                self.assertEqual(target.type.results, (ValType.I32,))
+                retained.append((exports, memory, target))
+                return left + right
+
+            store.register(host)
+            mod = store.instantiate(store.module_from_file(FIXTURES / "host-call.wasm"))
+            self.assertEqual(mod.exports["double"].call_async(9).result(5), 18)
+            exports, memory, target = retained[0]
+            with self.assertRaises(StoreClosedError):
+                _ = len(exports)
+            with self.assertRaises(StoreClosedError):
+                memory.read(0, 1)
+            self.assertEqual(target(3), 6)
+
     def test_wasi_replacement_and_read_only_directory(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryFile() as out:
             with Store() as store:

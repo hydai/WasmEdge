@@ -162,6 +162,8 @@ class Function(_Handle):
 
     @property
     def type(self) -> FuncType:
+        if self._store._in_callback():
+            return self._signature()
         with self._store._operation():
             return self._signature()
 
@@ -190,30 +192,29 @@ def _export_names(api, module):
 
 
 class _Exports(Mapping[str, _Export]):
-    def __init__(self, instance: Instance):
-        self._instance = instance
+    def __init__(self, store, module, access):
+        self._store = store
+        self._module = module
+        self._access = access
 
     def __getitem__(self, name: str) -> _Export:
-        instance = self._instance
-        store = instance._store
-        with store._operation():
-            native = store._api.find_function(instance._handle, _name(name))
+        with self._access():
+            key = _name(name)
+            native = self._store._api.find_function(self._module, key)
             if native:
-                return Function._from_handle(store, native)
-            return _externs.resolve_export(store, instance._handle, name)
+                return Function._from_handle(self._store, native)
+            return _externs.resolve_export(
+                self._store, self._module, key, name, self._access
+            )
 
     def __iter__(self) -> Iterator[str]:
-        instance = self._instance
-        store = instance._store
-        with store._operation():
-            return iter(_export_names(store._api, instance._handle))
+        with self._access():
+            return iter(_export_names(self._store._api, self._module))
 
     def __len__(self) -> int:
-        instance = self._instance
-        store = instance._store
-        with store._operation():
+        with self._access():
             return sum(
-                count(instance._handle) for count, _ in store._api.instance_names
+                count(self._module) for count, _ in self._store._api.instance_names
             )
 
 
@@ -229,7 +230,7 @@ class Instance(_Handle):
     @property
     def exports(self) -> Mapping[str, _Export]:
         with self._store._operation():
-            return _Exports(self)
+            return _Exports(self._store, self._handle, self._store._operation)
 
 
 class WasiInstance(Instance):
@@ -252,7 +253,7 @@ class WasiInstance(Instance):
 
 
 class Caller(_NativeObject):
-    """Access to caller memory for the duration and thread of a host callback."""
+    """Access to the calling module on the thread running the host callback."""
 
     def __init__(self) -> None:
         raise TypeError("a Caller is supplied to a host function")
@@ -280,16 +281,20 @@ class Caller(_NativeObject):
 
     @property
     def module_name(self) -> str | None:
-        """Name of the calling module, or None for a direct host call."""
+        """Native module name, or None when the frame has no associated module."""
         with self._access():
             module = self._store._api.frame_module(self._frame)
             return _text(self._store._api.module_name(module)) if module else None
 
     @property
-    def export_names(self) -> tuple[str, ...]:
+    def exports(self) -> Mapping[str, _Export]:
         with self._access():
             module = self._store._api.frame_module(self._frame)
-            return tuple(_export_names(self._store._api, module)) if module else ()
+            return _Exports(self._store, module, self._access)
+
+    @property
+    def export_names(self) -> tuple[str, ...]:
+        return tuple(self.exports)
 
     def memory(self, index: int = 0) -> _externs.Memory:
         with self._access():
