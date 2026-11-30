@@ -7,16 +7,17 @@ from __future__ import annotations
 
 import ctypes as ct
 import os
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import Lock, get_ident
 from typing import Never, Self, SupportsIndex, TypeVar
 
-from . import _config, _externs
+from . import _config, _externs, _wasi
 from ._bridge import FuncType, ValType, get_bridge
-from ._capi import TERMINATED, String, WasmEdgeError, get_runtime
+from ._capi import TERMINATED, String, WasmEdgeError, get_runtime, new_wasi_nn
 from ._embedding_capi import KINDS, Bytes, embedding_api
+from ._wasi_nn import Model, _Accelerator, _preloads
 
 _ExternType = (
     FuncType
@@ -215,6 +216,16 @@ class Instance(_Handle):
     def exports(self) -> Mapping[str, _Export]:
         with self._store._operation():
             return _Exports(self)
+
+
+class WasiInstance(Instance):
+    """The Preview 1 environment shared by guests in its store."""
+
+    @property
+    def exit_code(self) -> int:
+        """Most recent proc_exit status, initially zero."""
+        with self._store._operation():
+            return self._store._runtime.exit_code(self._handle)
 
 
 class Caller(_NativeObject):
@@ -485,16 +496,75 @@ class Store(_NativeObject):
             module._names = set()
             return module
 
+    def _register_import(self, instance: Instance, name: str) -> None:
+        result = self._api.register_host(
+            self._executor, self._handle, instance._handle, _name(name)
+        )
+        self._runtime.check("register host module", result)
+        self._registered[name] = instance
+
     def register(self, module: HostModule, *, name: str | None = None) -> None:
         with self._operation():
             self._check_owner(module, HostModule)
-            alias = module._name if name is None else name
-            result = self._api.register_host(
-                self._executor, self._handle, module._handle, _name(alias)
-            )
-            self._runtime.check("register host module", result)
+            self._register_import(module, module._name if name is None else name)
             module._registered = True
-            self._registered[alias] = module
+
+    @contextmanager
+    def _new_import(self, name: str) -> Iterator[ExitStack]:
+        with self._operation():
+            if name in self._registered:
+                raise WasmEdgeError(
+                    "register host module", f"{name!r} is already registered"
+                )
+            resources = ExitStack()
+            try:
+                yield resources
+                self._resources.callback(resources.close)
+            except BaseException:
+                self._registered.pop(name, None)
+                resources.close()
+                raise
+
+    def register_wasi(
+        self,
+        *,
+        argv: Sequence[str] = (),
+        env: Mapping[str, str] | None = None,
+        preopens: Mapping[str, _wasi.PathLike] | None = None,
+        stdin: _wasi.Stream = 0,
+        stdout: _wasi.Stream = 1,
+        stderr: _wasi.Stream = 2,
+    ) -> WasiInstance:
+        """Register WASI Preview 1 with explicit argv, environment and directory mappings.
+
+        argv includes the program name. The store retains duplicates of the supplied
+        stream descriptors for the WASI instance's lifetime.
+        """
+        name = "wasi_snapshot_preview1"
+        with self._new_import(name) as resources:
+            args, environ, dirs = _wasi.wasi_parameters(argv, env, preopens)
+            fds = _wasi.duplicate_streams(resources, stdin, stdout, stderr)
+            native = self._runtime.create_wasi(
+                args, len(args), environ, len(environ), dirs, len(dirs), *fds
+            )
+            resources.callback(self._api.module_delete, native)
+            wasi = WasiInstance._from_handle(self, native)
+            _wasi.check_fds(self._runtime, native, dirs, fds)
+            self._register_import(wasi, name)
+            return wasi
+
+    def register_wasi_nn(
+        self, *, models: Sequence[Model] = (), accelerator: _Accelerator = "cpu"
+    ) -> Instance:
+        """Register the packaged GGML module with this store's model aliases."""
+        name = "wasi_ephemeral_nn"
+        with self._new_import(name) as resources:
+            preloads = _preloads(models, accelerator)
+            native = new_wasi_nn(self._runtime, preloads, accelerator == "cuda")
+            resources.callback(self._api.module_delete, native)
+            module = Instance._from_handle(self, native)
+            self._register_import(module, name)
+            return module
 
     def __getitem__(self, name: str) -> Instance:
         with self._operation():

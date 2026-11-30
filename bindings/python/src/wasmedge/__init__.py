@@ -17,6 +17,7 @@ from ._embedding import (
     Store,
     StoreBusyError,
     StoreClosedError,
+    WasiInstance,
     WasmTerminationError,
 )
 from ._externs import (
@@ -30,7 +31,8 @@ from ._externs import (
     Tag,
     TagType,
 )
-from ._runner import Model, RunResult, run_wasi
+from ._runner import RunResult, run_wasi
+from ._wasi_nn import Model
 
 __all__ = [
     "Caller",
@@ -59,6 +61,7 @@ __all__ = [
     "Tag",
     "TagType",
     "ValType",
+    "WasiInstance",
     "WasmEdgeError",
     "WasmTerminationError",
     "run_wasi",

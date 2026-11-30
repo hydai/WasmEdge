@@ -12,6 +12,7 @@ bundled in the platform wheels.
 | Parse, validate, serialize and inspect core modules | `Store.module_from_file`, `module_from_bytes`, `validate`, `Module.serialize`, `imports`, `exports` |
 | Instantiate, register and call | `Store.instantiate`, `Store[name]`, `Instance.exports`, `Function.type`, typed calls with zero, one or multiple results |
 | Define Python imports | `Store.host_module`, `HostModule.function`, `Store.register` with an optional alias, callback-scoped `Caller.memory` |
+| Register WASI and GGUF imports | `Store.register_wasi`, `WasiInstance.exit_code`, `Store.register_wasi_nn` with per-store model aliases |
 | Exchange values | Signed integers, floats, 16-byte `v128`, copying memory access, mutable globals, nullable `funcref` table elements, tag reflection |
 | Configure and measure execution | Frozen `Config`, core `Proposal` overrides, maximum memory pages, cumulative cost limit and immutable `Store.statistics` snapshots |
 
@@ -19,7 +20,8 @@ The [usage examples](README.md) and installed-wheel integration tests
 exercise this surface. Reference-valued function parameters/results,
 indexed reference types, host-created externs beyond functions, general
 plugin registration, AOT compilation and native async are follow-on work.
-Use `run_wasi` for WASI Preview 1 commands and WASI-NN inference.
+Use `run_wasi` to run a command in a fresh VM, or explicitly register
+WASI and WASI-NN alongside application-defined imports in a store.
 
 ## Calling a guest and defining a host import
 
@@ -156,10 +158,12 @@ the adapter once per supported platform in release CI. Avoid a dependency on
 `Python.h` or libpython so the base wheel can retain its `py3-none` platform
 tag. Verify the shared-library dependencies, foreign struct calling conventions
 and calls in an installed wheel on each platform. Include the adapter source
-and matching header provenance for source builds. Keep the general store
-free of automatic WASI-NN registration. An explicit future WASI/NN host
-integration must share the runner's process-wide plugin selection and
-preload coordination.
+and matching header provenance for source builds. WASI and WASI-NN imports are opt-in for a
+general store. The SDK duplicates stream descriptors for the store's lifetime
+and tears down a partially initialized WASI module on registration failure.
+The runner and store both hold the same process lock while selecting the NN
+plugin, setting model preloads, constructing the VM or plugin module, and
+clearing the preload list. Guest execution proceeds outside this lock.
 
 Installed-wheel tests round-trip numeric arguments, vectors and multiple
 results through `ExecutorInvoke` and a host callback on Linux x86_64 and
@@ -206,7 +210,7 @@ runtime release that ships them.
 | --- | --- | --- |
 | Version, strings/bytes, result codes and values | Length-aware names and buffers, scalar and vector conversion, native error details | Runtime version queries and reference-valued function calls |
 | Loader, AST, validator and types | File and in-memory parsing, validation, serialization, immutable descriptors including limits and tag signatures | More detailed reference type descriptors |
-| Executor, store, VM and module instances | Reusable instances, registration and lookup by name, typed calls, VM-based WASI command runner | Explicit WASI host modules in a general store |
+| Executor, store, VM and module instances | Reusable instances, registration and lookup by name, typed calls, explicit WASI Preview 1 and WASI-NN imports, VM-based command runner | Additional host integrations |
 | Host functions and calling frames | Typed Python imports, alias registration, callback-scoped memory | Host-created memories, tables, globals and tags |
 | Externs and instance access | Copying memory I/O and growth, numeric and vector globals, nullable funcref table access and growth, tag reflection | Typed function references and Python-owned externrefs |
 | Configuration, statistics, logging and plugins | Core proposal overrides, maximum memory pages, execution statistics and cumulative cost limits | Logger, plugin discovery, generic plugin modules and remaining engine options |

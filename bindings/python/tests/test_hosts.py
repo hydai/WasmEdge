@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
 import copy
-import ctypes as ct
 import gc
 import traceback
 import unittest
@@ -139,6 +138,8 @@ class HostModuleTests(unittest.TestCase):
                 memory.write(0, b"saved")
                 retained.extend((caller, memory))
                 with self.assertRaises(StoreBusyError):
+                    store.register_wasi()
+                with self.assertRaises(StoreBusyError):
                     store.close()
                 with self.assertRaises(StoreBusyError):
                     double(left)
@@ -161,37 +162,34 @@ class HostModuleTests(unittest.TestCase):
             with self.assertRaises(StoreClosedError):
                 retained[1].read(0, 5)
 
-    def test_native_termination_during_start(self):
-        from wasmedge._capi import String
-
+    def test_guest_combines_python_callback_and_wasi(self):
         with Store() as store:
-            # A native WASI fixture supplies proc_exit to a general embedding store.
-            with store._operation():
-                strings = ct.POINTER(ct.c_char_p)
-                create = store._runtime.declare(
-                    "ModuleInstanceCreateWASI",
-                    ct.c_void_p,
-                    strings,
-                    ct.c_uint32,
-                    strings,
-                    ct.c_uint32,
-                    strings,
-                    ct.c_uint32,
-                )
-                native = store._own(
-                    create(None, 0, None, 0, None, 0), store._api.module_delete, "WASI"
-                )
-                result = store._api.register_host(
-                    store._executor,
-                    store._handle,
-                    native,
-                    String.wrap(b"wasi_snapshot_preview1"),
-                )
-                store._runtime.check("register test WASI module", result)
+            wasi = store.register_wasi()
+            env = store.host_module("env")
+            received = []
+
+            @env.function("status", results=(ValType.I32,))
+            def status():
+                received.append("called")
+                return 42
+
+            store.register(env)
+            guest = store.instantiate(
+                store.module_from_file(FIXTURES / "wasi-host.wasm")
+            )
+            with self.assertRaises(WasmTerminationError):
+                guest.exports["_start"]()
+            self.assertEqual(received, ["called"])
+            self.assertEqual(wasi.exit_code, 42)
+
+    def test_native_termination_during_start(self):
+        with Store() as store:
+            wasi = store.register_wasi()
             command = store.module_from_file(FIXTURES / "terminating-start.wasm")
             with self.assertRaises(WasmTerminationError) as raised:
                 store.instantiate(command, name="command")
             self.assertEqual(raised.exception.code, 1)
+            self.assertEqual(wasi.exit_code, 17)
             with self.assertRaises(KeyError):
                 store["command"]
             replacement = store.host_module("command")

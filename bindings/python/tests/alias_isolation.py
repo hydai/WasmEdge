@@ -1,4 +1,4 @@
-"""Verify that concurrent VMs load their own model under the same alias."""
+"""Verify model alias isolation across command VMs and embedding stores."""
 
 import argparse
 import tempfile
@@ -6,48 +6,56 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
-from wasmedge import Model, WasmEdgeError, run_wasi
+from wasmedge import Model, Store, WasmEdgeError, WasmTerminationError, run_wasi
 
 
 def check_alias_isolation(fixtures: Path) -> None:
     guest = fixtures / "wasmedge-ggml-basic.wasm"
     valid = fixtures / "stories260K.gguf"
 
-    def invoke(weights: Path) -> tuple[str, int]:
+    def invoke(api: str, weights: Path) -> tuple[str, int]:
+        args = ["default", "Once upon a time, "]
+        env = {"n_gpu_layers": "0", "n_predict": "2"}
+        models = [Model(alias="default", path=weights)]
         try:
-            result = run_wasi(
-                guest,
-                args=["default", "Once upon a time, "],
-                env={"n_gpu_layers": "0", "n_predict": "2"},
-                models=[Model(alias="default", path=weights)],
-            )
+            if api == "runner":
+                result = run_wasi(guest, args=args, env=env, models=models)
+                return "exit", result.exit_code
+            with Store() as store:
+                wasi = store.register_wasi(argv=[guest.name, *args], env=env)
+                store.register_wasi_nn(models=models)
+                try:
+                    store.instantiate(store.module_from_file(guest)).exports["_start"]()
+                except WasmTerminationError:
+                    return "exit", wasi.exit_code
+                return "exit", 0
         except WasmEdgeError as exc:
             return "trap", exc.code
-        return "exit", result.exit_code
 
     with tempfile.TemporaryDirectory() as directory:
         invalid = Path(directory) / "invalid.gguf"
         invalid.write_bytes(b"This is not a GGUF model.\n")
-        success = invoke(valid)
-        failure = invoke(invalid)
+        success = invoke("runner", valid)
+        failure = invoke("runner", invalid)
         if success != ("exit", 0) or failure == success:
             raise AssertionError(f"unexpected serial results: {success=}, {failure=}")
 
         barrier = Barrier(2, timeout=30)
 
-        def run_together(weights: Path) -> tuple[str, int]:
+        def run_together(api, weights):
             barrier.wait()
-            return invoke(weights)
+            return invoke(api, weights)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            for paths, expected in [
-                ((valid, invalid), (success, failure)),
-                ((invalid, valid), (failure, success)),
-            ]:
-                results = tuple(executor.map(run_together, paths))
-                if results != expected:
-                    raise AssertionError(f"per-VM model mismatch: {results} != {expected}")
-    print("Both concurrent VMs observed their own model mapping.")
+            for apis in (("runner", "runner"), ("store", "store"), ("runner", "store")):
+                for paths, expected in [
+                    ((valid, invalid), (success, failure)),
+                    ((invalid, valid), (failure, success)),
+                ]:
+                    results = tuple(executor.map(run_together, apis, paths))
+                    if results != expected:
+                        raise AssertionError(f"{apis} model mismatch: {results} != {expected}")
+    print("Concurrent runners and stores observed their own model mappings.")
 
 
 if __name__ == "__main__":

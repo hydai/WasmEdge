@@ -129,6 +129,44 @@ Native errors expose the operation, category and code.
 
 [GGML example guest](https://github.com/second-state/WasmEdge-WASINN-examples/tree/f66cd2bbcef56bb7199432b724febcaddc2b9e93/wasmedge-ggml/basic)
 
+## Use WASI and GGUF in a Store
+
+Register the host modules before instantiating the guest. This lets the same
+guest import WASI, WASI-NN and functions from your own Python host modules.
+
+```python
+from wasmedge import Model, Store, WasmTerminationError
+
+with Store() as store:
+    wasi = store.register_wasi(
+        argv=["app", "default", "Once upon a time, "],
+        env={"n_predict": "8", "n_gpu_layers": "0"},
+    )
+    store.register_wasi_nn(models=[Model("default", "stories260K.gguf")])
+    module = store.module_from_file("wasmedge-ggml-basic.wasm")
+    try:
+        store.instantiate(module).exports["_start"]()
+    except WasmTerminationError:
+        print("Guest exit status", wasi.exit_code)
+```
+
+`register_wasi(argv=...)` accepts the full guest argument list, including the
+program name. With an empty list, WasmEdge 0.18.1 supplies an empty program
+name. Pass `env`, `preopens`, `stdin`, `stdout` and `stderr` as for
+`run_wasi`. The store retains its own copies of the stream descriptors.
+Instances in one store share the WASI environment, including open guest files.
+Use separate stores for independent environments.
+
+An explicit guest `proc_exit` raises `WasmTerminationError` during either
+instantiation or an exported call. `wasi.exit_code` starts at zero and
+retains the most recent `proc_exit` status for that environment. An ordinary
+return leaves that status intact. Guest traps raise `WasmEdgeError`.
+
+`register_wasi_nn` accepts the same `models` and `accelerator` options as
+`run_wasi`. Each store gets its own model aliases. A store can register each
+standard module name once. Look them up as `store["wasi_snapshot_preview1"]`
+and `store["wasi_ephemeral_nn"]`.
+
 ## Build and test the wheels
 
 From `bindings/python` on the target platform, build the wheel from the

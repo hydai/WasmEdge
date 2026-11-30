@@ -52,24 +52,32 @@ def prepare_fixtures(directory, download):
             raise FileNotFoundError(f"{path} is missing. Stage fixtures with --download-only.")
 
 
-def execute(directory, accelerator):
-    from wasmedge import Model, run_wasi
+def execute(directory, accelerator, api):
+    from wasmedge import Model, Store, WasmTerminationError, run_wasi
 
-    result = run_wasi(
-        directory / GUEST,
-        args=["default", PROMPT],
-        models=[Model(alias="default", backend="ggml", path=directory / WEIGHTS)],
-        env={
-            "enable_log": "true",
-            "n_predict": "8",
-            "n_gpu_layers": "0" if accelerator == "cpu" else "99",
-        },
-        accelerator=accelerator,
-    )
-    return result.exit_code
+    guest = directory / GUEST
+    args = ["default", PROMPT]
+    models = [Model(alias="default", path=directory / WEIGHTS)]
+    env = {
+        "enable_log": "true",
+        "n_predict": "8",
+        "n_gpu_layers": "0" if accelerator == "cpu" else "99",
+    }
+    if api == "runner":
+        return run_wasi(guest, args=args, env=env, models=models, accelerator=accelerator).exit_code
+
+    with Store() as store:
+        wasi = store.register_wasi(argv=[guest.name, *args], env=env)
+        store.register_wasi_nn(models=models, accelerator=accelerator)
+        module = store.module_from_file(guest)
+        try:
+            store.instantiate(module).exports["_start"]()
+        except WasmTerminationError:
+            return wasi.exit_code
+        return 0
 
 
-def check_output(stdout, stderr, accelerator):
+def check_output(stdout, stderr, accelerator, api):
     response = re.search(r"^Response:\r?\n([^\r\n]+)", stdout, re.MULTILINE)
     if response is None:
         raise ValueError("guest produced no continuation after the Response header")
@@ -91,7 +99,7 @@ def check_output(stdout, stderr, accelerator):
         if not device or not offload or int(offload[1]) == 0:
             raise ValueError(f"expected a named {accelerator} device and positive GPU layer count")
         evidence = f"{device[1]}, {offload[0]}"
-    print(f"{accelerator}: {evidence}\nGenerated: {generated}")
+    print(f"{api} {accelerator}: {evidence}\nGenerated: {generated}")
 
 
 def main():
@@ -100,29 +108,31 @@ def main():
     parser.add_argument("--accelerator", choices=("cpu", "metal", "cuda"), default="cpu")
     parser.add_argument("--download", action="store_true", help="fetch missing fixtures before inference")
     parser.add_argument("--download-only", action="store_true", help="stage and verify fixtures without inference")
+    parser.add_argument("--api", choices=("runner", "store", "both"), default="both")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
-        return execute(args.fixtures, args.accelerator)
+        return execute(args.fixtures, args.accelerator, args.api)
     prepare_fixtures(args.fixtures, args.download or args.download_only)
     if args.download_only:
         return 0
-    completed = subprocess.run(
-        [sys.executable, "-I", __file__, "--worker", "--fixtures", str(args.fixtures),
-         "--accelerator", args.accelerator],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=180,
-        encoding="utf-8",
-        errors="replace",
-    )
-    try:
-        completed.check_returncode()
-        check_output(completed.stdout, completed.stderr, args.accelerator)
-    except (ValueError, subprocess.CalledProcessError):
-        print(completed.stdout, file=sys.stderr)
-        print(completed.stderr, file=sys.stderr)
-        raise
+    for api in (("runner", "store") if args.api == "both" else (args.api,)):
+        completed = subprocess.run(
+            [sys.executable, "-I", __file__, "--worker", "--fixtures", str(args.fixtures),
+             "--accelerator", args.accelerator, "--api", api],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=180,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            completed.check_returncode()
+            check_output(completed.stdout, completed.stderr, args.accelerator, api)
+        except (ValueError, subprocess.CalledProcessError):
+            print(completed.stdout, file=sys.stderr)
+            print(completed.stderr, file=sys.stderr)
+            raise
     return 0
 
 

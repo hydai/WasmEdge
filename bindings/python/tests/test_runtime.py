@@ -9,8 +9,8 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, mock_open, patch
 
-from wasmedge import Model, WasmEdgeError, run_wasi
-from wasmedge._capi import Runtime, String, new_vm
+from wasmedge import Model, Store, WasmEdgeError, run_wasi
+from wasmedge._capi import Runtime, String, new_vm, new_wasi_nn
 
 
 class RuntimeTests(unittest.TestCase):
@@ -54,6 +54,29 @@ class RuntimeTests(unittest.TestCase):
         runtime.configure_delete.assert_called_once_with(
             runtime.configure_create.return_value
         )
+
+    def test_failed_nn_module_creation_resets_preloads(self):
+        runtime = Mock()
+        runtime.plugin_create_module.return_value = None
+        with self.assertRaises(WasmEdgeError):
+            new_wasi_nn(runtime, [b"alias"], False)
+        calls = runtime.set_preloads.call_args_list
+        self.assertEqual(list(calls[0].args[0]), [b"alias"])
+        self.assertEqual(list(calls[-1].args[0]), [])
+
+    def test_nn_registration_is_explicit_and_preserves_existing_names(self):
+        with Store() as store:
+            name = "wasi_ephemeral_nn"
+            with self.assertRaises(KeyError):
+                store[name]
+            with self.assertRaises(ValueError):
+                store.register_wasi_nn(accelerator="invalid")
+            nn = store.register_wasi_nn()
+            self.assertIs(store[name], nn)
+            self.assertIn("load_by_name", nn.exports)
+            with self.assertRaises(WasmEdgeError):
+                store.register_wasi_nn()
+            self.assertIs(store[name], nn)
 
     def test_linux_plugin_reports_missing_bmi2(self):
         runtime = Runtime.__new__(Runtime)

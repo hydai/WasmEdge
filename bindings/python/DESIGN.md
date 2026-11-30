@@ -16,7 +16,9 @@ aliases. The guest owns the inference protocol and writes its output.
 streaming can reach the process streams directly.
 
 The same distribution supports embedding core Wasm modules, inspecting
-their exports and providing Python host functions. See the
+their exports and providing Python host functions. A store can also register
+Preview 1 and the GGML module explicitly, using the same input validation
+and plugin preload coordination as the command runner. See the
 [embedding design and implementation status](EMBEDDING.md).
 
 ## C API boundary and lifetime

@@ -80,20 +80,9 @@ class Runtime:
         self.vm_create = declare("VMCreate", ptr, ptr, ptr)
         self.vm_delete = declare("VMDelete", None, ptr)
         self.import_module = declare("VMGetImportModuleContext", ptr, ptr, ct.c_int)
-        self.init_wasi = declare(
-            "ModuleInstanceInitWASIWithFds",
-            None,
-            ptr,
-            strings,
-            u32,
-            strings,
-            u32,
-            strings,
-            u32,
-            i32,
-            i32,
-            i32,
-        )
+        wasi_args = (strings, u32, strings, u32, strings, u32, i32, i32, i32)
+        self.create_wasi = declare("ModuleInstanceCreateWASIWithFds", ptr, *wasi_args)
+        self.init_wasi = declare("ModuleInstanceInitWASIWithFds", None, ptr, *wasi_args)
         self.native_fd = declare(
             "ModuleInstanceWASIGetNativeHandler", u32, ptr, i32, ct.POINTER(ct.c_uint64)
         )
@@ -120,6 +109,7 @@ class Runtime:
         self.describe = declare("ResultGetMessage", string, Result)
         self.plugin_load = declare("PluginLoadFromPath", None, string)
         self.plugin_find = declare("PluginFind", ptr, String)
+        self.plugin_create_module = declare("PluginCreateModule", ptr, ptr, String)
         self.set_preloads = declare("PluginInitWASINN", None, strings, u32)
 
     def declare(self, name, restype, *argtypes):
@@ -226,25 +216,41 @@ def get_runtime() -> Runtime:
         return _runtime
 
 
-def new_vm(runtime: Runtime, preloads, use_nn: bool, cuda: bool) -> int:
+@contextmanager
+def _plugin_preloads(runtime: Runtime, preloads, use_nn: bool, cuda: bool):
     with _creation_lock:
         if use_nn:
             runtime.select_plugin(cuda)
+        if runtime.plugin is None:
+            yield
+            return
+        try:
+            runtime.set_preloads(preloads, len(preloads))
+            yield
+        finally:
+            runtime.set_preloads((ct.c_char_p * 0)(), 0)
+
+
+def new_vm(runtime: Runtime, preloads, use_nn: bool, cuda: bool) -> int:
+    with _plugin_preloads(runtime, preloads, use_nn, cuda):
         conf = runtime.configure_create()
         if not conf:
             raise WasmEdgeError("create configuration", "native allocation failed")
         try:
             runtime.enable_host(conf, WASI_HOST_REGISTRATION)
-            if runtime.plugin is None:
-                vm = runtime.vm_create(conf, None)
-            else:
-                runtime.set_preloads(preloads, len(preloads))
-                try:
-                    vm = runtime.vm_create(conf, None)
-                finally:
-                    runtime.set_preloads((ct.c_char_p * 0)(), 0)
+            vm = runtime.vm_create(conf, None)
         finally:
             runtime.configure_delete(conf)
         if not vm:
             raise WasmEdgeError("create VM", "native allocation failed")
         return vm
+
+
+def new_wasi_nn(runtime: Runtime, preloads, cuda: bool) -> int:
+    with _plugin_preloads(runtime, preloads, True, cuda):
+        name = String.wrap(b"wasi_nn")
+        plugin = runtime.plugin_find(name)
+        module = runtime.plugin_create_module(plugin, name)
+        if not module:
+            raise WasmEdgeError("create WASI-NN module", "plugin module unavailable")
+        return module
