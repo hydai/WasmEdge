@@ -3,6 +3,8 @@
 import hashlib
 import os
 import platform
+import re
+import shlex
 import shutil
 import subprocess
 import tarfile
@@ -65,15 +67,57 @@ def get_archive(cache, asset):
     return destination
 
 
-def extract(cache, asset, name, destination):
+def extract(cache, asset, name, destination, *, include_dir=None):
     with tarfile.open(get_archive(cache, asset), "r|gz") as archive:
         for member in archive:
-            if member.name == name and member.isfile():
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with archive.extractfile(member) as source, destination.open("wb") as output:
-                    shutil.copyfileobj(source, output)
+            if not member.isfile():
+                continue
+            path = Path(member.name)
+            if member.name == name:
+                target = destination
+            elif (
+                include_dir is not None
+                and path.parent == Path("include/wasmedge")
+                and path.suffix in {".h", ".inc"}
+            ):
+                target = include_dir / "wasmedge" / path.name
+            else:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.extractfile(member) as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output)
+            if include_dir is None:
                 return
-    raise ValueError(f"{name} missing from verified archive {asset[0]}")
+    if not destination.exists():
+        raise ValueError(f"{name} missing from verified archive {asset[0]}")
+
+
+def build_adapter(root, include_dir, core, darwin):
+    compiler = shlex.split(os.environ.get("CC") or "cc")
+    suffix = ".dylib" if darwin else ".so"
+    adapter = core.with_name("libwasmedge_python_adapter" + suffix)
+    if darwin:
+        flags = [
+            "-dynamiclib", "-arch", "arm64", "-mmacosx-version-min=15.0",
+            f"-Wl,-install_name,@rpath/{adapter.name}", "-Wl,-rpath,@loader_path",
+        ]
+    else:
+        flags = ["-shared", "-march=x86-64", "-Wl,-z,defs", "-Wl,-rpath,$ORIGIN"]
+    subprocess.run(
+        [
+            *compiler, "-std=c11", "-O2", "-fPIC", *flags, "-I", str(include_dir),
+            str(root / "native/adapter.c"), str(core), "-o", str(adapter),
+        ],
+        check=True,
+    )
+    if not darwin:
+        versions = subprocess.check_output(
+            ["readelf", "--version-info", "--wide", str(adapter)], text=True,
+        )
+        for major, minor in re.findall(r"\bGLIBC_(\d+)\.(\d+)", versions):
+            if (int(major), int(minor)) > (2, 31):
+                raise ValueError(f"The adapter requires glibc {major}.{minor}; wheel targets 2.31")
+    return adapter
 
 
 class NativeWheelHook(BuildHookInterface):
@@ -90,12 +134,13 @@ class NativeWheelHook(BuildHookInterface):
         self.staging = tempfile.TemporaryDirectory(prefix="wasmedge-wheel-")
         native = Path(self.staging.name)
         cache = Path(os.environ.get("WASMEDGE_RELEASE_CACHE", native / "downloads"))
+        headers = native / "include"
         package = "wasmedge_ggml_cuda" if cuda else "wasmedge"
         if host[0] == "Darwin":
             plugin_name = "libwasmedgePluginWasiNN.dylib"
             plugin = native / "plugin" / plugin_name
             core = native / "lib/libwasmedge.0.dylib"
-            extract(cache, MAC_CORE, "lib/libwasmedge.0.1.1.dylib", core)
+            extract(cache, MAC_CORE, "lib/libwasmedge.0.1.1.dylib", core, include_dir=headers)
             extract(cache, MAC_PLUGIN, plugin_name, plugin)
             subprocess.run(
                 [
@@ -116,7 +161,7 @@ class NativeWheelHook(BuildHookInterface):
                 rpath = "$ORIGIN/../../../nvidia/cuda_runtime/lib:$ORIGIN/../../../nvidia/cublas/lib"
             else:
                 core = native / "lib/libwasmedge.so.0"
-                extract(cache, LINUX_CORE, "lib64/libwasmedge.so.0.1.1", core)
+                extract(cache, LINUX_CORE, "lib64/libwasmedge.so.0.1.1", core, include_dir=headers)
                 rpath = "$ORIGIN/../lib"
             subprocess.run(["patchelf", "--set-rpath", rpath, str(plugin)], check=True)
 
@@ -124,6 +169,8 @@ class NativeWheelHook(BuildHookInterface):
         include[str(plugin)] = f"{package}/_native/plugin/{plugin.name}"
         if not cuda:
             include[str(core)] = f"{package}/_native/lib/{core.name}"
+            adapter = build_adapter(Path(self.root), headers, core, host[0] == "Darwin")
+            include[str(adapter)] = f"{package}/_native/lib/{adapter.name}"
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{tag}"
 

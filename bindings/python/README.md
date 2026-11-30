@@ -1,8 +1,9 @@
-# WasmEdge Python WASI SDK
+# WasmEdge Python SDK
 
-Run a WASI Preview 1 application in a Python process. The platform wheel
-includes WasmEdge 0.18.1 and its GGML backend for GGUF models. Supply a
-compiled guest application and its model weights as local files.
+Use the same platform wheel to run a WASI Preview 1 command, execute a GGUF
+model through WASI-NN, or embed a core WebAssembly module in a Python
+application. The wheel includes WasmEdge 0.18.1, the embedding adapter and
+the GGML backend. Applications supply their compiled guests and model files.
 
 ## Install from the wheelhouse
 
@@ -23,6 +24,69 @@ wheels and their dependencies in the wheelhouse and add `--no-index`.
 ```sh
 python -m pip install --only-binary=:all: --find-links ./dist 'wasmedge-wasi[cuda]==0.18.1'
 ```
+
+## Embed a core Wasm module
+
+A store owns parsed modules and their instances. For a guest that exports
+`fib(i32) -> i32`, keep the function and call it as often as needed.
+
+```python
+from wasmedge import Store
+
+with Store() as store:
+    module = store.module_from_file("fib.wasm")
+    fib = store.instantiate(module).exports["fib"]
+    assert fib(10) == 55
+```
+
+A module can also come from bytes. Use `module.imports` and `module.exports`
+to inspect its Wasm interface, and `module.serialize()` to get Wasm bytes.
+Each call to `store.instantiate(module)` creates independent guest state.
+A named instance, created with `name="math"`, can satisfy imports in later
+modules and is available as `store["math"]`.
+
+A guest that imports `env.add` can call a Python function. This example uses
+the `host-call.wasm` guest from the SDK's test fixtures.
+
+```python
+from wasmedge import Store, ValType
+
+with Store() as store:
+    env = store.host_module("env")
+
+    @env.function("add", params=(ValType.I32, ValType.I32), results=(ValType.I32,))
+    def add(left: int, right: int) -> int:
+        return left + right
+
+    store.register(env)
+    module = store.module_from_file("host-call.wasm")
+    assert store.instantiate(module).exports["double"](21) == 42
+```
+
+- Function arguments and results support signed `i32` and `i64`, `f32`,
+  `f64` and 16-byte `v128` values. Calls return `None`, one value, or a
+  tuple in Wasm result order. Python callback exceptions propagate to the
+  initiating call, including when the guest calls the import during startup.
+- Exported memories provide copying `read(offset, length)` and
+  `write(offset, data)`, a `size` in 64 KiB pages and `grow(pages)` returning
+  the previous size. Use `with_caller=True` on a host function to receive a
+  `Caller` as its first argument. Its `caller.memory()` is usable on the
+  callback thread until the callback returns.
+- Read or update a global through `global_export.value`. A nullable
+  `funcref` table accepts functions from the same store and `None`. Exports
+  and import/export descriptors expose immutable type information, including
+  limits and tag signatures.
+- `Config` accepts core proposal overrides, a maximum memory page count,
+  instruction/time/cost measurements and a cumulative cost limit. For
+  example, use `Store(Config(count_instructions=True))` and read
+  `store.statistics.instruction_count` after invocation. By default,
+  `store.statistics` is `None`.
+- Closing a store invalidates its exports. One operation can run at a time
+  on each store. Overlapping calls, reentry and closing a busy store raise
+  `StoreBusyError`. Independent stores can run concurrently.
+
+The three core embedding milestones and the remaining C API families are
+described in the [embedding design](EMBEDDING.md).
 
 ## Run a GGUF model
 
@@ -70,7 +134,9 @@ Native errors expose the operation, category and code.
 From `bindings/python` on the target platform, build the wheel from the
 verified WasmEdge release archives. Set `WASMEDGE_RELEASE_CACHE` to reuse
 downloaded archives. On macOS, wheel builders need the Apple command line
-tools to relocate and sign the plugin.
+tools to relocate and sign the plugin. Wheel builders also need a C11 compiler;
+Linux builders use `readelf` to check the adapter's glibc requirements.
+Installing a platform wheel uses the prebuilt adapter.
 
 ```sh
 python -m pip wheel --no-deps -w dist .

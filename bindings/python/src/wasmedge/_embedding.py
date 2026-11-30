@@ -1,0 +1,501 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The WasmEdge Authors
+
+"""Typed, synchronous embedding of core WebAssembly modules."""
+
+from __future__ import annotations
+
+import ctypes as ct
+import os
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from threading import Lock, get_ident
+from typing import Never, Self, SupportsIndex, TypeVar
+
+from . import _config, _externs
+from ._bridge import FuncType, ValType, get_bridge
+from ._capi import TERMINATED, String, WasmEdgeError, get_runtime
+from ._embedding_capi import KINDS, Bytes, embedding_api
+
+_ExternType = (
+    FuncType
+    | _externs.MemoryType
+    | _externs.TableType
+    | _externs.GlobalType
+    | _externs.TagType
+)
+_Scalar = int | float | bytes
+_Buffer = bytes | bytearray | memoryview
+_Callback = TypeVar("_Callback", bound=Callable[..., object])
+
+
+class StoreClosedError(WasmEdgeError):
+    """An operation used an expired store or callback frame."""
+
+
+class StoreBusyError(WasmEdgeError):
+    """Another native operation is in progress on this store."""
+
+
+class WasmTerminationError(WasmEdgeError):
+    """Execution terminated before it could produce an embedding result."""
+
+
+def _name(value: str) -> String:
+    if not isinstance(value, str):
+        raise TypeError("a WebAssembly name must be a string")
+    encoded = value.encode("utf-8")
+    if len(encoded) > 0xFFFFFFFF:
+        raise OverflowError("WebAssembly name exceeds uint32 length")
+    return String.wrap(encoded)
+
+
+def _text(value: String) -> str:
+    return ct.string_at(value.buf, value.length).decode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class ImportType:
+    module: str
+    name: str
+    kind: str
+    type: _ExternType
+
+
+@dataclass(frozen=True, slots=True)
+class ExportType:
+    name: str
+    kind: str
+    type: _ExternType
+
+
+class _NativeObject:
+    def __copy__(self) -> Never:
+        raise TypeError(f"{type(self).__name__} cannot be copied")
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Never:
+        return self.__copy__()
+
+
+class _Handle(_NativeObject):
+    _store: Store
+    _handle: int | ct.c_void_p
+
+    def __init__(self) -> None:
+        raise TypeError(f"create {type(self).__name__} through its owning store")
+
+    @classmethod
+    def _from_handle(cls, store: Store, handle: int | ct.c_void_p) -> Self:
+        if not handle:
+            raise WasmEdgeError("create " + cls.__name__, "native handle is missing")
+        obj = object.__new__(cls)
+        obj._store = store
+        obj._handle = handle
+        return obj
+
+
+class Module(_Handle):
+    """A parsed module retained by its store and available for repeated instantiation."""
+
+    _validated = False
+
+    def _describe(self, role):
+        store = self._store
+        with store._operation():
+            store._validate(self)
+            count, listing, get_name, get_kind, getters = store._api.module_descriptors[
+                role
+            ]
+            descriptors = (ct.c_void_p * count(self._handle))()
+            listing(self._handle, descriptors, len(descriptors))
+            result = []
+            for item in descriptors:
+                kind = KINDS[get_kind(item)]
+                handle = getters[kind](self._handle, item)
+                if not handle:
+                    raise WasmEdgeError("reflect " + kind, "native type is unavailable")
+                if kind == "function":
+                    value_type = store._bridge.signature(handle)
+                else:
+                    value_type = _externs.describe_type(store, kind, handle)
+                name = _text(get_name(item))
+                if role == "Import":
+                    module = _text(store._api.import_module_name(item))
+                    result.append(ImportType(module, name, kind, value_type))
+                else:
+                    result.append(ExportType(name, kind, value_type))
+            return tuple(result)
+
+    @property
+    def imports(self) -> tuple[ImportType, ...]:
+        return self._describe("Import")
+
+    @property
+    def exports(self) -> tuple[ExportType, ...]:
+        return self._describe("Export")
+
+    def serialize(self) -> bytes:
+        store = self._store
+        with store._operation():
+            output = Bytes()
+            try:
+                result = store._api.serialize(
+                    store._loader, self._handle, ct.byref(output)
+                )
+                store._runtime.check("serialize module", result)
+                return ct.string_at(output.buf, output.length)
+            finally:
+                store._api.bytes_delete(output)
+
+
+class Function(_Handle):
+    """A typed callable backed by the owning instance."""
+
+    def _signature(self):
+        return self._store._bridge.signature(
+            self._store._api.function_type(self._handle)
+        )
+
+    @property
+    def type(self) -> FuncType:
+        with self._store._operation():
+            return self._signature()
+
+    def __call__(
+        self, *args: SupportsIndex | float | _Buffer
+    ) -> _Scalar | tuple[_Scalar, ...] | None:
+        store = self._store
+        with store._operation():
+            return store._bridge.invoke(
+                store._executor, self._handle, self._signature(), args
+            )
+
+
+_Export = Function | _externs.Memory | _externs.Global | _externs.Table | _externs.Tag
+
+
+class _Exports(Mapping[str, _Export]):
+    def __init__(self, instance: Instance):
+        self._instance = instance
+
+    def __getitem__(self, name: str) -> _Export:
+        instance = self._instance
+        store = instance._store
+        with store._operation():
+            native = store._api.find_function(instance._handle, _name(name))
+            if native:
+                return Function._from_handle(store, native)
+            return _externs.resolve_export(store, instance._handle, name)
+
+    def __iter__(self) -> Iterator[str]:
+        instance = self._instance
+        store = instance._store
+        with store._operation():
+            result = []
+            for count, listing in store._api.instance_names:
+                names = (String * count(instance._handle))()
+                listing(instance._handle, names, len(names))
+                result.extend(_text(name) for name in names)
+            return iter(result)
+
+    def __len__(self) -> int:
+        instance = self._instance
+        store = instance._store
+        with store._operation():
+            return sum(
+                count(instance._handle) for count, _ in store._api.instance_names
+            )
+
+
+class Instance(_Handle):
+    """An independent core module instance with a lazy mapping of its exports."""
+
+    @property
+    def exports(self) -> Mapping[str, _Export]:
+        with self._store._operation():
+            return _Exports(self)
+
+
+class Caller(_NativeObject):
+    """Access to caller memory for the duration and thread of a host callback."""
+
+    def __init__(self) -> None:
+        raise TypeError("a Caller is supplied to a host function")
+
+    @classmethod
+    def _for_callback(cls, store, frame):
+        caller = object.__new__(cls)
+        caller._store = store
+        caller._frame = frame
+        caller._thread = get_ident()
+        return caller
+
+    @contextmanager
+    def _access(self):
+        if not self._frame:
+            raise StoreClosedError("access caller", "the host callback has returned")
+        if get_ident() != self._thread:
+            raise StoreBusyError("access caller", "caller belongs to another thread")
+        yield
+
+    def memory(self, index: int = 0) -> _externs.Memory:
+        with self._access():
+            return _externs.caller_memory(self._store, self._frame, index, self._access)
+
+
+class HostModule(Instance):
+    """A collection of Python host functions exported under Wasm names."""
+
+    _registered = False
+
+    def function(
+        self,
+        name: str,
+        *,
+        params: Iterable[ValType] = (),
+        results: Iterable[ValType] = (),
+        with_caller: bool = False,
+    ) -> Callable[[_Callback], _Callback]:
+        """Register a typed Python callable and return the original callable."""
+        encoded = _name(name)
+        signature = FuncType(tuple(params), tuple(results))
+        store = self._store
+
+        def decorate(callback: _Callback) -> _Callback:
+            if not callable(callback):
+                raise TypeError("a host function must be callable")
+
+            def dispatch(frame, args):
+                if not with_caller:
+                    return callback(*args)
+                caller = Caller._for_callback(store, frame)
+                try:
+                    return callback(caller, *args)
+                finally:
+                    caller._frame = None
+
+            with store._operation():
+                if self._registered:
+                    raise WasmEdgeError(
+                        "add host function", "host module is already registered"
+                    )
+                if name in self._names:
+                    raise ValueError(f"duplicate host function {name!r}")
+                native, keepalive = store._bridge.host_function(
+                    signature, dispatch, store._save_exception
+                )
+                try:
+                    store._runtime.check(
+                        "add host function",
+                        store._api.add_function(self._handle, encoded, native),
+                    )
+                except BaseException:
+                    store._api.function_delete(native)
+                    raise
+                store._callbacks.append(keepalive)
+                self._names.add(name)
+            return callback
+
+        return decorate
+
+
+class Store(_NativeObject):
+    """Own a collection of core Wasm modules, instances and host callbacks."""
+
+    def __init__(self, config: _config.Config | None = None) -> None:
+        if config is None:
+            config = _config.Config()
+        if not isinstance(config, _config.Config):
+            raise TypeError("config must be a Config")
+        self._lock = Lock()
+        self._closed = False
+        self._busy = False
+        self._callback_exception = None
+        self._callbacks = []
+        self._registered = {}
+        self._resources = ExitStack()
+        self._runtime = get_runtime()
+        self._api = embedding_api(self._runtime)
+        self._bridge = get_bridge(self._runtime)
+        self._config = config
+        try:
+            conf, self._statistics = self._resources.enter_context(
+                config._native(self._runtime)
+            )
+            self._handle = self._own(
+                self._api.store_create(), self._api.store_delete, "store"
+            )
+            self._loader = self._own(
+                self._runtime.loader_create(conf), self._runtime.loader_delete, "loader"
+            )
+            self._validator = self._own(
+                self._api.validator_create(conf),
+                self._api.validator_delete,
+                "validator",
+            )
+            self._executor = self._own(
+                self._api.executor_create(conf, self._statistics),
+                self._api.executor_delete,
+                "executor",
+            )
+            config._apply_cost_limit(self._runtime, self._statistics)
+        except BaseException:
+            self.close()
+            raise
+
+    def _own(self, native, delete, kind):
+        if not native:
+            raise WasmEdgeError("create " + kind, "native allocation failed")
+        self._resources.callback(delete, native)
+        return native
+
+    @property
+    def config(self) -> _config.Config:
+        return self._config
+
+    @property
+    def statistics(self) -> _config.Statistics | None:
+        with self._operation():
+            return _config.snapshot(self._runtime, self._statistics, self._config)
+
+    def _save_exception(self, error):
+        with self._lock:
+            if self._callback_exception is None:
+                self._callback_exception = error
+
+    @contextmanager
+    def _operation(self):
+        with self._lock:
+            if self._closed:
+                raise StoreClosedError("access store", "store is closed")
+            if self._busy:
+                raise StoreBusyError("access store", "another operation is active")
+            self._busy = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                error = self._callback_exception
+                self._callback_exception = None
+                self._busy = False
+            if error is not None:
+                raise error from None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._busy:
+                raise StoreBusyError("close store", "another operation is active")
+            if self._closed:
+                return
+            self._closed = True
+        self._resources.close()
+        self._registered.clear()
+        self._callbacks.clear()
+
+    def __enter__(self) -> Self:
+        with self._operation():
+            return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        if hasattr(self, "_resources"):
+            self.close()
+
+    def _check_owner(self, value, cls):
+        if not isinstance(value, cls):
+            raise TypeError(f"expected {cls.__name__}")
+        if value._store is not self:
+            raise ValueError(f"{cls.__name__} belongs to a different store")
+
+    def module_from_file(
+        self, path: str | bytes | os.PathLike[str] | os.PathLike[bytes]
+    ) -> Module:
+        with self._operation():
+            filename = os.fsencode(path)
+            if b"\0" in filename:
+                raise ValueError("module path cannot contain a NUL byte")
+            return self._parse(self._runtime.parse_file, filename)
+
+    def module_from_bytes(self, data: _Buffer) -> Module:
+        with self._operation():
+            with memoryview(data) as view:
+                if view.nbytes > 0xFFFFFFFF:
+                    raise OverflowError("WebAssembly buffer exceeds uint32 length")
+                storage = view.tobytes()
+            native = Bytes(
+                len(storage), ct.cast(ct.c_char_p(storage), ct.POINTER(ct.c_uint8))
+            )
+            return self._parse(self._api.parse_bytes, native)
+
+    def _parse(self, parse, source):
+        ast = ct.c_void_p()
+        result = parse(self._loader, ct.byref(ast), source)
+        self._runtime.check("parse module", result)
+        self._own(ast, self._runtime.ast_delete, "module")
+        return Module._from_handle(self, ast)
+
+    def _validate(self, module):
+        self._check_owner(module, Module)
+        if not module._validated:
+            self._runtime.check(
+                "validate module", self._api.validate(self._validator, module._handle)
+            )
+            module._validated = True
+
+    def validate(self, module: Module) -> None:
+        with self._operation():
+            self._validate(module)
+
+    def instantiate(self, module: Module, *, name: str | None = None) -> Instance:
+        with self._operation():
+            self._validate(module)
+            native = ct.c_void_p()
+            args = (self._executor, ct.byref(native), self._handle, module._handle)
+            if name is None:
+                result = self._api.instantiate(*args)
+            else:
+                result = self._api.register(*args, _name(name))
+            if result.code == TERMINATED:
+                self._api.module_delete(native)
+                raise WasmTerminationError(
+                    "instantiate",
+                    "Wasm start section terminated",
+                    code=TERMINATED,
+                    category=0,
+                )
+            self._runtime.check("instantiate", result)
+            self._own(native, self._api.module_delete, "instance")
+            instance = Instance._from_handle(self, native)
+            if name is not None:
+                self._registered[name] = instance
+            return instance
+
+    def host_module(self, name: str) -> HostModule:
+        with self._operation():
+            native = self._own(
+                self._api.module_create(_name(name)),
+                self._api.module_delete,
+                "host module",
+            )
+            module = HostModule._from_handle(self, native)
+            module._name = name
+            module._names = set()
+            return module
+
+    def register(self, module: HostModule, *, name: str | None = None) -> None:
+        with self._operation():
+            self._check_owner(module, HostModule)
+            alias = module._name if name is None else name
+            result = self._api.register_host(
+                self._executor, self._handle, module._handle, _name(alias)
+            )
+            self._runtime.check("register host module", result)
+            module._registered = True
+            self._registered[alias] = module
+
+    def __getitem__(self, name: str) -> Instance:
+        with self._operation():
+            return self._registered[name]

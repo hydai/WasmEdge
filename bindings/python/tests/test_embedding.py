@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The WasmEdge Authors
+
+import gc
+import unittest
+from pathlib import Path
+
+from wasmedge import (
+    Config,
+    FuncType,
+    GlobalType,
+    Limits,
+    MemoryType,
+    Proposal,
+    Store,
+    StoreClosedError,
+    TableType,
+    TagType,
+    ValType,
+    WasmEdgeError,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+GUEST = FIXTURES / "embedding.wasm"
+FIB = FuncType((ValType.I32,), (ValType.I32,))
+
+
+class EmbeddingTests(unittest.TestCase):
+    def test_module_and_independent_instances(self):
+        with Store() as store:
+            module = store.module_from_file(GUEST)
+            store.validate(module)
+            loaded = store.module_from_bytes(bytearray(module.serialize()))
+            self.assertEqual(module.imports, ())
+            descriptors = {item.name: item.type for item in module.exports}
+            self.assertEqual(module.exports, loaded.exports)
+            self.assertEqual(descriptors["fib"], FIB)
+            self.assertEqual(
+                descriptors["memory"], MemoryType(Limits(1, 3, False, False))
+            )
+            self.assertEqual(descriptors["counter"], GlobalType(ValType.I32, True))
+            self.assertEqual(
+                descriptors["table"],
+                TableType(ValType.FUNCREF, Limits(2, 4, False, False)),
+            )
+            first = store.instantiate(module, name="math")
+            fib = first.exports["fib"]
+            self.assertIs(store["math"], first)
+            second = store.instantiate(module)
+            self.assertEqual(fib.type, FIB)
+            self.assertEqual(fib(10), 55)
+            self.assertEqual(second.exports["fib"](10), 55)
+            self.assertEqual(first.exports["increment"](), 1)
+            self.assertEqual(first.exports["increment"](), 2)
+            self.assertEqual(second.exports["increment"](), 1)
+            self.assertEqual(set(first.exports), descriptors.keys())
+            self.assertIsNone(first.exports["noop\0茶"]())
+            self.assertEqual(
+                first.exports["mixed"](-5, 2**48, 1.25, -2.0),
+                (-2.0, -5, 1.25, 2**48),
+            )
+            with self.assertRaises(KeyError):
+                _ = first.exports["noop"]
+            with self.assertRaises(OverflowError):
+                fib(2**31)
+            with self.assertRaises(TypeError):
+                fib()
+            with self.assertRaises(WasmEdgeError) as trap:
+                first.exports["trap"]()
+            self.assertEqual(trap.exception.operation, "invoke")
+            self.assertIsInstance(trap.exception.code, int)
+            self.assertEqual(fib(6), 8)
+            self.assertEqual(store.instantiate(loaded).exports["fib"](7), 13)
+        with self.assertRaises(StoreClosedError):
+            fib(2)
+        store.close()
+
+    def test_export_keeps_ownership_root_alive(self):
+        def export():
+            store = Store()
+            return store.instantiate(store.module_from_file(GUEST)).exports["fib"]
+
+        fib = export()
+        gc.collect()
+        self.assertEqual(fib(8), 21)
+
+    def test_failure_stages(self):
+        with Store() as store, Store() as other:
+            with self.assertRaises(WasmEdgeError) as parse:
+                store.module_from_bytes(b"bogus")
+            self.assertEqual(parse.exception.operation, "parse module")
+            # A function declares an i32 result and reaches its end with an empty stack.
+            invalid = bytes.fromhex(
+                "0061736d01000000 0105016000017f 03020100 0a040102000b"
+            )
+            parsed = store.module_from_bytes(invalid)
+            with self.assertRaises(WasmEdgeError) as validation:
+                store.validate(parsed)
+            self.assertEqual(validation.exception.operation, "validate module")
+            imports = store.module_from_file(FIXTURES / "host-call.wasm")
+            self.assertEqual(
+                [(i.module, i.name, i.kind, i.type) for i in imports.imports],
+                [
+                    (
+                        "env",
+                        "add",
+                        "function",
+                        FuncType((ValType.I32, ValType.I32), (ValType.I32,)),
+                    )
+                ],
+            )
+            with self.assertRaises(WasmEdgeError) as linking:
+                store.instantiate(imports)
+            self.assertEqual(linking.exception.operation, "instantiate")
+            with self.assertRaises(ValueError):
+                other.instantiate(imports)
+            self.assertEqual(
+                store.instantiate(store.module_from_file(GUEST)).exports["fib"](2), 1
+            )
+
+    def test_memory_bounds_and_growth(self):
+        with Store() as store:
+            exports = store.instantiate(store.module_from_file(GUEST)).exports
+            memory = exports["memory"]
+            self.assertEqual(memory.size, 1)
+            memory.write(65532, memoryview(b"a0b0c0d")[::2])
+            snapshot = memory.read(65532, 4)
+            self.assertEqual(snapshot, b"abcd")
+            self.assertEqual(exports["read_byte"](65535), ord("d"))
+            self.assertEqual(memory.read(65536, 0), b"")
+            memory.write(65536, b"")
+            for offset, length in [(65536, 1), (65537, 0), (1, 2**64 - 1)]:
+                with self.assertRaises(IndexError):
+                    memory.read(offset, length)
+            with self.assertRaises(OverflowError):
+                memory.write(-1, b"")
+            self.assertEqual(exports["grow"](1), 1)
+            self.assertEqual(memory.grow(1), 2)
+            memory.write(65532, b"efgh")
+            self.assertEqual(snapshot, b"abcd")
+            self.assertEqual(memory.size, 3)
+            with self.assertRaises(WasmEdgeError):
+                memory.grow(1)
+        with self.assertRaises(StoreClosedError):
+            memory.read(0, 0)
+
+    def test_globals_and_funcref_table(self):
+        with Store() as store, Store() as other:
+            exports = store.instantiate(store.module_from_file(GUEST)).exports
+            counter = exports["counter"]
+            counter.value = -2
+            self.assertEqual(exports["increment"](), -1)
+            self.assertEqual(counter.value, -1)
+            with self.assertRaises(OverflowError):
+                counter.value = 2**31
+            fixed = exports["fixed"]
+            self.assertEqual(fixed.value, -7)
+            with self.assertRaises(TypeError):
+                fixed.value = 100
+            table = exports["table"]
+            self.assertEqual(table[0](6), 8)
+            self.assertIsNone(table[1])
+            table[1] = exports["fib"]
+            entry = table[1]
+            table[1] = None
+            self.assertEqual(entry(10), 55)
+            self.assertIsNone(table[1])
+            self.assertEqual(table.grow(2), 2)
+            self.assertEqual(table.size, 4)
+            self.assertIsNone(table[3])
+            with self.assertRaises(IndexError):
+                _ = table[4]
+            with self.assertRaises(WasmEdgeError):
+                table.grow(1)
+            with self.assertRaises(ValueError):
+                table[0] = other.instantiate(other.module_from_file(GUEST)).exports[
+                    "fib"
+                ]
+            self.assertEqual(table[0](5), 5)
+        with self.assertRaises(StoreClosedError):
+            entry(1)
+
+    def test_tag_reflection_and_configuration(self):
+        tag = FIXTURES / "embedding-tag.wasm"
+        with Store(
+            Config(enable_proposals=frozenset({Proposal.EXCEPTION_HANDLING}))
+        ) as store:
+            module = store.module_from_file(tag)
+            signature = TagType(FuncType((ValType.I32,), ()))
+            self.assertEqual(module.exports[0].type, signature)
+            self.assertEqual(
+                store.instantiate(module).exports["signal"].type, signature
+            )
+        with Store(
+            Config(disable_proposals=frozenset({Proposal.EXCEPTION_HANDLING}))
+        ) as store:
+            with self.assertRaises(WasmEdgeError):
+                store.instantiate(store.module_from_file(tag))
+        with self.assertRaises(ValueError):
+            Config(enable_proposals={Proposal.SIMD}, disable_proposals={Proposal.SIMD})
+
+    def test_statistics_and_store_limits(self):
+        with Store() as store:
+            self.assertIsNone(store.statistics)
+        with Store(
+            Config(
+                count_instructions=True,
+                measure_time=True,
+                measure_cost=True,
+                max_memory_pages=1,
+            )
+        ) as store:
+            exports = store.instantiate(store.module_from_file(GUEST)).exports
+            before = store.statistics
+            self.assertEqual(exports["fib"](8), 21)
+            after = store.statistics
+            self.assertGreater(after.instruction_count, before.instruction_count)
+            self.assertGreater(after.total_cost, before.total_cost)
+            self.assertGreater(after.instructions_per_second, 0)
+            self.assertEqual(exports["grow"](1), -1)
+        with Store(Config(cost_limit=0)) as store:
+            with self.assertRaises(WasmEdgeError) as initialization:
+                store.instantiate(store.module_from_file(GUEST))
+            self.assertEqual(initialization.exception.operation, "instantiate")
+        with Store(Config(cost_limit=32)) as store:
+            exports = store.instantiate(store.module_from_file(GUEST)).exports
+            with self.assertRaises(WasmEdgeError) as invocation:
+                exports["fib"](10)
+            self.assertEqual(invocation.exception.operation, "invoke")
+            self.assertIsNone(store.statistics.instructions_per_second)

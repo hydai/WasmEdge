@@ -15,6 +15,10 @@ aliases. The guest owns the inference protocol and writes its output.
 `WasmEdgeError`. Backend diagnostics and a guest's optional native GGML
 streaming can reach the process streams directly.
 
+The same distribution supports embedding core Wasm modules, inspecting
+their exports and providing Python host functions. See the
+[embedding design and implementation status](EMBEDDING.md).
+
 ## C API boundary and lifetime
 
 The private binding declares the C functions used for this path with

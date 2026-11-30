@@ -41,11 +41,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Build and install the platform wheel
+      - name: Build the platform wheel from the source distribution
         run: |
-          python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheels" ./bindings/python
+          python -m pip install build
+          python -m build --sdist --outdir "$RUNNER_TEMP/sdists" ./bindings/python
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheels" "$RUNNER_TEMP"/sdists/*.tar.gz
           python -m pip install --no-index --only-binary=:all: --find-links "$RUNNER_TEMP/wheels" wasmedge-wasi
-      - name: Exercise the installed SDK and GGUF inference
+      - name: Exercise the installed embedding API, WASI runner and GGUF inference
         env:
           GGML_METAL_DEVICES: '0'
         run: |

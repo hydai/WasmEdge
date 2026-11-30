@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
-"""Private WasmEdge 0.18.1 C API declarations for Preview 1 commands."""
+"""Private WasmEdge 0.18.1 C API loader and command declarations."""
 
 import ctypes as ct
 import os
+import operator
 import sys
 from contextlib import contextmanager
 from importlib.util import find_spec
@@ -34,6 +35,13 @@ class WasmEdgeError(RuntimeError):
         super().__init__(f"{operation}: {message}")
 
 
+def unsigned(value, bits: int) -> int:
+    number = operator.index(value)
+    if not 0 <= number < 1 << bits:
+        raise OverflowError(f"{number} is outside the unsigned {bits}-bit range")
+    return number
+
+
 class String(ct.Structure):
     _fields_ = [("length", ct.c_uint32), ("buf", ct.POINTER(ct.c_char))]
 
@@ -60,12 +68,7 @@ class Runtime:
         except OSError as exc:
             raise WasmEdgeError("load runtime", str(exc)) from exc
 
-        def declare(name, restype, *argtypes):
-            function = getattr(self.lib, f"WasmEdge_{name}")
-            function.restype = restype
-            function.argtypes = argtypes
-            return function
-
+        declare = self.declare
         string = ct.c_char_p
         strings = ct.POINTER(string)
         ptr = ct.c_void_p
@@ -118,6 +121,12 @@ class Runtime:
         self.plugin_load = declare("PluginLoadFromPath", None, string)
         self.plugin_find = declare("PluginFind", ptr, String)
         self.set_preloads = declare("PluginInitWASINN", None, strings, u32)
+
+    def declare(self, name, restype, *argtypes):
+        function = getattr(self.lib, f"WasmEdge_{name}")
+        function.restype = restype
+        function.argtypes = argtypes
+        return function
 
     def check(self, operation: str, result: Result) -> None:
         if not self.result_ok(result):
