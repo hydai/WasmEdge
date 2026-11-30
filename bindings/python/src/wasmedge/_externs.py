@@ -10,7 +10,6 @@ import sys
 from dataclasses import dataclass
 from functools import cache
 
-from . import _embedding
 from ._bridge import FuncType, ValType
 from ._capi import Result, String, WasmEdgeError, unsigned
 
@@ -45,15 +44,20 @@ class TagType:
     signature: FuncType
 
 
-def host_bounds(limits: Limits, largest: int) -> tuple[int, int | None]:
+def host_bounds(limits: Limits, memory: bool) -> tuple[int, int | None]:
     if not isinstance(limits, Limits):
         raise TypeError("limits must be a Limits descriptor")
     if not isinstance(limits.shared, bool) or not isinstance(limits.is_64_bit, bool):
         raise TypeError("shared and is_64_bit must be bools")
-    if limits.shared or limits.is_64_bit:
-        raise NotImplementedError("host exports require unshared 32-bit limits")
-    minimum = unsigned(limits.minimum, 32)
-    maximum = None if limits.maximum is None else unsigned(limits.maximum, 32)
+    if limits.shared:
+        if not memory:
+            raise NotImplementedError("shared tables are unsupported")
+        if limits.maximum is None:
+            raise ValueError("shared memory requires a maximum")
+    width = 64 if limits.is_64_bit else 32
+    minimum = unsigned(limits.minimum, width)
+    maximum = None if limits.maximum is None else unsigned(limits.maximum, width)
+    largest = (2**48 if limits.is_64_bit else 65536) if memory else (2**width - 1)
     if minimum > largest or (maximum is not None and maximum > largest):
         raise OverflowError(f"limits exceed the supported maximum of {largest}")
     if maximum is not None and minimum > maximum:
@@ -197,17 +201,19 @@ class Global(_Extern):
             return self._type()
 
     @property
-    def value(self) -> int | float | bytes:
+    def value(self) -> object:
         with self._access():
-            return self._store._bridge.global_get(self._handle)
+            return self._store._bridge.global_get(self._store, self._handle)
 
     @value.setter
-    def value(self, value: int | float | bytes | bytearray | memoryview) -> None:
+    def value(self, value: object) -> None:
         with self._access():
             info = self._type()
             if not info.mutable:
                 raise TypeError("cannot update an immutable global")
-            self._store._bridge.global_set(self._handle, info.value_type, value)
+            self._store._bridge.global_set(
+                self._store, self._handle, info.value_type, value
+            )
 
 
 class Table(_Extern):
@@ -221,41 +227,38 @@ class Table(_Extern):
         with self._access():
             return self._api.elements(self._handle)
 
+    def _element_kind(self):
+        kind = self._type().element_type
+        if kind not in (ValType.FUNCREF, ValType.EXTERNREF):
+            raise NotImplementedError(f"unsupported table element type: {kind.value}")
+        return kind
+
     def _index(self, index):
-        if self._type().element_type != ValType.FUNCREF:
-            raise NotImplementedError("table element access requires funcref")
         index = unsigned(index, 64)
         if index >= self._api.elements(self._handle):
             raise IndexError("index outside table")
         return index
 
-    def __getitem__(self, index: int) -> _embedding.Function | None:
+    def __getitem__(self, index: int) -> object:
         with self._access():
-            target = self._store._bridge.table_get(self._handle, self._index(index))
-            return (
-                _embedding.Function._from_handle(self._store, target)
-                if target
-                else None
+            self._element_kind()
+            return self._store._bridge.table_get(
+                self._store, self._handle, self._index(index)
             )
 
-    def __setitem__(self, index: int, function: _embedding.Function | None) -> None:
+    def __setitem__(self, index: int, value: object) -> None:
         with self._access():
-            index = self._index(index)
-            if function is not None:
-                if not isinstance(function, _embedding.Function):
-                    raise TypeError("a funcref table accepts a Function or None")
-                if function._store is not self._store:
-                    raise ValueError("function belongs to another store")
             self._store._bridge.table_set(
-                self._handle, index, function._handle if function is not None else None
+                self._store,
+                self._handle,
+                self._index(index),
+                self._element_kind(),
+                value,
             )
 
     def grow(self, elements: int) -> int:
         with self._access():
-            if self._type().element_type not in (ValType.FUNCREF, ValType.EXTERNREF):
-                raise NotImplementedError(
-                    "growing tables requires a nullable funcref or externref table"
-                )
+            self._element_kind()
             elements = unsigned(elements, 64)
             previous = self._api.elements(self._handle)
             if elements > (1 << 64) - 1 - previous:

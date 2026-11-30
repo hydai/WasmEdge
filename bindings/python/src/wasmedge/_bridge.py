@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
-"""Private, scalar-only ABI between ctypes and the bundled native adapter."""
+"""Private value ABI between ctypes and the bundled native adapter."""
 
 import ctypes as ct
 import operator
@@ -24,6 +24,8 @@ class ValType(Enum):
     V128 = "v128"
     FUNCREF = "funcref"
     EXTERNREF = "externref"
+    REF_NULL = "ref null"
+    REF = "ref"
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,9 +43,23 @@ class FuncType:
 
 
 _KINDS = tuple(ValType)
-_SUPPORTED = frozenset(
-    (ValType.I32, ValType.I64, ValType.F32, ValType.F64, ValType.V128)
-)
+_SUPPORTED = frozenset(_KINDS) - {ValType.UNKNOWN, ValType.REF_NULL, ValType.REF}
+
+
+class ExternRef:
+    """An opaque external reference returned by a guest or native host module."""
+
+    __slots__ = ("_store", "_bits")
+
+    def __new__(cls):
+        raise TypeError("obtain native external references from their owning store")
+
+    @classmethod
+    def _borrow(cls, store, bits):
+        value = object.__new__(cls)
+        value._store = store
+        value._bits = bits
+        return value
 
 
 class _Payload(ct.Union):
@@ -53,11 +69,17 @@ class _Payload(ct.Union):
         ("f32", ct.c_float),
         ("f64", ct.c_double),
         ("v128", ct.c_uint8 * 16),
+        ("function", ct.c_void_p),
     ]
 
 
 class _Slot(ct.Structure):
-    _fields_ = [("data", _Payload), ("kind", ct.c_uint8)]
+    _fields_ = [
+        ("data", _Payload),
+        ("external_identity", ct.c_void_p),
+        ("kind", ct.c_uint8),
+        ("is_null", ct.c_bool),
+    ]
 
 
 _Slots = ct.POINTER(_Slot)
@@ -73,7 +95,7 @@ def _check_signature(signature):
             raise NotImplementedError(f"unsupported function value type: {kind.value}")
 
 
-def _encode(kind, value):
+def _encode(store, kind, value):
     slot = _Slot()
     slot.kind = _KINDS.index(kind)
     if kind in (ValType.I32, ValType.I64):
@@ -91,15 +113,51 @@ def _encode(kind, value):
             if view.nbytes != 16:
                 raise ValueError("v128 requires exactly 16 bytes")
             slot.data.v128[:] = view.tobytes()
+    elif kind is ValType.FUNCREF:
+        if value is not None:
+            from ._embedding import Function
+
+            store._check_owner(value, Function)
+            slot.data.function = value._handle
+    elif kind is ValType.EXTERNREF:
+        if value is None:
+            slot.is_null = True
+        elif isinstance(value, ExternRef):
+            store._check_owner(value, ExternRef)
+            slot.data.v128[:] = value._bits
+        else:
+            with store._lock:
+                key = id(value)
+                if key not in store._extern_tokens:
+                    token = ct.c_uint32()
+                    store._bridge._externref(ct.byref(slot), ct.byref(token))
+                    bits = bytes(slot.data.v128)
+                    store._extern_values[slot.external_identity] = value
+                    store._extern_tokens[key] = token, bits
+                else:
+                    slot.data.v128[:] = store._extern_tokens[key][1]
     else:
         raise NotImplementedError(f"unsupported value type: {kind.value}")
     return slot
 
 
-def _decode(slot):
+def _decode(store, slot):
     kind = _KINDS[slot.kind]
     if kind == ValType.V128:
         return bytes(slot.data.v128)
+    if kind is ValType.FUNCREF:
+        from ._embedding import Function
+
+        if slot.data.function:
+            return Function._from_handle(store, slot.data.function)
+        return None
+    if kind is ValType.EXTERNREF:
+        if slot.is_null:
+            return None
+        if slot.external_identity in store._extern_values:
+            return store._extern_values[slot.external_identity]
+        bits = bytes(slot.data.v128)
+        return ExternRef._borrow(store, bits)
     if kind not in _SUPPORTED:
         raise NotImplementedError(f"unsupported value type: {kind.value}")
     return getattr(slot.data, kind.value)
@@ -141,6 +199,7 @@ class Bridge:
         self._signature = declare(
             adapter, "wepy_signature", ct.c_bool, ptr, ct.c_bool, _Kinds, u32
         )
+        self._externref = declare(adapter, "wepy_externref", None, _Slots, ptr)
         self._invoke = declare(
             adapter, "wepy_invoke", u32, ptr, ptr, _Slots, u32, _Slots, u32
         )
@@ -153,12 +212,20 @@ class Bridge:
             _Kinds,
             u32,
             ct.POINTER(_Callback),
+            u64,
         )
         self._create_memory = declare(
-            adapter, "wepy_create_memory", ptr, u64, u64, ct.c_bool
+            adapter,
+            "wepy_create_memory",
+            ptr,
+            u64,
+            u64,
+            ct.c_bool,
+            ct.c_bool,
+            ct.c_bool,
         )
         self._create_table = declare(
-            adapter, "wepy_create_table", ptr, u64, u64, ct.c_bool
+            adapter, "wepy_create_table", ptr, u64, u64, ct.c_bool, ct.c_bool, _Slots
         )
         self._create_global = declare(
             adapter, "wepy_create_global", ptr, _Slots, ct.c_bool
@@ -167,10 +234,8 @@ class Bridge:
         self._global_get = declare(adapter, "wepy_global_get", ct.c_bool, ptr, _Slots)
         self._global_set = declare(adapter, "wepy_global_set", u32, ptr, _Slots)
         self._table_kind = declare(adapter, "wepy_table_kind", ct.c_uint8, ptr)
-        self._table_get = declare(
-            adapter, "wepy_table_get", u32, ptr, u64, ct.POINTER(ptr)
-        )
-        self._table_set = declare(adapter, "wepy_table_set", u32, ptr, u64, ptr)
+        self._table_get = declare(adapter, "wepy_table_get", u32, ptr, u64, _Slots)
+        self._table_set = declare(adapter, "wepy_table_set", u32, ptr, u64, _Slots)
         self._mutability = declare(
             runtime.lib, "WasmEdge_GlobalTypeGetMutability", ct.c_int, ptr
         )
@@ -190,19 +255,28 @@ class Bridge:
             get_kinds(True, self.runtime.results(type_ptr)),
         )
 
-    def invoke(self, executor, function, signature, args):
+    def encode_arguments(self, store, signature, args):
         _check_signature(signature)
         if len(args) != len(signature.params):
             raise TypeError(
                 f"expected {len(signature.params)} arguments, got {len(args)}"
             )
-        params = (_Slot * len(args))(
-            *(_encode(kind, value) for kind, value in zip(signature.params, args))
+        return (_Slot * len(args))(
+            *(
+                _encode(store, kind, value)
+                for kind, value in zip(signature.params, args)
+            )
         )
+
+    def invoke(self, store, executor, function, signature, args):
+        params = self.encode_arguments(store, signature, args)
         outputs = (_Slot * len(signature.results))()
         status = Result(
             self._invoke(executor, function, params, len(params), outputs, len(outputs))
         )
+        return self.decode_results(store, status, outputs)
+
+    def decode_results(self, store, status, outputs):
         if status.code == 1:
             from ._embedding import WasmTerminationError
 
@@ -216,45 +290,48 @@ class Bridge:
         if not outputs:
             return None
         if len(outputs) == 1:
-            return _decode(outputs[0])
-        return tuple(_decode(slot) for slot in outputs)
+            return _decode(store, outputs[0])
+        return tuple(_decode(store, slot) for slot in outputs)
 
-    def host_function(self, signature, dispatch, save_exception):
+    def host_function(self, store, signature, dispatch, cost):
         _check_signature(signature)
 
         def callback(frame, params, param_len, outputs, output_len, success):
             try:
-                if param_len != len(signature.params) or output_len != len(
-                    signature.results
-                ):
-                    raise TypeError(
-                        "host callback signature does not match native call"
-                    )
-                value = dispatch(
-                    frame, tuple(_decode(params[i]) for i in range(param_len))
-                )
-                if output_len == 0:
-                    if value is not None:
+                with store._callback_scope():
+                    if param_len != len(signature.params) or output_len != len(
+                        signature.results
+                    ):
                         raise TypeError(
-                            "a host function with no results must return None"
+                            "host callback signature does not match native call"
                         )
-                    values = ()
-                elif output_len == 1:
-                    values = (value,)
-                elif isinstance(value, tuple) and len(value) == output_len:
-                    values = value
-                else:
-                    raise TypeError(
-                        f"host function must return a tuple of {output_len} values"
+                    value = dispatch(
+                        frame,
+                        tuple(_decode(store, params[i]) for i in range(param_len)),
                     )
-                encoded = [
-                    _encode(kind, item) for kind, item in zip(signature.results, values)
-                ]
-                for i, slot in enumerate(encoded):
-                    outputs[i] = slot
-                success[0] = 1
+                    if output_len == 0:
+                        if value is not None:
+                            raise TypeError(
+                                "a host function with no results must return None"
+                            )
+                        values = ()
+                    elif output_len == 1:
+                        values = (value,)
+                    elif isinstance(value, tuple) and len(value) == output_len:
+                        values = value
+                    else:
+                        raise TypeError(
+                            f"host function must return a tuple of {output_len} values"
+                        )
+                    encoded = [
+                        _encode(store, kind, item)
+                        for kind, item in zip(signature.results, values)
+                    ]
+                    for i, slot in enumerate(encoded):
+                        outputs[i] = slot
+                    success[0] = 1
             except BaseException as exc:
-                save_exception(exc)
+                store._save_exception(exc)
 
         keepalive = ct.pointer(_Callback(callback))
         params = (ct.c_uint8 * len(signature.params))(
@@ -263,34 +340,51 @@ class Bridge:
         results = (ct.c_uint8 * len(signature.results))(
             *map(_KINDS.index, signature.results)
         )
-        pointer = self._host(params, len(params), results, len(results), keepalive)
+        pointer = self._host(
+            params, len(params), results, len(results), keepalive, cost
+        )
         return _owned(pointer, "function"), keepalive
 
-    def create_memory(self, minimum: int, maximum: int | None) -> int:
+    def create_memory(self, minimum, maximum, limits):
         return _owned(
-            self._create_memory(minimum, maximum or 0, maximum is not None), "memory"
+            self._create_memory(
+                minimum,
+                maximum or 0,
+                maximum is not None,
+                limits.is_64_bit,
+                limits.shared,
+            ),
+            "memory",
         )
 
-    def create_table(self, minimum: int, maximum: int | None) -> int:
+    def create_table(self, store, minimum, maximum, table_type, initial):
+        slot = _encode(store, table_type.element_type, initial)
         return _owned(
-            self._create_table(minimum, maximum or 0, maximum is not None), "table"
+            self._create_table(
+                minimum,
+                maximum or 0,
+                maximum is not None,
+                table_type.limits.is_64_bit,
+                ct.byref(slot),
+            ),
+            "table",
         )
 
-    def create_global(self, kind: ValType, value, mutable: bool) -> int:
-        slot = _encode(kind, value)
+    def create_global(self, store, kind, value, mutable):
+        slot = _encode(store, kind, value)
         return _owned(self._create_global(ct.byref(slot), mutable), "global")
 
     def global_type(self, type_ptr):
         return _KINDS[self._global_kind(type_ptr)], bool(self._mutability(type_ptr))
 
-    def global_get(self, pointer):
+    def global_get(self, store, pointer):
         slot = _Slot()
         if not self._global_get(pointer, ct.byref(slot)):
             raise NotImplementedError("unsupported global value type")
-        return _decode(slot)
+        return _decode(store, slot)
 
-    def global_set(self, pointer, kind, value):
-        slot = _encode(kind, value)
+    def global_set(self, store, pointer, kind, value):
+        slot = _encode(store, kind, value)
         self.runtime.check(
             "set global", Result(self._global_set(pointer, ct.byref(slot)))
         )
@@ -298,18 +392,19 @@ class Bridge:
     def table_kind(self, type_ptr):
         return _KINDS[self._table_kind(type_ptr)]
 
-    def table_get(self, pointer, index):
-        function = ct.c_void_p()
+    def table_get(self, store, pointer, index):
+        slot = _Slot()
         self.runtime.check(
             "get table element",
-            Result(self._table_get(pointer, _index(index, 64), ct.byref(function))),
+            Result(self._table_get(pointer, index, ct.byref(slot))),
         )
-        return function.value
+        return _decode(store, slot)
 
-    def table_set(self, pointer, index, function):
+    def table_set(self, store, pointer, index, kind, value):
+        slot = _encode(store, kind, value)
         self.runtime.check(
             "set table element",
-            Result(self._table_set(pointer, _index(index, 64), function)),
+            Result(self._table_set(pointer, index, ct.byref(slot))),
         )
 
     def frame_memory(self, pointer, index):

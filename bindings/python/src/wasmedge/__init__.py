@@ -3,7 +3,7 @@
 
 """Embed core WebAssembly modules and run WASI applications with WasmEdge."""
 
-from ._bridge import FuncType, ValType
+from ._bridge import ExternRef, FuncType, ValType
 from ._capi import WasmEdgeError
 from ._config import Config, Proposal, Statistics
 from ._embedding import (
@@ -41,6 +41,7 @@ __all__ = [
     "Caller",
     "Config",
     "ExportType",
+    "ExternRef",
     "FuncType",
     "Function",
     "Global",

@@ -15,6 +15,7 @@ from wasmedge import (
     GlobalType,
     Limits,
     MemoryType,
+    Proposal,
     Store,
     StoreBusyError,
     StoreClosedError,
@@ -176,7 +177,7 @@ class HostModuleTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 host.add_global("number", GlobalType(ValType.I32, 1), 0)
             with self.assertRaises(NotImplementedError):
-                host.add_global("number", GlobalType(ValType.FUNCREF, True), None)
+                host.add_global("number", GlobalType(ValType.REF_NULL, True), None)
             with self.assertRaises(OverflowError):
                 host.add_global("number", field, 2**31)
             self.assertEqual(
@@ -211,16 +212,54 @@ class HostModuleTests(unittest.TestCase):
                 host.add_memory("m", MemoryType(Limits(0, 65537)))
             with self.assertRaises(OverflowError):
                 host.add_table("t", TableType(ValType.FUNCREF, Limits(0, 2**32)))
+            with self.assertRaises(ValueError):
+                host.add_memory("m", MemoryType(Limits(0, shared=True)))
             with self.assertRaises(NotImplementedError):
-                host.add_memory("m", MemoryType(Limits(0, 1, shared=True)))
+                host.add_table(
+                    "t", TableType(ValType.FUNCREF, Limits(0, 1, shared=True))
+                )
             with self.assertRaises(NotImplementedError):
-                host.add_memory("m", MemoryType(Limits(0, 1, is_64_bit=True)))
-            with self.assertRaises(NotImplementedError):
-                host.add_table("t", TableType(ValType.EXTERNREF, Limits(0)))
+                host.add_table("t", TableType(ValType.I32, Limits(0)))
             self.assertEqual(
                 host.add_table("t", TableType(ValType.FUNCREF, Limits(0))).size, 0
             )
             self.assertEqual(host.add_memory("m", MemoryType(Limits(0, 1))).grow(1), 0)
+
+    def test_shared_and_64_bit_host_limits(self):
+        config = Config(
+            enable_proposals={
+                Proposal.MEMORY64,
+                Proposal.MULTIPLE_MEMORIES,
+                Proposal.THREADS,
+            }
+        )
+        with Store(config) as store:
+            host = store.host_module("env")
+            limits = Limits(1, 2, shared=True)
+            shared = host.add_memory("atomic", MemoryType(limits))
+            self.assertEqual(shared.type.limits, limits)
+            shared.write(5, b"abc")
+            self.assertEqual(shared.read(5, 3), b"abc")
+            memory = host.add_memory("wide", MemoryType(Limits(1, is_64_bit=True)))
+            self.assertEqual(memory.type.limits, Limits(1, 65536, is_64_bit=True))
+            self.assertEqual(memory.grow(1), 1)
+            memory.write(65536, b"z")
+            self.assertEqual(memory.read(65536, 1), b"z")
+            limits = Limits(1, 2**32 + 1, is_64_bit=True)
+            payload = {}
+            table = host.add_table(
+                "large", TableType(ValType.EXTERNREF, limits), initial=payload
+            )
+            self.assertEqual(table.type.limits, limits)
+            self.assertEqual(table.grow(1), 1)
+            self.assertIs(table[0], payload)
+            self.assertIs(table[1], payload)
+            store.register(host)
+            guest = store.instantiate(
+                store.module_from_file(FIXTURES / "host-limits.wasm")
+            ).exports
+            self.assertIs(guest["get"](), payload)
+            self.assertEqual(guest["load"](), ord("a") + ord("z"))
 
     def test_result_conversion_and_embedded_nul(self):
         with Store() as store:

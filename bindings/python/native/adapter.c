@@ -7,7 +7,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum ValueKind { Unknown, I32, I64, F32, F64, V128, FuncRef, ExternRef };
+enum ValueKind {
+  Unknown,
+  I32,
+  I64,
+  F32,
+  F64,
+  V128,
+  FuncRef,
+  ExternRef,
+  RefNull,
+  Ref
+};
 
 typedef struct {
   union {
@@ -16,8 +27,11 @@ typedef struct {
     float F32Value;
     double F64Value;
     uint8_t Bytes[16];
+    const WasmEdge_FunctionInstanceContext *Function;
   } Data;
+  void *ExternalIdentity;
   uint8_t Kind;
+  bool IsNull;
 } ValueSlot;
 
 typedef void (*PythonCallback)(const WasmEdge_CallingFrameContext *Frame,
@@ -47,7 +61,10 @@ static uint8_t kindOf(WasmEdge_ValType Type) {
   if (WasmEdge_ValTypeIsEqual(Type, WasmEdge_ValTypeGenExternRef())) {
     return ExternRef;
   }
-  return Unknown;
+  if (WasmEdge_ValTypeIsRefNull(Type)) {
+    return RefNull;
+  }
+  return WasmEdge_ValTypeIsRef(Type) ? Ref : Unknown;
 }
 
 static bool decodeValue(ValueSlot *Slot, WasmEdge_Value Val) {
@@ -70,6 +87,16 @@ static bool decodeValue(ValueSlot *Slot, WasmEdge_Value Val) {
     memcpy(Slot->Data.Bytes, &Bits, sizeof(Bits));
     return true;
   }
+  case FuncRef:
+    Slot->Data.Function =
+        WasmEdge_ValueIsNullRef(Val) ? NULL : WasmEdge_ValueGetFuncRef(Val);
+    return true;
+  case ExternRef:
+    Slot->IsNull = WasmEdge_ValueIsNullRef(Val);
+    Slot->ExternalIdentity =
+        Slot->IsNull ? NULL : WasmEdge_ValueGetExternRef(Val);
+    memcpy(Slot->Data.Bytes, &Val.Value, sizeof(Val.Value));
+    return true;
   default:
     return false;
   }
@@ -95,9 +122,22 @@ static bool encodeValue(WasmEdge_Value *Val, const ValueSlot *Slot) {
     *Val = WasmEdge_ValueGenV128(Bits);
     return true;
   }
+  case FuncRef:
+    *Val = WasmEdge_ValueGenFuncRef(Slot->Data.Function);
+    return true;
+  case ExternRef:
+    *Val = WasmEdge_ValueGenExternRef(NULL);
+    if (!Slot->IsNull) {
+      memcpy(&Val->Value, Slot->Data.Bytes, sizeof(Val->Value));
+    }
+    return true;
   default:
     return false;
   }
+}
+
+void wepy_externref(ValueSlot *Slot, void *Token) {
+  decodeValue(Slot, WasmEdge_ValueGenExternRef(Token));
 }
 
 bool wepy_signature(const WasmEdge_FunctionTypeContext *Type, bool Returns,
@@ -121,6 +161,19 @@ bool wepy_signature(const WasmEdge_FunctionTypeContext *Type, bool Returns,
   return true;
 }
 
+static bool decodeResult(ValueSlot *Slot, WasmEdge_Value Val) {
+  // Executor results carry dynamic reference types. The caller has already
+  // checked that the declared result is a supported abstract reference.
+  if (WasmEdge_ValTypeIsRef(Val.Type)) {
+    if (WasmEdge_ValTypeIsExternRef(Val.Type)) {
+      Val.Type = WasmEdge_ValTypeGenExternRef();
+    } else if (WasmEdge_ValTypeIsFuncRef(Val.Type)) {
+      Val.Type = WasmEdge_ValTypeGenFuncRef();
+    }
+  }
+  return decodeValue(Slot, Val);
+}
+
 uint32_t wepy_invoke(WasmEdge_ExecutorContext *Executor,
                      const WasmEdge_FunctionInstanceContext *Func,
                      const ValueSlot *Params, uint32_t ParamLen,
@@ -141,7 +194,7 @@ uint32_t wepy_invoke(WasmEdge_ExecutorContext *Executor,
       Executor, Func, Args, ParamLen, Results, ReturnLen);
   if (Status.Code == WasmEdge_Result_Success.Code) {
     for (uint32_t I = 0; I < ReturnLen; ++I) {
-      if (!decodeValue(Returns + I, Results[I])) {
+      if (!decodeResult(Returns + I, Results[I])) {
         Status = WasmEdge_Result_Fail;
         break;
       }
@@ -183,11 +236,10 @@ static WasmEdge_Result hostCall(void *Binding, void *Data,
                  : WasmEdge_ResultGen(WasmEdge_ErrCategory_UserLevelError, 1);
 }
 
-WasmEdge_FunctionInstanceContext *wepy_host_function(const uint8_t *ParamKinds,
-                                                     uint32_t ParamLen,
-                                                     const uint8_t *ReturnKinds,
-                                                     uint32_t ReturnLen,
-                                                     PythonCallback *Callback) {
+WasmEdge_FunctionInstanceContext *
+wepy_host_function(const uint8_t *ParamKinds, uint32_t ParamLen,
+                   const uint8_t *ReturnKinds, uint32_t ReturnLen,
+                   PythonCallback *Callback, uint64_t Cost) {
   size_t Length = (size_t)ParamLen + ReturnLen;
   WasmEdge_ValType *Types = calloc(Length ? Length : 1, sizeof(*Types));
   if (!Types) {
@@ -211,6 +263,12 @@ WasmEdge_FunctionInstanceContext *wepy_host_function(const uint8_t *ParamKinds,
     case V128:
       Types[I] = WasmEdge_ValTypeGenV128();
       break;
+    case FuncRef:
+      Types[I] = WasmEdge_ValTypeGenFuncRef();
+      break;
+    case ExternRef:
+      Types[I] = WasmEdge_ValTypeGenExternRef();
+      break;
     default:
       free(Types);
       return NULL;
@@ -223,23 +281,28 @@ WasmEdge_FunctionInstanceContext *wepy_host_function(const uint8_t *ParamKinds,
     return NULL;
   }
   WasmEdge_FunctionInstanceContext *Function =
-      WasmEdge_FunctionInstanceCreateBinding(Type, hostCall, NULL, Callback, 0);
+      WasmEdge_FunctionInstanceCreateBinding(Type, hostCall, NULL, Callback,
+                                             Cost);
   WasmEdge_FunctionTypeDelete(Type);
   return Function;
 }
 
-static WasmEdge_LimitContext *createLimit32(uint64_t Min, uint64_t Max,
-                                            bool HasMax, uint64_t Bound) {
-  if (Min > Bound || (HasMax && (Max < Min || Max > Bound))) {
+static WasmEdge_LimitContext *createLimit(uint64_t Min, uint64_t Max,
+                                          bool HasMax, bool Is64, bool Shared,
+                                          uint64_t Bound) {
+  if ((Shared && !HasMax) || Min > Bound ||
+      (HasMax && (Max < Min || Max > Bound))) {
     return NULL;
   }
-  return HasMax ? WasmEdge_LimitCreateWithMax(Min, Max, false, false)
-                : WasmEdge_LimitCreate(Min, false);
+  return HasMax ? WasmEdge_LimitCreateWithMax(Min, Max, Is64, Shared)
+                : WasmEdge_LimitCreate(Min, Is64);
 }
 
 WasmEdge_MemoryInstanceContext *wepy_create_memory(uint64_t Min, uint64_t Max,
-                                                   bool HasMax) {
-  WasmEdge_LimitContext *Limit = createLimit32(Min, Max, HasMax, 65536);
+                                                   bool HasMax, bool Is64,
+                                                   bool Shared) {
+  WasmEdge_LimitContext *Limit =
+      createLimit(Min, Max, HasMax, Is64, Shared, 65536);
   if (!Limit) {
     return NULL;
   }
@@ -259,18 +322,25 @@ WasmEdge_MemoryInstanceContext *wepy_create_memory(uint64_t Min, uint64_t Max,
 }
 
 WasmEdge_TableInstanceContext *wepy_create_table(uint64_t Min, uint64_t Max,
-                                                 bool HasMax) {
-  WasmEdge_LimitContext *Limit = createLimit32(Min, Max, HasMax, UINT32_MAX);
+                                                 bool HasMax, bool Is64,
+                                                 const ValueSlot *Initial) {
+  WasmEdge_Value Val;
+  if ((Initial->Kind != FuncRef && Initial->Kind != ExternRef) ||
+      !encodeValue(&Val, Initial)) {
+    return NULL;
+  }
+  WasmEdge_LimitContext *Limit = createLimit(Min, Max, HasMax, Is64, false,
+                                             Is64 ? UINT64_MAX : UINT32_MAX);
   if (!Limit) {
     return NULL;
   }
-  WasmEdge_TableTypeContext *Type =
-      WasmEdge_TableTypeCreate(WasmEdge_ValTypeGenFuncRef(), Limit);
+  WasmEdge_TableTypeContext *Type = WasmEdge_TableTypeCreate(Val.Type, Limit);
   WasmEdge_LimitDelete(Limit);
   if (!Type) {
     return NULL;
   }
-  WasmEdge_TableInstanceContext *Table = WasmEdge_TableInstanceCreate(Type);
+  WasmEdge_TableInstanceContext *Table =
+      WasmEdge_TableInstanceCreateWithInit(Type, Val);
   WasmEdge_TableTypeDelete(Type);
   return Table;
 }
@@ -315,26 +385,22 @@ uint8_t wepy_table_kind(const WasmEdge_TableTypeContext *Type) {
 }
 
 uint32_t wepy_table_get(const WasmEdge_TableInstanceContext *Table,
-                        uint64_t Index,
-                        const WasmEdge_FunctionInstanceContext **Function) {
+                        uint64_t Index, ValueSlot *Slot) {
   WasmEdge_Value Val;
   WasmEdge_Result Status = WasmEdge_TableInstanceGetData(Table, &Val, Index);
-  if (Status.Code == WasmEdge_Result_Success.Code) {
-    if (kindOf(Val.Type) != FuncRef) {
-      return WasmEdge_Result_Fail.Code;
-    }
-    *Function =
-        WasmEdge_ValueIsNullRef(Val) ? NULL : WasmEdge_ValueGetFuncRef(Val);
+  if (Status.Code == WasmEdge_Result_Success.Code && !decodeValue(Slot, Val)) {
+    return WasmEdge_Result_Fail.Code;
   }
   return Status.Code;
 }
 
 uint32_t wepy_table_set(WasmEdge_TableInstanceContext *Table, uint64_t Index,
-                        const WasmEdge_FunctionInstanceContext *Function) {
-  if (wepy_table_kind(WasmEdge_TableInstanceGetTableType(Table)) != FuncRef) {
+                        const ValueSlot *Slot) {
+  WasmEdge_Value Val;
+  if (wepy_table_kind(WasmEdge_TableInstanceGetTableType(Table)) !=
+          Slot->Kind ||
+      !encodeValue(&Val, Slot)) {
     return WasmEdge_Result_Fail.Code;
   }
-  return WasmEdge_TableInstanceSetData(
-             Table, WasmEdge_ValueGenFuncRef(Function), Index)
-      .Code;
+  return WasmEdge_TableInstanceSetData(Table, Val, Index).Code;
 }

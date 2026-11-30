@@ -10,8 +10,8 @@ import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from threading import Lock, get_ident
-from typing import Never, Self, SupportsIndex, TypeVar
+from threading import Lock, get_ident, local
+from typing import Never, Self, TypeVar
 
 from . import _config, _externs, _wasi
 from ._bridge import FuncType, ValType, get_bridge
@@ -28,7 +28,6 @@ _ExternType = (
     | _externs.GlobalType
     | _externs.TagType
 )
-_Scalar = int | float | bytes
 _Buffer = bytes | bytearray | memoryview
 _Callback = TypeVar("_Callback", bound=Callable[..., object])
 
@@ -165,13 +164,11 @@ class Function(_Handle):
         with self._store._operation():
             return self._signature()
 
-    def __call__(
-        self, *args: SupportsIndex | float | _Buffer
-    ) -> _Scalar | tuple[_Scalar, ...] | None:
+    def __call__(self, *args: object) -> object:
         store = self._store
         with store._operation():
             return store._bridge.invoke(
-                store._executor, self._handle, self._signature(), args
+                store, store._executor, self._handle, self._signature(), args
             )
 
 
@@ -330,28 +327,31 @@ class HostModule(Instance):
     def add_memory(
         self, name: str, memory_type: _externs.MemoryType
     ) -> _externs.Memory:
-        """Define an unshared 32-bit linear memory in 64 KiB pages."""
+        """Define a linear memory in 64 KiB pages."""
         store = self._store
         with store._operation():
             key = self._check_export(_name(name), "memory")
             if not isinstance(memory_type, _externs.MemoryType):
                 raise TypeError("memory_type must be a MemoryType")
-            minimum, maximum = _externs.host_bounds(memory_type.limits, 65536)
+            limits = memory_type.limits
+            minimum, maximum = _externs.host_bounds(limits, memory=True)
             cap = store.config.max_memory_pages
-            if cap is not None and cap < 65536:
+            if limits.is_64_bit:
+                cap = 65536 if cap is None else min(cap, 65536)
+            if cap is not None and (cap < 65536 or limits.is_64_bit):
                 if minimum > cap:
-                    raise ValueError("initial memory exceeds max_memory_pages")
+                    raise ValueError("initial memory exceeds the supported page limit")
                 maximum = cap if maximum is None else min(maximum, cap)
-            native = store._bridge.create_memory(minimum, maximum)
+            native = store._bridge.create_memory(minimum, maximum, limits)
             return self._attach(_externs.Memory, key, native)
 
     def add_global(
         self,
         name: str,
         global_type: _externs.GlobalType,
-        value: int | float | bytes | bytearray | memoryview,
+        value: object,
     ) -> _externs.Global:
-        """Define a numeric or vector global with its initial Wasm value."""
+        """Define a global with its initial Wasm value."""
         store = self._store
         with store._operation():
             key = self._check_export(_name(name), "global")
@@ -362,12 +362,14 @@ class HostModule(Instance):
             if not isinstance(global_type.mutable, bool):
                 raise TypeError("mutable must be a bool")
             native = store._bridge.create_global(
-                global_type.value_type, value, global_type.mutable
+                store, global_type.value_type, value, global_type.mutable
             )
             return self._attach(_externs.Global, key, native)
 
-    def add_table(self, name: str, table_type: _externs.TableType) -> _externs.Table:
-        """Define a 32-bit nullable funcref table initialized with null entries."""
+    def add_table(
+        self, name: str, table_type: _externs.TableType, *, initial: object = None
+    ) -> _externs.Table:
+        """Define a nullable reference table with an optional initial value."""
         store = self._store
         with store._operation():
             key = self._check_export(_name(name), "table")
@@ -375,12 +377,14 @@ class HostModule(Instance):
                 raise TypeError("table_type must be a TableType")
             if not isinstance(table_type.element_type, ValType):
                 raise TypeError("table element_type must be a ValType")
-            if table_type.element_type is not ValType.FUNCREF:
+            if table_type.element_type not in (ValType.FUNCREF, ValType.EXTERNREF):
                 raise NotImplementedError(
-                    "host tables require nullable funcref elements"
+                    "host tables require nullable funcref or externref elements"
                 )
-            minimum, maximum = _externs.host_bounds(table_type.limits, 0xFFFFFFFF)
-            native = store._bridge.create_table(minimum, maximum)
+            minimum, maximum = _externs.host_bounds(table_type.limits, memory=False)
+            native = store._bridge.create_table(
+                store, minimum, maximum, table_type, initial
+            )
             return self._attach(_externs.Table, key, native)
 
     def function(
@@ -390,9 +394,11 @@ class HostModule(Instance):
         params: Iterable[ValType] = (),
         results: Iterable[ValType] = (),
         with_caller: bool = False,
+        cost: int = 0,
     ) -> Callable[[_Callback], _Callback]:
         """Register a typed Python callable and return the original callable."""
         encoded = _name(name)
+        cost = unsigned(cost, 64)
         signature = FuncType(tuple(params), tuple(results))
         store = self._store
 
@@ -412,7 +418,7 @@ class HostModule(Instance):
             with store._operation():
                 self._check_export(encoded, "function")
                 native, keepalive = store._bridge.host_function(
-                    signature, dispatch, store._save_exception
+                    store, signature, dispatch, cost
                 )
                 self._attach(Function, encoded, native, keepalive)
             return callback
@@ -434,7 +440,11 @@ class Store(_NativeObject):
         self._busy = False
         self._callback_exception = None
         self._callbacks = {}
+        self._callback_thread = local()
+        self._extern_values = {}
+        self._extern_tokens = {}
         self._registered = {}
+        self._has_failed_instance = False
         self._resources = ExitStack()
         self._runtime = get_runtime()
         self._api = embedding_api(self._runtime)
@@ -480,6 +490,18 @@ class Store(_NativeObject):
         with self._operation():
             return _config.snapshot(self._runtime, self._statistics, self._config)
 
+    def _in_callback(self):
+        return getattr(self._callback_thread, "active", False)
+
+    @contextmanager
+    def _callback_scope(self):
+        previous = self._in_callback()
+        self._callback_thread.active = True
+        try:
+            yield
+        finally:
+            self._callback_thread.active = previous
+
     def _save_exception(self, error):
         with self._lock:
             if self._callback_exception is None:
@@ -515,6 +537,8 @@ class Store(_NativeObject):
         self._resources.close()
         self._registered.clear()
         self._callbacks.clear()
+        self._extern_values.clear()
+        self._extern_tokens.clear()
 
     def __enter__(self) -> Self:
         with self._operation():
@@ -572,15 +596,42 @@ class Store(_NativeObject):
         with self._operation():
             self._validate(module)
 
+    def _renew_native_store(self, *, exclude: str | None = None):
+        # WasmEdge 0.18.1 retains only the last failed instance in each native
+        # store. Earlier start functions may have published live references.
+        handle = self._api.store_create()
+        if not handle:
+            raise WasmEdgeError("create store", "native allocation failed")
+        try:
+            for name, instance in self._registered.items():
+                if name == exclude:
+                    continue
+                self._runtime.check(
+                    "register module",
+                    self._api.register_host(
+                        self._executor, handle, instance._handle, _name(name)
+                    ),
+                )
+            self._resources.callback(self._api.store_delete, handle)
+        except BaseException:
+            self._api.store_delete(handle)
+            raise
+        self._handle = handle
+        self._has_failed_instance = False
+
     def instantiate(self, module: Module, *, name: str | None = None) -> Instance:
         with self._operation():
             self._validate(module)
+            if self._has_failed_instance:
+                self._renew_native_store()
             native = ct.c_void_p()
             args = (self._executor, ct.byref(native), self._handle, module._handle)
             if name is None:
                 result = self._api.instantiate(*args)
             else:
                 result = self._api.register(*args, _name(name))
+            if result.code and (name is None or name not in self._registered):
+                self._has_failed_instance = True
             if result.code == TERMINATED:
                 self._api.module_delete(native)
                 raise WasmTerminationError(
@@ -694,26 +745,7 @@ class Store(_NativeObject):
         with self._operation():
             if name not in self._registered:
                 raise KeyError(name)
-            replacement = self._api.store_create()
-            if not replacement:
-                raise WasmEdgeError("unregister module", "native allocation failed")
-            try:
-                for alias, instance in self._registered.items():
-                    if alias != name:
-                        self._runtime.check(
-                            "relink import",
-                            self._api.register_host(
-                                self._executor,
-                                replacement,
-                                instance._handle,
-                                _name(alias),
-                            ),
-                        )
-                self._resources.callback(self._api.store_delete, replacement)
-            except BaseException:
-                self._api.store_delete(replacement)
-                raise
-            self._handle = replacement
+            self._renew_native_store(exclude=name)
             del self._registered[name]
 
     def register_wasi_nn(
