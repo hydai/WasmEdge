@@ -3,6 +3,7 @@
 
 """Embed core WebAssembly modules and run WASI applications with WasmEdge."""
 
+from ._async import AsyncCall
 from ._bridge import ExternRef, FuncType, ValType
 from ._capi import WasmEdgeError
 from ._config import Config, Proposal, Statistics
@@ -38,6 +39,7 @@ from ._wasi import Preopen
 from ._wasi_nn import Model
 
 __all__ = [
+    "AsyncCall",
     "Caller",
     "Config",
     "ExportType",

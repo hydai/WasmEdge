@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The WasmEdge Authors
+
+"""Completion and cancellation of native executor invocations."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes as ct
+import weakref
+from collections.abc import Generator
+from concurrent.futures import CancelledError, Future, wait
+from contextlib import ExitStack
+from functools import cache
+from threading import Lock, Thread
+from typing import TYPE_CHECKING
+
+from ._bridge import _Slot, _Slots
+from ._capi import Result, WasmEdgeError
+
+if TYPE_CHECKING:
+    from ._embedding import Function
+
+
+_INTERRUPTED = 0x07
+
+
+class _AsyncAPI:
+    def __init__(self, bridge):
+        ptr = ct.c_void_p
+        u32 = ct.c_uint32
+        self.start = bridge.lib.wepy_async_invoke
+        self.start.argtypes = (ptr, ptr, _Slots, u32)
+        self.start.restype = ptr
+        self.get = bridge.lib.wepy_async_get
+        self.get.argtypes = (ptr, _Slots, u32)
+        self.get.restype = u32
+        declare = bridge.runtime.declare
+        self.wait = declare("AsyncWait", None, ptr)
+        self.wait_for = declare("AsyncWaitFor", ct.c_bool, ptr, ct.c_uint64)
+        self.cancel = declare("AsyncCancel", None, ptr)
+        self.delete = declare("AsyncDelete", None, ptr)
+
+
+_async_api = cache(_AsyncAPI)
+
+
+class _Pending:
+    def __init__(self, store):
+        self.store = weakref.ref(store)
+        self.api = _async_api(store._bridge)
+        self.future = Future()
+        self.future.set_running_or_notify_cancel()
+        self.lock = Lock()
+        self.launched = False
+        self.native = None
+        self.requested = False
+        self.finished = False
+
+    def cancel(self) -> bool:
+        with self.lock:
+            if self.requested or self.finished:
+                return False
+            if self.native:
+                if self.api.wait_for(self.native, 0):
+                    return False
+                self.api.cancel(self.native)
+            self.requested = True
+            return True
+
+    def collect(self, resources, store, executor, function, params, outputs):
+        with self.lock:
+            if not self.launched:
+                return
+        try:
+            with resources:
+                with self.lock:
+                    if self.requested:
+                        raise CancelledError()
+                    native = self.api.start(executor, function, params, len(params))
+                    if not native:
+                        raise WasmEdgeError(
+                            "invoke asynchronously", "native allocation failed"
+                        )
+                    self.native = native
+                try:
+                    status = Result(self.api.get(native, outputs, len(outputs)))
+                finally:
+                    self.api.wait(native)
+                    with self.lock:
+                        self.native = None
+                        self.finished = True
+                    self.api.delete(native)
+                if self.requested and status.code == _INTERRUPTED:
+                    raise CancelledError()
+                result = store._bridge.decode_results(store, status, outputs)
+        except BaseException as exc:
+            with self.lock:
+                self.finished = True
+            self.future.set_exception(exc)
+        else:
+            self.future.set_result(result)
+
+    def check_wait(self):
+        store = self.store()
+        if store is not None and store._in_callback() and not self.future.done():
+            from ._embedding import StoreBusyError
+
+            raise StoreBusyError(
+                "wait for call", "a callback cannot wait on its own store"
+            )
+
+
+class AsyncCall:
+    """An awaitable invocation of a Wasm function in a native worker."""
+
+    def __init__(self):
+        raise TypeError("start an AsyncCall with Function.call_async()")
+
+    @classmethod
+    def _start(cls, function: Function, args: tuple) -> AsyncCall:
+        store = function._store
+        resources = ExitStack()
+        state = None
+        try:
+            resources.enter_context(store._operation())
+            signature = function._signature()
+            params = store._bridge.encode_arguments(store, signature, args)
+            outputs = (_Slot * len(signature.results))()
+            state = _Pending(store)
+            executor = store._api.executor_create(
+                store._native_config, store._statistics
+            )
+            if not executor:
+                raise WasmEdgeError("create async executor", "native allocation failed")
+            resources.callback(store._api.executor_delete, executor)
+            store.config._apply_cost_limit(store._runtime, store._statistics)
+            call = cls.__new__(cls)
+            call._state = state
+            worker = Thread(
+                target=state.collect,
+                args=(resources, store, executor, function._handle, params, outputs),
+                name="wasmedge-async",
+                daemon=False,
+            )
+            with state.lock:
+                worker.start()
+                state.launched = True
+        except BaseException:
+            if state is None or not state.launched:
+                resources.close()
+            else:
+                state.cancel()
+            raise
+        return call
+
+    def __del__(self) -> None:
+        state = getattr(self, "_state", None)
+        if state is not None:
+            state.cancel()
+
+    def __copy__(self):
+        raise TypeError("AsyncCall cannot be copied")
+
+    def __deepcopy__(self, memo):
+        return self.__copy__()
+
+    def done(self) -> bool:
+        """Return whether the result is ready and the store has been released."""
+        return self._state.future.done()
+
+    def cancel(self) -> bool:
+        """Request cooperative cancellation. Return whether a new request was made."""
+        return self._state.cancel()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait up to timeout seconds. Return whether the call completed."""
+        self._state.check_wait()
+        done, _ = wait((self._state.future,), timeout=timeout)
+        return bool(done)
+
+    def result(self, timeout: float | None = None) -> object:
+        """Return the result or raise the execution error or TimeoutError."""
+        self._state.check_wait()
+        return self._state.future.result(timeout=timeout)
+
+    async def _await_result(self):
+        self._state.check_wait()
+        try:
+            return await asyncio.wrap_future(self._state.future)
+        except asyncio.CancelledError:
+            self.cancel()
+            raise
+
+    def __await__(self) -> Generator[object, None, object]:
+        return self._await_result().__await__()

@@ -1,0 +1,201 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The WasmEdge Authors
+
+import asyncio
+import gc
+import time
+import unittest
+import weakref
+from concurrent.futures import CancelledError
+from pathlib import Path
+from threading import Event, Thread, get_ident
+from unittest.mock import patch
+
+from wasmedge import AsyncCall, Store, StoreBusyError, ValType, WasmEdgeError
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def gated_guest(store, gate):
+    host = store.host_module("env")
+    host.function("gate", params=(ValType.I32,), results=(ValType.I32,))(gate)
+    store.register(host)
+    return store.instantiate(store.module_from_file(FIXTURES / "async.wasm")).exports
+
+
+class AsyncTests(unittest.TestCase):
+    def test_outputs_failures_and_repeatable_results(self):
+        with Store() as store:
+            exports = store.instantiate(
+                store.module_from_file(FIXTURES / "embedding.wasm")
+            ).exports
+            mixed = exports["mixed"]
+            with self.assertRaises(TypeError):
+                mixed.call_async(0)
+            call = mixed.call_async(-1, 2**60, 0.5, 19.5)
+            self.assertIsInstance(call, AsyncCall)
+            self.assertTrue(call.wait(5))
+            self.assertTrue(call.done())
+            self.assertFalse(call.cancel())
+            self.assertEqual(call.result(0), (19.5, -1, 0.5, 2**60))
+            self.assertEqual(call.result(), call.result(0))
+            self.assertIsNone(exports["noop\0茶"].call_async().result(5))
+            with self.assertRaises(WasmEdgeError):
+                exports["trap"].call_async().result(5)
+            self.assertEqual(exports["fib"](8), 21)
+
+    def test_reference_and_vector_results_keep_owners(self):
+        with Store() as store:
+            host = store.host_module("env")
+            kinds = (ValType.FUNCREF, ValType.EXTERNREF, ValType.V128)
+            host.function("echo", params=kinds, results=kinds)(lambda *args: args)
+            host.function("number", results=(ValType.I32,))(lambda: 42)
+            echo = host.exports["echo"]
+            payload = object()
+            vector = bytes(range(16))
+            function, obj, returned = echo.call_async(
+                host.exports["number"], payload, vector
+            ).result(5)
+            self.assertEqual(function(), 42)
+            self.assertIs(obj, payload)
+            self.assertEqual(returned, vector)
+            self.assertEqual(
+                echo.call_async(None, None, vector).result(5), (None, None, vector)
+            )
+
+    def test_worker_start_failure_releases_store(self):
+        start = Thread.start
+
+        def interrupted(worker):
+            start(worker)
+            raise RuntimeError("interrupted starting worker")
+
+        with Store() as store:
+            exports = store.instantiate(
+                store.module_from_file(FIXTURES / "embedding.wasm")
+            ).exports
+            increment = exports["increment"]
+            with patch.object(Thread, "start", interrupted):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    increment.call_async()
+            self.assertEqual(increment.call_async().result(5), 1)
+
+    def test_store_lease_cancellation_and_reuse(self):
+        entered, release = Event(), Event()
+        caller = get_ident()
+
+        def gate(value):
+            if value == 0:
+                self.assertNotEqual(get_ident(), caller)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return value
+
+        with Store() as store, Store() as other:
+            exports = gated_guest(store, gate)
+            spin = exports["spin"]
+            other_exports = gated_guest(other, lambda value: value)
+            call = spin.call_async(0)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(call.done())
+                self.assertFalse(call.wait(0))
+                with self.assertRaises(TimeoutError):
+                    call.result(0.001)
+                for operation in (lambda: spin.call_async(0), store.close):
+                    with self.assertRaises(StoreBusyError):
+                        operation()
+                self.assertEqual(other_exports["call"].call_async(42).result(5), 42)
+                self.assertTrue(call.cancel())
+                self.assertFalse(call.cancel())
+            finally:
+                release.set()
+            with self.assertRaises(CancelledError):
+                call.result(5)
+            self.assertEqual(exports["call"](24), 24)
+            self.assertEqual(exports["call"].call_async(42).result(5), 42)
+
+    def test_original_callback_exception_and_self_wait(self):
+        class CallbackFailure(BaseException):
+            pass
+
+        problem = CallbackFailure()
+        ready = Event()
+
+        def gate(value):
+            if value:
+                self.assertTrue(ready.wait(5))
+                call.result(1)
+            raise problem
+
+        with Store() as store:
+            invoke = gated_guest(store, gate)["call"]
+            with self.assertRaises(CallbackFailure) as raised:
+                invoke.call_async(0).result(5)
+            self.assertIs(raised.exception, problem)
+            call = invoke.call_async(1)
+            ready.set()
+            with self.assertRaises(StoreBusyError):
+                call.result(5)
+
+    def test_abandoned_call_releases_store(self):
+        entered, release = Event(), Event()
+
+        def gate(value):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return value
+
+        with Store() as store:
+            exports = gated_guest(store, gate)
+            call = exports["spin"].call_async(0)
+            try:
+                self.assertTrue(entered.wait(5))
+                observed = weakref.ref(call)
+                del call
+                gc.collect()
+                self.assertIsNone(observed())
+            finally:
+                release.set()
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    self.assertEqual(exports["call"](1), 1)
+                    break
+                except StoreBusyError:
+                    if time.monotonic() >= deadline:
+                        self.fail("abandoned invocation retained the store")
+                    time.sleep(0.005)
+
+
+class AwaitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_await_and_task_cancellation(self):
+        entered, release = Event(), Event()
+
+        def gate(value):
+            if value == 0:
+                entered.set()
+                self.assertTrue(release.wait(5))
+            return value
+
+        with Store() as store:
+            exports = gated_guest(store, gate)
+            call = exports["call"].call_async(42)
+            self.assertEqual(await call, 42)
+            self.assertEqual(await call, 42)
+            spinning = exports["spin"].call_async(0)
+            waiter = asyncio.ensure_future(spinning)
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                await asyncio.sleep(0)
+                waiter.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+                with self.assertRaises(StoreBusyError):
+                    store.close()
+            finally:
+                release.set()
+            self.assertTrue(await asyncio.to_thread(spinning.wait, 5))
+            with self.assertRaises(asyncio.CancelledError):
+                await spinning
+            self.assertEqual(await exports["call"].call_async(42), 42)

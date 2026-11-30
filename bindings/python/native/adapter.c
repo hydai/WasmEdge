@@ -404,3 +404,5 @@ uint32_t wepy_table_set(WasmEdge_TableInstanceContext *Table, uint64_t Index,
   }
   return WasmEdge_TableInstanceSetData(Table, Val, Index).Code;
 }
+
+#include "async.inc"

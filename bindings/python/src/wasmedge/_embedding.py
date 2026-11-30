@@ -14,6 +14,7 @@ from threading import Lock, get_ident, local
 from typing import Never, Self, TypeVar
 
 from . import _config, _externs, _wasi
+from ._async import AsyncCall
 from ._bridge import FuncType, ValType, get_bridge
 from ._capi import TERMINATED, String, WasmEdgeError, get_runtime, new_wasi_nn, unsigned
 from ._logging import native_activity
@@ -170,6 +171,10 @@ class Function(_Handle):
             return store._bridge.invoke(
                 store, store._executor, self._handle, self._signature(), args
             )
+
+    def call_async(self, *args: object) -> AsyncCall:
+        """Start a native invocation and retain the store until it finishes."""
+        return AsyncCall._start(self, args)
 
 
 _Export = Function | _externs.Memory | _externs.Global | _externs.Table | _externs.Tag
@@ -454,6 +459,7 @@ class Store(_NativeObject):
             conf, self._statistics = self._resources.enter_context(
                 config._native(self._runtime)
             )
+            self._native_config = conf
             self._handle = self._own(
                 self._api.store_create(), self._api.store_delete, "store"
             )
