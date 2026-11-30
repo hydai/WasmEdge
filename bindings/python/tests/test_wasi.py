@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import select
 import tempfile
 import unittest
+from concurrent.futures import CancelledError
 from pathlib import Path
 
 from wasmedge import (
@@ -12,6 +14,7 @@ from wasmedge import (
     WasmEdgeError,
     WasmTerminationError,
     run_wasi,
+    run_wasi_async,
 )
 
 COMMAND = Path(__file__).parent / "fixtures" / "wasi-command.wasm"
@@ -48,6 +51,35 @@ class WasiCommandTests(unittest.TestCase):
             return run_wasi(COMMAND, args=["arg"], **options).exit_code
 
         self.check_command(run_command)
+
+    def test_async_wasi_command_and_early_exit(self):
+        self.check_command(
+            lambda **options: run_wasi_async(COMMAND, args=["arg"], **options)
+            .result(5)
+            .exit_code
+        )
+        terminating = COMMAND.with_name("terminating-start.wasm")
+        self.assertEqual(run_wasi_async(terminating).result(5).exit_code, 17)
+        with self.assertRaises(WasmEdgeError):
+            run_wasi_async(COMMAND, args=["!"]).result(5)
+        with self.assertRaisesRegex(WasmEdgeError, "expected a command export"):
+            run_wasi_async(COMMAND.with_name("embedding.wasm")).result(5)
+
+    def test_async_command_pins_streams_and_can_interrupt_a_start_section(self):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader:
+            with os.fdopen(write_fd, "wb") as writer:
+                call = run_wasi_async(
+                    COMMAND.with_name("wasi-async-start.wasm"), stdout=writer
+                )
+            try:
+                self.assertTrue(select.select([reader], [], [], 5)[0])
+                self.assertEqual(reader.read(1), b"!")
+            finally:
+                call.cancel()
+            with self.assertRaises(CancelledError):
+                call.result(5)
+            self.assertEqual(reader.read(), b"")
 
     def test_store_command_handles_and_exit(self):
         def run_command(**options):

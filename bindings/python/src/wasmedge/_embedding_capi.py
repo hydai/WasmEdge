@@ -85,6 +85,7 @@ class EmbeddingAPI:
                     for kind in KINDS
                 },
             )
+        self.export_function_type = self.module_descriptors["Export"][4]["function"]
         self.instance_names = []
         for kind in KINDS:
             prefix = "ModuleInstanceList" + kind.title()
@@ -94,3 +95,13 @@ class EmbeddingAPI:
                     declare(prefix, u32, ptr, ct.POINTER(String), u32),
                 )
             )
+
+    def export_descriptors(self, module):
+        count, listing, get_name, _, _ = self.module_descriptors["Export"]
+        items = (ct.c_void_p * count(module))()
+        listing(module, items, len(items))
+        exports = {}
+        for item in items:
+            name = get_name(item)
+            exports[ct.string_at(name.buf, name.length).decode("utf-8")] = item
+        return exports

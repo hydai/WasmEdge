@@ -101,6 +101,21 @@ class CompilerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Config(cost_table=(0,) * 65537)
 
+    def test_active_vm_shares_cost_limit_with_import_setup(self):
+        config = Config(
+            cost_table=instruction_costs({"i32.const": 7}, default=0), cost_limit=16
+        )
+
+        def setup(store):
+            main = store.instantiate(store.module_from_bytes(CONST)).exports["main"]
+            self.assertEqual(main(), 42)
+            self.assertEqual(store.run_async(CONST, "main").result(5), 42)
+            self.assertEqual(store.statistics.total_cost, 14)
+
+        with open_module(CONST, config=config, configure_imports=setup) as guest:
+            with self.assertRaises(WasmEdgeError):
+                guest.exports["main"]()
+
     def test_compiler_absent_or_unsupported_configuration(self):
         api = _compiler_api(get_runtime())
         with tempfile.TemporaryDirectory() as directory:

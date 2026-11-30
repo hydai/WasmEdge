@@ -104,6 +104,25 @@ class Statistics:
     total_cost: int
 
 
+def combine_statistics(left, right):
+    if left is None:
+        return right
+    if right is None:
+        return left
+    count = left.instruction_count + right.instruction_count
+    rates = (left.instructions_per_second, right.instructions_per_second)
+    rate = None
+    if not left.instruction_count and left.instructions_per_second is None:
+        rate = right.instructions_per_second
+    elif not right.instruction_count and right.instructions_per_second is None:
+        rate = left.instructions_per_second
+    elif all(r is not None and r > 0 for r in rates):
+        seconds = left.instruction_count / rates[0] + right.instruction_count / rates[1]
+        if seconds:
+            rate = count / seconds
+    return Statistics(count, rate, left.total_cost + right.total_cost)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Config:
     standard: WasmStandard | None = None

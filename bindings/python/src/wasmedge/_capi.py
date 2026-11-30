@@ -151,17 +151,17 @@ class Runtime:
             self.ast_delete(module)
             self.loader_delete(loader)
 
-    def needs_nn(self, module) -> bool:
-        imports = (ct.c_void_p * self.import_count(module))()
-        self.imports(module, imports, len(imports))
-        for item in imports:
+    def import_modules(self, module) -> set[str]:
+        items = (ct.c_void_p * self.import_count(module))()
+        self.imports(module, items, len(items))
+        names = set()
+        for item in items:
             name = self.import_name(item)
-            if (
-                name.length == len(b"wasi_ephemeral_nn")
-                and ct.string_at(name.buf, name.length) == b"wasi_ephemeral_nn"
-            ):
-                return True
-        return False
+            names.add(ct.string_at(name.buf, name.length).decode("utf-8"))
+        return names
+
+    def needs_nn(self, module) -> bool:
+        return "wasi_ephemeral_nn" in self.import_modules(module)
 
     def select_plugin(self, cuda: bool) -> None:
         root = self.root

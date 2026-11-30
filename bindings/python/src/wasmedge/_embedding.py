@@ -14,7 +14,7 @@ from threading import Lock, get_ident, local
 from typing import Never, Self, TypeVar
 
 from . import _config, _externs, _wasi
-from ._async import AsyncCall
+from ._async import AsyncCall, _async_api
 from ._bridge import FuncType, ValType, get_bridge
 from ._capi import (
     TERMINATED,
@@ -22,6 +22,7 @@ from ._capi import (
     WasmEdgeError,
     _ExecutionInterrupted,
     get_runtime,
+    new_vm,
     new_wasi_nn,
     unsigned,
 )
@@ -182,7 +183,7 @@ class Function(_Handle):
                 store, executor, self._handle, self._signature(), args
             )
 
-    def call_async(self, *args: object) -> AsyncCall:
+    def call_async(self, *args: object) -> AsyncCall[object]:
         """Start a native invocation and retain the store until it finishes."""
         return AsyncCall._start(self, args)
 
@@ -464,6 +465,7 @@ class Store(_NativeObject):
         self._extern_tokens = {}
         self._registered = {}
         self._has_failed_instance = False
+        self._run_totals = None
         self._resources = ExitStack()
         self._runtime = get_runtime()
         self._api = embedding_api(self._runtime)
@@ -518,7 +520,27 @@ class Store(_NativeObject):
     @property
     def statistics(self) -> _config.Statistics | None:
         with self._operation():
-            return _config.snapshot(self._runtime, self._statistics, self._config)
+            return self._snapshot_statistics()
+
+    def _snapshot_statistics(self):
+        return _config.combine_statistics(
+            self._run_totals,
+            _config.snapshot(self._runtime, self._statistics, self._config),
+        )
+
+    def _restore_cost_limit(self):
+        if self._statistics is not None:
+            spent = self._run_totals.total_cost if self._run_totals else 0
+            remaining = (
+                None if self._cost_limit is None else max(0, self._cost_limit - spent)
+            )
+            _config.set_limit(self._runtime, self._statistics, remaining)
+
+    def _finish_run(self, stats):
+        self._run_totals = _config.combine_statistics(
+            self._run_totals, _config.snapshot(self._runtime, stats, self._config)
+        )
+        self._restore_cost_limit()
 
     def _in_callback(self):
         return getattr(self._callback_thread, "frame", None) is not None
@@ -570,13 +592,16 @@ class Store(_NativeObject):
         """Clear accumulated counters and time while preserving the cost schedule."""
         with self._operation():
             _config.clear(self._runtime, self._statistics)
+            self._run_totals = None
+            self._restore_cost_limit()
 
     def set_cost_limit(self, limit: int | None) -> None:
         """Set the cumulative cost limit, or remove the limit with None."""
         with self._operation():
             if not self._config._measure_cost:
                 raise ValueError("enable cost measurement when creating the store")
-            self._cost_limit = _config.set_limit(self._runtime, self._statistics, limit)
+            self._cost_limit = None if limit is None else unsigned(limit, 64)
+            self._restore_cost_limit()
 
     def set_cost_table(self, costs: Sequence[int]) -> None:
         """Set costs in native opcode order. Use instruction_costs for mnemonic overrides."""
@@ -736,6 +761,101 @@ class Store(_NativeObject):
             if name is not None:
                 self._registered[name] = instance
             return instance
+
+    def run_async(
+        self,
+        source: Module | _wasi.PathLike | _Buffer,
+        export: str,
+        *args: object,
+    ) -> AsyncCall[object]:
+        """Load, instantiate and invoke an export under one cancelable native run."""
+        from ._compiler import _compiler_api
+
+        key = _name(export)
+        if self.config.run_mode is _config.RunMode.JIT:
+            raise ValueError(
+                "the one-shot VM does not compile eager JIT; use open_module()"
+            )
+        if isinstance(source, Module):
+            self._check_owner(source, Module)
+        elif isinstance(source, (bytes, bytearray, memoryview)):
+            source = Bytes.wrap(source)
+        else:
+            source = os.path.abspath(os.fsencode(source))
+            if b"\0" in source:
+                raise ValueError("module path cannot contain a NUL byte")
+        async_api = _async_api(self._bridge)
+
+        def prepare(resources):
+            if isinstance(source, Module):
+                module = source
+            elif isinstance(source, Bytes):
+                module = self._parse(self._api.parse_bytes, source)
+            else:
+                module = self._parse(self._runtime.parse_file, source)
+            self._validate(module)
+            descriptor = self._api.export_descriptors(module._handle).get(export)
+            function_type = self._api.export_function_type(module._handle, descriptor)
+            if not function_type:
+                raise KeyError(export)
+            signature = self._bridge.signature(function_type)
+            params = self._bridge.encode_arguments(self, signature, args)
+            with ExitStack() as owned:
+                registry = self._api.store_create()
+                if not registry:
+                    raise WasmEdgeError("create store", "native allocation failed")
+                owned.callback(self._api.store_delete, registry)
+                for name in self._runtime.import_modules(module._handle):
+                    if name not in self._registered:
+                        raise WasmEdgeError(
+                            "link module",
+                            f"unknown import module {name!r}",
+                            code=0x302,
+                            category=0,
+                        )
+                    self._runtime.check(
+                        "link module",
+                        self._api.register_host(
+                            self._executor,
+                            registry,
+                            self._registered[name]._handle,
+                            _name(name),
+                        ),
+                    )
+                vm = new_vm(
+                    self._runtime,
+                    (ct.c_char_p * 0)(),
+                    False,
+                    False,
+                    self._native_config,
+                    wasi=False,
+                    store=registry,
+                )
+                owned.callback(self._runtime.vm_delete, vm)
+                if self._statistics is not None:
+                    stats = _compiler_api(self._runtime).statistics(vm)
+                    if self._cost_table is not None:
+                        _config.set_cost_table(self._runtime, stats, self._cost_table)
+                    if self._cost_limit is not None:
+                        spent = self._snapshot_statistics().total_cost
+                        _config.set_limit(
+                            self._runtime, stats, max(0, self._cost_limit - spent)
+                        )
+                    resources.callback(self._finish_run, stats)
+                self._resources.callback(owned.pop_all().close)
+            return (
+                lambda: async_api.run_module(
+                    vm, module._handle, key, params, len(params)
+                ),
+                len(signature.results),
+                lambda status, outputs: self._bridge.decode_results(
+                    self, status, outputs
+                ),
+            )
+
+        with ExitStack() as resources:
+            resources.enter_context(self._operation())
+            return AsyncCall._launch(resources.pop_all(), async_api, self, prepare)
 
     def host_module(self, name: str, *, data: object = None) -> HostModule:
         with self._operation():

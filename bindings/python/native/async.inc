@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
-WasmEdge_Async *wepy_async_invoke(WasmEdge_ExecutorContext *Executor,
-                                  const WasmEdge_FunctionInstanceContext *Func,
-                                  const ValueSlot *Params, uint32_t ParamLen) {
+static WasmEdge_Value *encodeParams(const ValueSlot *Params,
+                                    uint32_t ParamLen) {
   WasmEdge_Value *Args = calloc(ParamLen ? ParamLen : 1, sizeof(*Args));
   if (!Args) {
     return NULL;
@@ -14,8 +13,33 @@ WasmEdge_Async *wepy_async_invoke(WasmEdge_ExecutorContext *Executor,
       return NULL;
     }
   }
+  return Args;
+}
+
+WasmEdge_Async *wepy_async_invoke(WasmEdge_ExecutorContext *Executor,
+                                  const WasmEdge_FunctionInstanceContext *Func,
+                                  const ValueSlot *Params, uint32_t ParamLen) {
+  WasmEdge_Value *Args = encodeParams(Params, ParamLen);
+  if (!Args) {
+    return NULL;
+  }
   WasmEdge_Async *Call =
       WasmEdge_ExecutorAsyncInvoke(Executor, Func, Args, ParamLen);
+  free(Args);
+  return Call;
+}
+
+WasmEdge_Async *wepy_async_run_module(WasmEdge_VMContext *VM,
+                                      const WasmEdge_ASTModuleContext *Module,
+                                      WasmEdge_String Name,
+                                      const ValueSlot *Params,
+                                      uint32_t ParamLen) {
+  WasmEdge_Value *Args = encodeParams(Params, ParamLen);
+  if (!Args) {
+    return NULL;
+  }
+  WasmEdge_Async *Call =
+      WasmEdge_VMAsyncRunWasmFromASTModule(VM, Module, Name, Args, ParamLen);
   free(Args);
   return Call;
 }

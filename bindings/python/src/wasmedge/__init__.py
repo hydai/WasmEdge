@@ -44,7 +44,7 @@ from ._externs import (
 )
 from ._logging import LogCapture, LogLevel, LogRecord, capture_logs, set_log_level
 from ._plugins import Plugin, RuntimeVersion, load_plugins, plugins, runtime_version
-from ._runner import RunResult, run_wasi
+from ._runner import RunResult, run_wasi, run_wasi_async
 from ._wasi import Preopen
 from ._wasi_nn import Model
 
@@ -99,6 +99,7 @@ __all__ = [
     "open_module",
     "plugins",
     "run_wasi",
+    "run_wasi_async",
     "runtime_version",
     "set_log_level",
 ]

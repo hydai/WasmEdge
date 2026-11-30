@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ._capi import TERMINATED, Result, WasmEdgeError, get_runtime, new_vm
-from ._config import Config, Proposal, RunMode, _config_api, set_cost_table, set_limit
+from ._config import Config, Proposal, RunMode, _config_api, set_cost_table
 from ._embedding import Instance, Store, WasmTerminationError
 from ._embedding_capi import Bytes
 from ._logging import native_activity
@@ -146,11 +146,11 @@ def _load_active(store, source, config):
             "VM",
         )
         store._executor = api.executor(vm)
+        store._run_totals = store._snapshot_statistics()
         store._statistics = api.statistics(vm) if config._measure else None
         store._native_config = conf
         store._config = config
-        if store._cost_limit is not None:
-            set_limit(runtime, store._statistics, store._cost_limit)
+        store._restore_cost_limit()
         if store._cost_table is not None:
             set_cost_table(runtime, store._statistics, store._cost_table)
         if isinstance(source, (bytes, bytearray, memoryview)):

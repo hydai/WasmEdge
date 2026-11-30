@@ -11,7 +11,19 @@ from pathlib import Path
 from threading import Event, Thread, get_ident
 from unittest.mock import patch
 
-from wasmedge import AsyncCall, Store, StoreBusyError, ValType, WasmEdgeError
+from wasmedge import (
+    AsyncCall,
+    Config,
+    GlobalType,
+    Limits,
+    Store,
+    StoreBusyError,
+    StoreClosedError,
+    TableType,
+    ValType,
+    WasmEdgeError,
+    instruction_costs,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -135,18 +147,22 @@ class AsyncTests(unittest.TestCase):
         with Store() as store:
             exports = gated_guest(store, gate)
             recurse, twice = exports["call"], exports["twice"]
-            for value in (1, 2):
-                entered.clear()
-                resume.clear()
-                call = twice.call_async(value)
-                try:
-                    self.assertTrue(entered.wait(5))
-                    self.assertTrue(call.cancel())
-                finally:
-                    resume.set()
-                with self.assertRaises(CancelledError):
-                    call.result(5)
-            self.assertEqual(visits, [1, 2])
+            for start in (
+                twice.call_async,
+                lambda v: store.run_async(FIXTURES / "async.wasm", "twice", v),
+            ):
+                for value in (1, 2):
+                    entered.clear()
+                    resume.clear()
+                    call = start(value)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        self.assertTrue(call.cancel())
+                    finally:
+                        resume.set()
+                    with self.assertRaises(CancelledError):
+                        call.result(5)
+            self.assertEqual(visits, [1, 2, 1, 2])
             self.assertEqual(recurse(42), 42)
 
     def test_original_callback_exception_and_self_wait(self):
@@ -200,6 +216,123 @@ class AsyncTests(unittest.TestCase):
                     if time.monotonic() >= deadline:
                         self.fail("abandoned invocation retained the store")
                     time.sleep(0.005)
+
+
+class ModuleAsyncTests(unittest.TestCase):
+    def test_file_bytes_and_ast_keep_typed_results_and_imports(self):
+        path = FIXTURES / "embedding.wasm"
+        with Store() as store, Store() as other:
+            memory = store.instantiate(store.module_from_file(path)).exports["memory"]
+            with memory.view(0, 1), self.assertRaises(StoreBusyError):
+                store.run_async(path, "fib", 10)
+            self.assertEqual(store.run_async(path, "fib", 10).result(5), 55)
+            module = store.module_from_file(path)
+            self.assertEqual(
+                store.run_async(module, "mixed", -1, 9, 1.5, -0.5).result(5),
+                (-0.5, -1, 1.5, 9),
+            )
+            with self.assertRaises(ValueError):
+                other.run_async(module, "fib", 1)
+            mutable = bytearray(path.read_bytes())
+            call = store.run_async(mutable, "noop\0茶")
+            mutable.clear()
+            self.assertIsNone(call.result(5))
+            with self.assertRaises(KeyError):
+                store.run_async(module, "absent").result(5)
+            with self.assertRaises(WasmEdgeError):
+                store.run_async(b"bad module", "main").result(5)
+            with self.assertRaises(WasmEdgeError):
+                store.run_async(FIXTURES / "host-call.wasm", "double", 2).result(5)
+            self.assertEqual(store.modules, {})
+            host = store.host_module("alias")
+            host.function(
+                "add", params=(ValType.I32, ValType.I32), results=(ValType.I32,)
+            )(lambda x, y: x + y)
+            store.register(host, name="env")
+            self.assertEqual(
+                store.run_async(FIXTURES / "host-call.wasm", "double", 5).result(5), 10
+            )
+            self.assertEqual(store.modules, {"env": host})
+
+    def test_function_and_object_references_survive_other_vm_runs(self):
+        with Store() as store:
+            host = store.host_module("env")
+            host.function(
+                "echo",
+                params=(ValType.FUNCREF, ValType.EXTERNREF),
+                results=(ValType.FUNCREF, ValType.EXTERNREF),
+            )(lambda f, obj: (f, obj))
+            host.add_global("obj", GlobalType(ValType.EXTERNREF, True), None)
+            host.add_global("target", GlobalType(ValType.FUNCREF, True), None)
+            host.add_table("objects", TableType(ValType.EXTERNREF, Limits(1, 2)))
+            store.register(host)
+            mod = store.module_from_file(FIXTURES / "reference-values.wasm")
+            function = store.run_async(mod, "guest_ref").result(5)
+            obj = object()
+            returned, returned_obj = store.run_async(
+                mod, "roundtrip", function, obj
+            ).result(5)
+            self.assertIs(returned_obj, obj)
+            self.assertEqual(function(7), 8)
+            self.assertEqual(returned(42), 43)
+        with self.assertRaises(StoreClosedError):
+            returned(0)
+
+    def test_cancel_interrupts_a_start_section_and_preserves_callback_errors(self):
+        entered, release = Event(), Event()
+        failure = ValueError("from native worker")
+
+        def gate(value):
+            if value == 7:
+                entered.set()
+                self.assertTrue(release.wait(5))
+                return value
+            raise failure
+
+        with Store() as store:
+            gated_guest(store, gate)
+            call = store.run_async(FIXTURES / "async-start.wasm", "unused")
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.assertRaises(StoreBusyError):
+                    store.close()
+                self.assertTrue(call.cancel())
+            finally:
+                release.set()
+            with self.assertRaises(CancelledError):
+                call.result(5)
+            with self.assertRaises(ValueError) as raised:
+                store.run_async(FIXTURES / "async.wasm", "call", 0).result(5)
+            self.assertIs(raised.exception, failure)
+
+    def test_costs_share_the_store_budget_across_one_shot_vms(self):
+        module = bytes.fromhex(
+            "0061736d010000000105016000017f03020100070801046d61696e00000a06010400412a0b"
+        )
+        costs = instruction_costs({"i32.const": 7}, default=0)
+        with Store(
+            Config(cost_table=costs, count_instructions=True, cost_limit=14)
+        ) as store:
+            main = store.instantiate(store.module_from_bytes(module)).exports["main"]
+            self.assertEqual(main(), 42)
+            self.assertEqual(store.run_async(module, "main").result(5), 42)
+            self.assertEqual(store.statistics.total_cost, 14)
+            self.assertGreater(store.statistics.instruction_count, 0)
+            for run in (
+                main,
+                lambda: main.call_async().result(5),
+                lambda: store.run_async(module, "main").result(5),
+            ):
+                with self.assertRaises(WasmEdgeError):
+                    run()
+            store.reset_statistics()
+            self.assertEqual(store.statistics.total_cost, 0)
+            store.set_cost_limit(7)
+            self.assertEqual(store.run_async(module, "main").result(5), 42)
+            with self.assertRaises(WasmEdgeError):
+                main()
+            store.set_cost_limit(None)
+            self.assertEqual(main(), 42)
 
 
 class AwaitTests(unittest.IsolatedAsyncioTestCase):

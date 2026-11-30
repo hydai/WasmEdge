@@ -11,16 +11,18 @@ import weakref
 from collections.abc import Generator
 from concurrent.futures import CancelledError, Future, wait
 from contextlib import ExitStack
-from functools import cache
+from functools import cache, partial
 from threading import Lock, Thread
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from ._bridge import _Slot, _Slots
-from ._capi import Result, WasmEdgeError, _ExecutionInterrupted
-from ._config import set_limit
+from ._capi import Result, String, WasmEdgeError, _ExecutionInterrupted
 
 if TYPE_CHECKING:
     from ._embedding import Function
+
+
+_T = TypeVar("_T")
 
 
 class _AsyncAPI:
@@ -30,6 +32,9 @@ class _AsyncAPI:
         self.start = bridge.lib.wepy_async_invoke
         self.start.argtypes = (ptr, ptr, _Slots, u32)
         self.start.restype = ptr
+        self.run_module = bridge.lib.wepy_async_run_module
+        self.run_module.argtypes = (ptr, ptr, String, _Slots, u32)
+        self.run_module.restype = ptr
         self.get = bridge.lib.wepy_async_get
         self.get.argtypes = (ptr, _Slots, u32)
         self.get.restype = u32
@@ -44,9 +49,9 @@ _async_api = cache(_AsyncAPI)
 
 
 class _Pending:
-    def __init__(self, store):
-        self.store = weakref.ref(store)
-        self.api = _async_api(store._bridge)
+    def __init__(self, api, store):
+        self.store = weakref.ref(store) if store is not None else None
+        self.api = api
         self.future = Future()
         self.future.set_running_or_notify_cancel()
         self.lock = Lock()
@@ -66,7 +71,7 @@ class _Pending:
             self.requested = True
             return True
 
-    def collect(self, resources, store, executor, function, params, outputs):
+    def collect(self, resources, prepare):
         with self.lock:
             if not self.launched:
                 return
@@ -75,7 +80,12 @@ class _Pending:
                 with self.lock:
                     if self.requested:
                         raise CancelledError()
-                    native = self.api.start(executor, function, params, len(params))
+                start, count, decode = prepare(resources)
+                outputs = (_Slot * count)()
+                with self.lock:
+                    if self.requested:
+                        raise CancelledError()
+                    native = start()
                     if not native:
                         raise WasmEdgeError(
                             "invoke asynchronously", "native allocation failed"
@@ -89,7 +99,7 @@ class _Pending:
                         self.native = None
                         self.finished = True
                     self.api.delete(native)
-                result = store._bridge.decode_results(store, status, outputs)
+                result = decode(status, outputs)
         except BaseException as exc:
             with self.lock:
                 self.finished = True
@@ -100,7 +110,7 @@ class _Pending:
             self.future.set_result(result)
 
     def check_wait(self):
-        store = self.store()
+        store = self.store() if self.store is not None else None
         if store is not None and store._in_callback() and not self.future.done():
             from ._embedding import StoreBusyError
 
@@ -109,36 +119,47 @@ class _Pending:
             )
 
 
-class AsyncCall:
+class AsyncCall(Generic[_T]):
     """An awaitable invocation of a Wasm function in a native worker."""
 
     def __init__(self):
         raise TypeError("start an AsyncCall with Function.call_async()")
 
     @classmethod
-    def _start(cls, function: Function, args: tuple) -> AsyncCall:
+    def _start(cls, function: Function, args: tuple) -> AsyncCall[object]:
         store = function._store
         resources = ExitStack()
-        state = None
         try:
             resources.enter_context(store._operation())
             signature = function._signature()
             params = store._bridge.encode_arguments(store, signature, args)
-            outputs = (_Slot * len(signature.results))()
-            state = _Pending(store)
             executor = store._api.executor_create(
                 store._native_config, store._statistics
             )
             if not executor:
                 raise WasmEdgeError("create async executor", "native allocation failed")
             resources.callback(store._api.executor_delete, executor)
-            if store._statistics and store._cost_limit is not None:
-                set_limit(store._runtime, store._statistics, store._cost_limit)
+            store._restore_cost_limit()
+            api = _async_api(store._bridge)
+            plan = (
+                partial(api.start, executor, function._handle, params, len(params)),
+                len(signature.results),
+                partial(store._bridge.decode_results, store),
+            )
+            return cls._launch(resources.pop_all(), api, store, lambda _: plan)
+        finally:
+            resources.close()
+
+    @classmethod
+    def _launch(cls, resources, api, store, prepare):
+        state = None
+        try:
+            state = _Pending(api, store)
             call = cls.__new__(cls)
             call._state = state
             worker = Thread(
                 target=state.collect,
-                args=(resources, store, executor, function._handle, params, outputs),
+                args=(resources, prepare),
                 name="wasmedge-async",
                 daemon=False,
             )
@@ -178,12 +199,12 @@ class AsyncCall:
         done, _ = wait((self._state.future,), timeout=timeout)
         return bool(done)
 
-    def result(self, timeout: float | None = None) -> object:
+    def result(self, timeout: float | None = None) -> _T:
         """Return the result or raise the execution error or TimeoutError."""
         self._state.check_wait()
         return self._state.future.result(timeout=timeout)
 
-    async def _await_result(self):
+    async def _await_result(self) -> _T:
         self._state.check_wait()
         try:
             return await asyncio.wrap_future(self._state.future)
@@ -191,5 +212,5 @@ class AsyncCall:
             self.cancel()
             raise
 
-    def __await__(self) -> Generator[object, None, object]:
+    def __await__(self) -> Generator[object, None, _T]:
         return self._await_result().__await__()
