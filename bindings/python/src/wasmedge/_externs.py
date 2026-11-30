@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import sys
+import weakref
 from dataclasses import dataclass
 from functools import cache
 
@@ -86,6 +87,7 @@ class _ExternAPI:
         self.is_64 = declare("LimitIs64Bit", ct.c_bool, ptr)
         self.tag_signature = declare("TagTypeGetFunctionType", ptr, ptr)
         self.pages = declare("MemoryInstanceGetPageSize", u64, ptr)
+        self.pointer = declare("MemoryInstanceGetPointer", ptr, ptr, u64, u64)
         self.read = declare("MemoryInstanceGetData", Result, ptr, ptr, u64, u64)
         self.write = declare("MemoryInstanceSetData", Result, ptr, ptr, u64, u64)
         self.grow_memory = declare("MemoryInstanceGrowPage", Result, ptr, u64)
@@ -159,6 +161,32 @@ class Memory(_Extern):
         if length > sys.maxsize:
             raise OverflowError("memory range exceeds Python buffer size")
         return offset, length
+
+    def view(self, offset: int, length: int, *, readonly: bool = False) -> memoryview:
+        """Borrow a byte range until its last view or buffer consumer is released.
+
+        Use as a context manager for a bounded borrow. The store is busy while
+        the backing buffer is referenced. Host callbacks use read() and write().
+        """
+        with self._access():
+            store = self._store
+            if store._in_callback():
+                raise BufferError("use memory.read() or write() in a host callback")
+            if not isinstance(readonly, bool):
+                raise TypeError("readonly must be a bool")
+            offset, length = self._range(offset, length)
+            array_type = ct.c_ubyte * length
+            if length:
+                pointer = self._api.pointer(self._handle, offset, length)
+                if not pointer:
+                    raise WasmEdgeError("view memory", "native pointer unavailable")
+                buffer = array_type.from_address(pointer)
+            else:
+                buffer = array_type()
+            weakref.finalize(buffer, store._release_memory_view).atexit = False
+            store._memory_exported = True
+            view = memoryview(buffer).cast("B")
+            return view.toreadonly() if readonly else view
 
     def read(self, offset: int, length: int) -> bytes:
         with self._access():

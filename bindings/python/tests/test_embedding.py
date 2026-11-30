@@ -3,6 +3,7 @@
 
 import gc
 import unittest
+import weakref
 from pathlib import Path
 
 from wasmedge import (
@@ -13,6 +14,7 @@ from wasmedge import (
     MemoryType,
     Proposal,
     Store,
+    StoreBusyError,
     StoreClosedError,
     TableType,
     TagType,
@@ -143,6 +145,68 @@ class EmbeddingTests(unittest.TestCase):
                 memory.grow(1)
         with self.assertRaises(StoreClosedError):
             memory.read(0, 0)
+
+    def test_zero_copy_memory_view_and_store_lease(self):
+        with Store() as store:
+            exports = store.instantiate(store.module_from_file(GUEST)).exports
+            memory = exports["memory"]
+            grow = exports["grow"]
+            load = exports["read_byte"]
+            with memory.view(65532, 4) as root:
+                self.assertIsInstance(root, memoryview)
+                self.assertEqual(root.format, "B")
+                root[:] = b"abcd"
+                tail = root[2:]
+                backing = tail.obj
+                with self.assertRaises(StoreBusyError):
+                    store.close()
+                with self.assertRaises(StoreBusyError):
+                    memory.grow(1)
+                with self.assertRaises(StoreBusyError):
+                    grow(1)
+                with self.assertRaises(StoreBusyError):
+                    grow.call_async(1)
+            with self.assertRaises(ValueError):
+                root.tobytes()
+            tail[:] = b"XY"
+            tail.release()
+            with self.assertRaises(StoreBusyError):
+                store.close()
+            del backing
+            self.assertEqual(load(65535), ord("Y"))
+            self.assertEqual(memory.read(65532, 4), b"abXY")
+            self.assertEqual(grow(1), 1)
+            with memory.view(65532, 4, readonly=True) as view:
+                self.assertTrue(view.readonly)
+                self.assertEqual(view.tobytes(), b"abXY")
+                with self.assertRaises(TypeError):
+                    view[0] = 0
+            limit = memory.size * 65536
+            with memory.view(limit, 0) as empty:
+                self.assertEqual(len(empty), 0)
+            with self.assertRaises(IndexError):
+                memory.view(limit, 1)
+            with self.assertRaises(OverflowError):
+                memory.view(-1, 0)
+            with self.assertRaises(TypeError):
+                memory.view(0, 1, readonly=1)
+        with self.assertRaises(StoreClosedError):
+            memory.view(0, 1)
+
+    def test_derived_memory_view_keeps_store_and_releases_it(self):
+        def borrow():
+            store = Store()
+            exports = store.instantiate(store.module_from_file(GUEST)).exports
+            return exports["memory"].view(4, 4)[1:], weakref.ref(store)
+
+        view, store_ref = borrow()
+        gc.collect()
+        self.assertIsNotNone(store_ref())
+        view[:] = b"xyz"
+        self.assertEqual(view.tobytes(), b"xyz")
+        view.release()
+        gc.collect()
+        self.assertIsNone(store_ref())
 
     def test_globals_and_funcref_table(self):
         with Store() as store, Store() as other:

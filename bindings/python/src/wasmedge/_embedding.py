@@ -456,6 +456,7 @@ class Store(_NativeObject):
         self._lock = Lock()
         self._closed = False
         self._busy = False
+        self._memory_exported = False
         self._callback_exception = None
         self._callbacks = {}
         self._callback_thread = local()
@@ -596,14 +597,22 @@ class Store(_NativeObject):
             if self._callback_exception is None:
                 self._callback_exception = error
 
+    def _release_memory_view(self):
+        self._memory_exported = False
+
+    def _require_idle(self, operation):
+        if self._busy:
+            raise StoreBusyError(operation, "another operation is active")
+        if self._memory_exported:
+            raise StoreBusyError(operation, "a zero-copy memory view is still exported")
+
     @contextmanager
     def _operation(self):
         with native_activity():
             with self._lock:
                 if self._closed:
                     raise StoreClosedError("access store", "store is closed")
-                if self._busy:
-                    raise StoreBusyError("access store", "another operation is active")
+                self._require_idle("access store")
                 self._busy = True
             try:
                 yield
@@ -618,8 +627,7 @@ class Store(_NativeObject):
     @native_activity()
     def close(self) -> None:
         with self._lock:
-            if self._busy:
-                raise StoreBusyError("close store", "another operation is active")
+            self._require_idle("close store")
             if self._closed:
                 return
             self._closed = True

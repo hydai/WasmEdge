@@ -335,6 +335,8 @@ class HostModuleTests(unittest.TestCase):
                     with self.assertRaises(TypeError):
                         duplicate(caller)
                 memory = caller.memory()
+                with self.assertRaises(BufferError):
+                    memory.view(0, 5)
                 self.assertEqual(memory.read(0, 5), b"guest")
                 memory.write(0, b"saved")
                 retained.extend((caller, memory))
