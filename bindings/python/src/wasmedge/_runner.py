@@ -15,8 +15,10 @@ from ._capi import (
     get_runtime,
     new_vm,
 )
+from ._logging import native_activity
 from ._wasi import (
     PathLike,
+    Preopen,
     Stream,
     check_fds,
     duplicate_streams,
@@ -32,12 +34,13 @@ class RunResult:
     exit_code: int
 
 
+@native_activity()
 def run_wasi(
     module: PathLike,
     *,
     args: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
-    preopens: Mapping[str, PathLike] | None = None,
+    preopens: Mapping[str, PathLike | Preopen] | None = None,
     stdin: Stream = 0,
     stdout: Stream = 1,
     stderr: Stream = 2,

@@ -7,6 +7,7 @@ import ctypes as ct
 import os
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
+from dataclasses import dataclass, KW_ONLY
 from pathlib import Path
 from typing import Protocol
 
@@ -20,6 +21,19 @@ class _HasFileno(Protocol):
 
 PathLike = str | os.PathLike[str]
 Stream = int | _HasFileno
+
+
+@dataclass(frozen=True, slots=True)
+class Preopen:
+    """A directory mapping with optional read-only WASI rights."""
+
+    path: PathLike
+    _: KW_ONLY
+    read_only: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.read_only, bool):
+            raise TypeError("read_only must be a bool")
 
 
 def _strings(values: Sequence[bytes]):
@@ -44,11 +58,12 @@ def _guest_directory_name(path: str) -> str:
     return "/".join(parts) or "/"
 
 
-def _directories(preopens: Mapping[str, PathLike] | None):
+def _directories(preopens: Mapping[str, PathLike | Preopen] | None):
     values = []
     names = set()
     for guest, host in (preopens or {}).items():
-        directory = Path(host).resolve(strict=True)
+        mapping = host if isinstance(host, Preopen) else Preopen(host)
+        directory = Path(mapping.path).resolve(strict=True)
         if not directory.is_dir():
             raise NotADirectoryError(str(directory))
         if not guest or ":" in guest or ":" in str(directory):
@@ -59,7 +74,8 @@ def _directories(preopens: Mapping[str, PathLike] | None):
         if name in names:
             raise ValueError(f"duplicate WASI directory mapping for {name!r}")
         names.add(name)
-        values.append(guest.encode() + b":" + os.fsencode(directory))
+        mode = b":readonly" if mapping.read_only else b""
+        values.append(guest.encode() + b":" + os.fsencode(directory) + mode)
     return _strings(values)
 
 
@@ -75,7 +91,7 @@ def _environment(env: Mapping[str, str] | None):
 def wasi_parameters(
     argv: Sequence[str],
     env: Mapping[str, str] | None,
-    preopens: Mapping[str, PathLike] | None,
+    preopens: Mapping[str, PathLike | Preopen] | None,
     *,
     program_name: bytes | None = None,
 ):

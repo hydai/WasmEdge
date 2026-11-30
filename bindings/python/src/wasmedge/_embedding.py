@@ -15,7 +15,9 @@ from typing import Never, Self, SupportsIndex, TypeVar
 
 from . import _config, _externs, _wasi
 from ._bridge import FuncType, ValType, get_bridge
-from ._capi import TERMINATED, String, WasmEdgeError, get_runtime, new_wasi_nn
+from ._capi import TERMINATED, String, WasmEdgeError, get_runtime, new_wasi_nn, unsigned
+from ._logging import native_activity
+from ._plugins import Plugin, create_plugin_module
 from ._embedding_capi import KINDS, Bytes, embedding_api
 from ._wasi_nn import Model, _Accelerator, _preloads
 
@@ -176,6 +178,15 @@ class Function(_Handle):
 _Export = Function | _externs.Memory | _externs.Global | _externs.Table | _externs.Tag
 
 
+def _export_names(api, module):
+    result = []
+    for count, listing in api.instance_names:
+        names = (String * count(module))()
+        listing(module, names, len(names))
+        result.extend(_text(name) for name in names)
+    return result
+
+
 class _Exports(Mapping[str, _Export]):
     def __init__(self, instance: Instance):
         self._instance = instance
@@ -193,12 +204,7 @@ class _Exports(Mapping[str, _Export]):
         instance = self._instance
         store = instance._store
         with store._operation():
-            result = []
-            for count, listing in store._api.instance_names:
-                names = (String * count(instance._handle))()
-                listing(instance._handle, names, len(names))
-                result.extend(_text(name) for name in names)
-            return iter(result)
+            return iter(_export_names(store._api, instance._handle))
 
     def __len__(self) -> int:
         instance = self._instance
@@ -211,6 +217,12 @@ class _Exports(Mapping[str, _Export]):
 
 class Instance(_Handle):
     """An independent core module instance with a lazy mapping of its exports."""
+
+    @property
+    def name(self) -> str:
+        """The native module name, which can differ from its import alias."""
+        with self._store._operation():
+            return _text(self._store._api.module_name(self._handle))
 
     @property
     def exports(self) -> Mapping[str, _Export]:
@@ -226,6 +238,15 @@ class WasiInstance(Instance):
         """Most recent proc_exit status, initially zero."""
         with self._store._operation():
             return self._store._runtime.exit_code(self._handle)
+
+    def duplicate_fd(self, guest_fd: int) -> int:
+        """Return a caller-owned POSIX descriptor for an open WASI guest descriptor."""
+        with self._store._operation():
+            number = unsigned(guest_fd, 32)
+            handle = ct.c_uint64()
+            if self._store._runtime.native_fd(self._handle, number, ct.byref(handle)):
+                raise KeyError(number)
+            return os.dup(handle.value)
 
 
 class Caller(_NativeObject):
@@ -250,6 +271,24 @@ class Caller(_NativeObject):
             raise StoreBusyError("access caller", "caller belongs to another thread")
         yield
 
+    @property
+    def store(self) -> Store:
+        with self._access():
+            return self._store
+
+    @property
+    def module_name(self) -> str | None:
+        """Name of the calling module, or None for a direct host call."""
+        with self._access():
+            module = self._store._api.frame_module(self._frame)
+            return _text(self._store._api.module_name(module)) if module else None
+
+    @property
+    def export_names(self) -> tuple[str, ...]:
+        with self._access():
+            module = self._store._api.frame_module(self._frame)
+            return tuple(_export_names(self._store._api, module)) if module else ()
+
     def memory(self, index: int = 0) -> _externs.Memory:
         with self._access():
             return _externs.caller_memory(self._store, self._frame, index, self._access)
@@ -258,6 +297,7 @@ class Caller(_NativeObject):
 class HostModule(Instance):
     """A module of host functions, memories, globals and tables for guest imports."""
 
+    data: object
     _registered = False
 
     def _check_export(self, name: String, kind: str) -> String:
@@ -383,6 +423,7 @@ class HostModule(Instance):
 class Store(_NativeObject):
     """Own a collection of core Wasm modules, instances and host callbacks."""
 
+    @native_activity()
     def __init__(self, config: _config.Config | None = None) -> None:
         if config is None:
             config = _config.Config()
@@ -446,22 +487,24 @@ class Store(_NativeObject):
 
     @contextmanager
     def _operation(self):
-        with self._lock:
-            if self._closed:
-                raise StoreClosedError("access store", "store is closed")
-            if self._busy:
-                raise StoreBusyError("access store", "another operation is active")
-            self._busy = True
-        try:
-            yield
-        finally:
+        with native_activity():
             with self._lock:
-                error = self._callback_exception
-                self._callback_exception = None
-                self._busy = False
-            if error is not None:
-                raise error from None
+                if self._closed:
+                    raise StoreClosedError("access store", "store is closed")
+                if self._busy:
+                    raise StoreBusyError("access store", "another operation is active")
+                self._busy = True
+            try:
+                yield
+            finally:
+                with self._lock:
+                    error = self._callback_exception
+                    self._callback_exception = None
+                    self._busy = False
+                if error is not None:
+                    raise error from None
 
+    @native_activity()
     def close(self) -> None:
         with self._lock:
             if self._busy:
@@ -553,7 +596,7 @@ class Store(_NativeObject):
                 self._registered[name] = instance
             return instance
 
-    def host_module(self, name: str) -> HostModule:
+    def host_module(self, name: str, *, data: object = None) -> HostModule:
         with self._operation():
             native = self._own(
                 self._api.module_create(_name(name)),
@@ -561,7 +604,7 @@ class Store(_NativeObject):
                 "host module",
             )
             module = HostModule._from_handle(self, native)
-            module._name = name
+            module.data = data
             return module
 
     def _register_import(self, instance: Instance, name: str) -> None:
@@ -571,11 +614,14 @@ class Store(_NativeObject):
         self._runtime.check("register host module", result)
         self._registered[name] = instance
 
-    def register(self, module: HostModule, *, name: str | None = None) -> None:
+    def register(self, module: Instance, *, name: str | None = None) -> None:
         with self._operation():
-            self._check_owner(module, HostModule)
-            self._register_import(module, module._name if name is None else name)
-            module._registered = True
+            self._check_owner(module, Instance)
+            if name is None:
+                name = _text(self._api.module_name(module._handle))
+            self._register_import(module, name)
+            if isinstance(module, HostModule):
+                module._registered = True
 
     @contextmanager
     def _new_import(self, name: str) -> Iterator[ExitStack]:
@@ -598,7 +644,7 @@ class Store(_NativeObject):
         *,
         argv: Sequence[str] = (),
         env: Mapping[str, str] | None = None,
-        preopens: Mapping[str, _wasi.PathLike] | None = None,
+        preopens: Mapping[str, _wasi.PathLike | _wasi.Preopen] | None = None,
         stdin: _wasi.Stream = 0,
         stdout: _wasi.Stream = 1,
         stderr: _wasi.Stream = 2,
@@ -620,6 +666,55 @@ class Store(_NativeObject):
             _wasi.check_fds(self._runtime, native, dirs, fds)
             self._register_import(wasi, name)
             return wasi
+
+    def register_plugin(
+        self, plugin: Plugin | str, module: str, *, name: str | None = None
+    ) -> Instance:
+        """Create a loaded plugin module and register its factory name or supplied alias."""
+        alias = module if name is None else name
+        plugin_name = plugin.name if isinstance(plugin, Plugin) else plugin
+        with self._new_import(alias) as resources:
+            _name(alias)
+            _name(plugin_name)
+            _name(module)
+            native = create_plugin_module(self._runtime, plugin_name, module)
+            resources.callback(self._api.module_delete, native)
+            instance = Instance._from_handle(self, native)
+            self._register_import(instance, alias)
+            return instance
+
+    @property
+    def modules(self) -> Mapping[str, Instance]:
+        """Snapshot of the names available to newly instantiated guests."""
+        with self._operation():
+            return dict(self._registered)
+
+    def unregister(self, name: str) -> None:
+        """Remove an import name. Existing instances and exports retain their providers."""
+        with self._operation():
+            if name not in self._registered:
+                raise KeyError(name)
+            replacement = self._api.store_create()
+            if not replacement:
+                raise WasmEdgeError("unregister module", "native allocation failed")
+            try:
+                for alias, instance in self._registered.items():
+                    if alias != name:
+                        self._runtime.check(
+                            "relink import",
+                            self._api.register_host(
+                                self._executor,
+                                replacement,
+                                instance._handle,
+                                _name(alias),
+                            ),
+                        )
+                self._resources.callback(self._api.store_delete, replacement)
+            except BaseException:
+                self._api.store_delete(replacement)
+                raise
+            self._handle = replacement
+            del self._registered[name]
 
     def register_wasi_nn(
         self, *, models: Sequence[Model] = (), accelerator: _Accelerator = "cpu"

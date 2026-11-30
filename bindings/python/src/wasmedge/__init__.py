@@ -31,7 +31,10 @@ from ._externs import (
     Tag,
     TagType,
 )
+from ._logging import LogCapture, LogLevel, LogRecord, capture_logs, set_log_level
+from ._plugins import Plugin, RuntimeVersion, load_plugins, plugins, runtime_version
 from ._runner import RunResult, run_wasi
+from ._wasi import Preopen
 from ._wasi_nn import Model
 
 __all__ = [
@@ -46,12 +49,18 @@ __all__ = [
     "ImportType",
     "Instance",
     "Limits",
+    "LogCapture",
+    "LogLevel",
+    "LogRecord",
     "Memory",
     "MemoryType",
     "Model",
     "Module",
+    "Plugin",
+    "Preopen",
     "Proposal",
     "RunResult",
+    "RuntimeVersion",
     "Statistics",
     "Store",
     "StoreBusyError",
@@ -64,5 +73,10 @@ __all__ = [
     "WasiInstance",
     "WasmEdgeError",
     "WasmTerminationError",
+    "capture_logs",
+    "load_plugins",
+    "plugins",
     "run_wasi",
+    "runtime_version",
+    "set_log_level",
 ]
