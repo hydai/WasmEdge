@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.27,<2", "patchelf>=0.17; sys_platform == 'linux'"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wasmedge-wasi-ggml-cuda"
+version = "0.18.1"
+description = "CUDA 12 GGML backend for the WasmEdge Python WASI runner"
+requires-python = ">=3.11"
+license-files = ["licenses/*.txt"]
+dependencies = [
+  "wasmedge-wasi==0.18.1",
+  "nvidia-cuda-runtime-cu12==12.0.146",
+  "nvidia-cublas-cu12==12.0.2.224",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wasmedge_ggml_cuda"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "native_wheel.py"
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "pyproject.toml"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"../hatch_build.py" = "native_wheel.py"

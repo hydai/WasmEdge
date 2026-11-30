@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling>=1.27,<2", "patchelf>=0.17; sys_platform == 'linux'"]
+build-backend = "hatchling.build"
+
+[project]
+name = "wasmedge-wasi"
+version = "0.18.1"
+description = "Run WASI applications with the packaged WasmEdge runtime and GGML backend"
+readme = "README.md"
+requires-python = ">=3.11"
+license-files = ["licenses/*.txt"]
+
+[project.optional-dependencies]
+cuda = ["wasmedge-wasi-ggml-cuda==0.18.1"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/wasmedge"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "hatch_build.py", "licenses", "pyproject.toml", "README.md"]

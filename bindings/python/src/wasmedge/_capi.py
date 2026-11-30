@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The WasmEdge Authors
+
+"""Private WasmEdge 0.18.1 C API declarations for Preview 1 commands."""
+
+import ctypes as ct
+import os
+import sys
+from contextlib import contextmanager
+from importlib.util import find_spec
+from pathlib import Path
+from threading import Lock
+
+
+WASI_HOST_REGISTRATION = 0
+TERMINATED = 1
+
+
+class WasmEdgeError(RuntimeError):
+    """A runtime or plugin failure, with native error details when available."""
+
+    def __init__(
+        self,
+        operation: str,
+        message: str,
+        *,
+        category: int | None = None,
+        code: int | None = None,
+    ) -> None:
+        self.operation = operation
+        self.category = category
+        self.code = code
+        self.message = message
+        super().__init__(f"{operation}: {message}")
+
+
+class String(ct.Structure):
+    _fields_ = [("length", ct.c_uint32), ("buf", ct.POINTER(ct.c_char))]
+
+    @classmethod
+    def wrap(cls, value: bytes):
+        return cls(len(value), ct.create_string_buffer(value))
+
+
+class Result(ct.Structure):
+    _fields_ = [("code", ct.c_uint32)]
+
+
+class Runtime:
+    def __init__(self) -> None:
+        self.plugin: Path | None = None
+        self.root = Path(__file__).resolve().parent / "_native"
+        library = (
+            "libwasmedge.0.dylib" if sys.platform == "darwin" else "libwasmedge.so.0"
+        )
+        path = self.root / "lib" / library
+        try:
+            mode = ct.RTLD_GLOBAL if sys.platform == "linux" else ct.DEFAULT_MODE
+            self.lib = ct.CDLL(str(path), mode=mode)
+        except OSError as exc:
+            raise WasmEdgeError("load runtime", str(exc)) from exc
+
+        def declare(name, restype, *argtypes):
+            function = getattr(self.lib, f"WasmEdge_{name}")
+            function.restype = restype
+            function.argtypes = argtypes
+            return function
+
+        string = ct.c_char_p
+        strings = ct.POINTER(string)
+        ptr = ct.c_void_p
+        u32 = ct.c_uint32
+        i32 = ct.c_int32
+        self.configure_create = declare("ConfigureCreate", ptr)
+        self.configure_delete = declare("ConfigureDelete", None, ptr)
+        self.enable_host = declare("ConfigureAddHostRegistration", None, ptr, ct.c_int)
+        self.vm_create = declare("VMCreate", ptr, ptr, ptr)
+        self.vm_delete = declare("VMDelete", None, ptr)
+        self.import_module = declare("VMGetImportModuleContext", ptr, ptr, ct.c_int)
+        self.init_wasi = declare(
+            "ModuleInstanceInitWASIWithFds",
+            None,
+            ptr,
+            strings,
+            u32,
+            strings,
+            u32,
+            strings,
+            u32,
+            i32,
+            i32,
+            i32,
+        )
+        self.native_fd = declare(
+            "ModuleInstanceWASIGetNativeHandler", u32, ptr, i32, ct.POINTER(ct.c_uint64)
+        )
+        self.exit_code = declare("ModuleInstanceWASIGetExitCode", u32, ptr)
+        self.loader_create = declare("LoaderCreate", ptr, ptr)
+        self.loader_delete = declare("LoaderDelete", None, ptr)
+        self.parse_file = declare(
+            "LoaderParseFromFile", Result, ptr, ct.POINTER(ptr), string
+        )
+        self.ast_delete = declare("ASTModuleDelete", None, ptr)
+        self.import_count = declare("ASTModuleListImportsLength", u32, ptr)
+        self.imports = declare("ASTModuleListImports", u32, ptr, ct.POINTER(ptr), u32)
+        self.import_name = declare("ImportTypeGetModuleName", String, ptr)
+        self.load = declare("VMLoadWasmFromASTModule", Result, ptr, ptr)
+        self.validate = declare("VMValidate", Result, ptr)
+        self.instantiate = declare("VMInstantiate", Result, ptr)
+        self.signature = declare("VMGetFunctionType", ptr, ptr, String)
+        self.arity = declare("FunctionTypeGetParametersLength", u32, ptr)
+        self.results = declare("FunctionTypeGetReturnsLength", u32, ptr)
+        self.execute = declare("VMExecute", Result, ptr, String, ptr, u32, ptr, u32)
+        self.result_ok = declare("ResultOK", ct.c_bool, Result)
+        self.category = declare("ResultGetCategory", ct.c_int, Result)
+        self.code = declare("ResultGetCode", u32, Result)
+        self.describe = declare("ResultGetMessage", string, Result)
+        self.plugin_load = declare("PluginLoadFromPath", None, string)
+        self.plugin_find = declare("PluginFind", ptr, String)
+        self.set_preloads = declare("PluginInitWASINN", None, strings, u32)
+
+    def check(self, operation: str, result: Result) -> None:
+        if not self.result_ok(result):
+            raise WasmEdgeError(
+                operation,
+                self.describe(result).decode("utf-8", "replace"),
+                code=self.code(result),
+                category=self.category(result),
+            )
+
+    @contextmanager
+    def parsed_module(self, path: Path):
+        encoded = os.fsencode(path)
+        if b"\0" in encoded:
+            raise ValueError("module path cannot contain a NUL byte")
+        loader = self.loader_create(None)
+        if not loader:
+            raise WasmEdgeError("create loader", "native allocation failed")
+        module = ct.c_void_p()
+        try:
+            self.check("load", self.parse_file(loader, ct.byref(module), encoded))
+            yield module
+        finally:
+            self.ast_delete(module)
+            self.loader_delete(loader)
+
+    def needs_nn(self, module) -> bool:
+        imports = (ct.c_void_p * self.import_count(module))()
+        self.imports(module, imports, len(imports))
+        for item in imports:
+            name = self.import_name(item)
+            if (
+                name.length == len(b"wasi_ephemeral_nn")
+                and ct.string_at(name.buf, name.length) == b"wasi_ephemeral_nn"
+            ):
+                return True
+        return False
+
+    def select_plugin(self, cuda: bool) -> None:
+        root = self.root
+        if cuda:
+            spec = find_spec("wasmedge_ggml_cuda")
+            if spec is None or not spec.submodule_search_locations:
+                raise WasmEdgeError("load CUDA plugin", "install the SDK's cuda extra")
+            root = Path(next(iter(spec.submodule_search_locations))) / "_native"
+        suffix = ".dylib" if sys.platform == "darwin" else ".so"
+        path = root / "plugin" / f"libwasmedgePluginWasiNN{suffix}"
+        if self.plugin == path:
+            return
+        if sys.platform == "linux":
+            try:
+                with open(
+                    "/proc/cpuinfo", encoding="ascii", errors="replace"
+                ) as cpuinfo:
+                    flags = [
+                        line.split(":", 1)[1].split()
+                        for line in cpuinfo
+                        if line.partition(":")[0].strip() == "flags"
+                    ]
+            except OSError as exc:
+                raise WasmEdgeError(
+                    "load plugin", "could not check for CPU feature BMI2"
+                ) from exc
+            if not flags or not all("bmi2" in features for features in flags):
+                raise WasmEdgeError(
+                    "load plugin", "the packaged GGML backend requires x86 BMI2"
+                )
+        if self.plugin is not None:
+            raise WasmEdgeError(
+                "load plugin",
+                "a different WASI-NN plugin is already active. Use a fresh process",
+            )
+        name = String.wrap(b"wasi_nn")
+        if self.plugin_find(name):
+            raise WasmEdgeError(
+                "load plugin", "another embedder has already registered wasi_nn"
+            )
+        if not path.is_file():
+            raise WasmEdgeError("load plugin", f"packaged plugin missing: {path}")
+        self.plugin_load(os.fsencode(path))
+        if not self.plugin_find(name):
+            raise WasmEdgeError(
+                "load plugin", f"cannot load {path}. Check its native dependencies"
+            )
+        self.plugin = path
+
+
+_creation_lock = Lock()
+_runtime: Runtime | None = None
+
+
+def get_runtime() -> Runtime:
+    global _runtime
+    with _creation_lock:
+        if _runtime is None:
+            _runtime = Runtime()
+        return _runtime
+
+
+def new_vm(runtime: Runtime, preloads, use_nn: bool, cuda: bool) -> int:
+    with _creation_lock:
+        if use_nn:
+            runtime.select_plugin(cuda)
+        conf = runtime.configure_create()
+        if not conf:
+            raise WasmEdgeError("create configuration", "native allocation failed")
+        try:
+            runtime.enable_host(conf, WASI_HOST_REGISTRATION)
+            if runtime.plugin is None:
+                vm = runtime.vm_create(conf, None)
+            else:
+                runtime.set_preloads(preloads, len(preloads))
+                try:
+                    vm = runtime.vm_create(conf, None)
+                finally:
+                    runtime.set_preloads((ct.c_char_p * 0)(), 0)
+        finally:
+            runtime.configure_delete(conf)
+        if not vm:
+            raise WasmEdgeError("create VM", "native allocation failed")
+        return vm
