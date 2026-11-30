@@ -57,6 +57,7 @@ class EmbeddingAPI:
             "ExecutorRegisterImportWithAlias", Result, ptr, ptr, ptr, String
         )
         self.module_name = declare("ModuleInstanceGetModuleName", String, ptr)
+        self.frame_executor = declare("CallingFrameGetExecutor", ptr, ptr)
         self.frame_module = declare("CallingFrameGetModuleInstance", ptr, ptr)
         self.module_create = declare("ModuleInstanceCreate", ptr, String)
         self.module_delete = declare("ModuleInstanceDelete", None, ptr)

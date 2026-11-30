@@ -16,7 +16,15 @@ from typing import Never, Self, TypeVar
 from . import _config, _externs, _wasi
 from ._async import AsyncCall
 from ._bridge import FuncType, ValType, get_bridge
-from ._capi import TERMINATED, String, WasmEdgeError, get_runtime, new_wasi_nn, unsigned
+from ._capi import (
+    TERMINATED,
+    String,
+    WasmEdgeError,
+    _ExecutionInterrupted,
+    get_runtime,
+    new_wasi_nn,
+    unsigned,
+)
 from ._logging import native_activity
 from ._plugins import Plugin, create_plugin_module
 from ._embedding_capi import KINDS, Bytes, embedding_api
@@ -169,9 +177,9 @@ class Function(_Handle):
 
     def __call__(self, *args: object) -> object:
         store = self._store
-        with store._operation():
+        with store._invocation() as executor:
             return store._bridge.invoke(
-                store, store._executor, self._handle, self._signature(), args
+                store, executor, self._handle, self._signature(), args
             )
 
     def call_async(self, *args: object) -> AsyncCall:
@@ -512,16 +520,50 @@ class Store(_NativeObject):
             return _config.snapshot(self._runtime, self._statistics, self._config)
 
     def _in_callback(self):
-        return getattr(self._callback_thread, "active", False)
+        return getattr(self._callback_thread, "frame", None) is not None
 
     @contextmanager
-    def _callback_scope(self):
-        previous = self._in_callback()
-        self._callback_thread.active = True
+    def _callback_scope(self, frame):
+        thread = self._callback_thread
+        previous = getattr(thread, "frame", None)
+        thread.frame = frame
         try:
             yield
+            self._check_callback_interruption()
         finally:
-            self._callback_thread.active = previous
+            thread.frame = previous
+            if previous is None:
+                thread.interruption = None
+
+    def _check_callback_interruption(self):
+        interruption = getattr(self._callback_thread, "interruption", None)
+        if interruption is not None:
+            raise interruption
+
+    @contextmanager
+    def _invocation(self):
+        thread = self._callback_thread
+        frame = getattr(thread, "frame", None)
+        if frame is None:
+            with self._operation():
+                yield self._executor
+            return
+        self._check_callback_interruption()
+        executor = self._api.frame_executor(frame)
+        if not executor:
+            raise WasmEdgeError("invoke", "calling frame has no executor")
+        previous = getattr(thread, "errors", None)
+        errors = []
+        thread.errors = errors
+        try:
+            yield executor
+        except _ExecutionInterrupted as interrupted:
+            thread.interruption = interrupted
+            raise
+        finally:
+            thread.errors = previous
+            if errors:
+                raise errors[0] from None
 
     def reset_statistics(self) -> None:
         """Clear accumulated counters and time while preserving the cost schedule."""
@@ -545,6 +587,11 @@ class Store(_NativeObject):
             )
 
     def _save_exception(self, error):
+        errors = getattr(self._callback_thread, "errors", None)
+        if errors is not None:
+            if not errors:
+                errors.append(error)
+            return
         with self._lock:
             if self._callback_exception is None:
                 self._callback_exception = error

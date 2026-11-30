@@ -298,7 +298,7 @@ class Bridge:
 
         def callback(frame, params, param_len, outputs, output_len, success):
             try:
-                with store._callback_scope():
+                with store._callback_scope(frame):
                     if param_len != len(signature.params) or output_len != len(
                         signature.results
                     ):
@@ -329,7 +329,7 @@ class Bridge:
                     ]
                     for i, slot in enumerate(encoded):
                         outputs[i] = slot
-                    success[0] = 1
+                success[0] = 1
             except BaseException as exc:
                 store._save_exception(exc)
 

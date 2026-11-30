@@ -16,14 +16,11 @@ from threading import Lock, Thread
 from typing import TYPE_CHECKING
 
 from ._bridge import _Slot, _Slots
-from ._capi import Result, WasmEdgeError
+from ._capi import Result, WasmEdgeError, _ExecutionInterrupted
 from ._config import set_limit
 
 if TYPE_CHECKING:
     from ._embedding import Function
-
-
-_INTERRUPTED = 0x07
 
 
 class _AsyncAPI:
@@ -92,12 +89,12 @@ class _Pending:
                         self.native = None
                         self.finished = True
                     self.api.delete(native)
-                if self.requested and status.code == _INTERRUPTED:
-                    raise CancelledError()
                 result = store._bridge.decode_results(store, status, outputs)
         except BaseException as exc:
             with self.lock:
                 self.finished = True
+            if self.requested and isinstance(exc, _ExecutionInterrupted):
+                exc = CancelledError()
             self.future.set_exception(exc)
         else:
             self.future.set_result(result)

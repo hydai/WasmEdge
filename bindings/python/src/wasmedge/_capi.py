@@ -15,6 +15,7 @@ from threading import Lock
 
 WASI_HOST_REGISTRATION = 0
 TERMINATED = 1
+_INTERRUPTED = 0x07
 
 
 class WasmEdgeError(RuntimeError):
@@ -33,6 +34,10 @@ class WasmEdgeError(RuntimeError):
         self.code = code
         self.message = message
         super().__init__(f"{operation}: {message}")
+
+
+class _ExecutionInterrupted(WasmEdgeError):
+    """The native executor consumed an interruption request."""
 
 
 def unsigned(value, bits: int) -> int:
@@ -120,7 +125,10 @@ class Runtime:
 
     def check(self, operation: str, result: Result) -> None:
         if not self.result_ok(result):
-            raise WasmEdgeError(
+            error = (
+                _ExecutionInterrupted if result.code == _INTERRUPTED else WasmEdgeError
+            )
+            raise error(
                 operation,
                 self.describe(result).decode("utf-8", "replace"),
                 code=self.code(result),

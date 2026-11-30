@@ -343,7 +343,9 @@ class HostModuleTests(unittest.TestCase):
                 with self.assertRaises(StoreBusyError):
                     store.close()
                 with self.assertRaises(StoreBusyError):
-                    double(left)
+                    double.call_async(left)
+                with self.assertRaises(StoreBusyError):
+                    executor.submit(double, left).result(timeout=5)
                 with self.assertRaises(StoreBusyError):
                     executor.submit(memory.read, 0, 1).result(timeout=5)
                 with self.assertRaises(StoreBusyError):
@@ -362,6 +364,40 @@ class HostModuleTests(unittest.TestCase):
                 retained[0].memory()
             with self.assertRaises(StoreClosedError):
                 retained[1].read(0, 5)
+
+    def test_nested_guest_calls_restore_frames_and_propagate_python_exceptions(self):
+        problem = LookupError("nested callback failed")
+        with Store() as store:
+            trap = store.instantiate(
+                store.module_from_file(FIXTURES / "embedding.wasm")
+            ).exports["trap"]
+            host = store.host_module("env")
+
+            @host.function("add", **SIGNATURE, with_caller=True)
+            def add(caller, left, right):
+                recurse = caller.exports["double"]
+                if left == 0:
+                    raise problem
+                if left == 1:
+                    return recurse(0)
+                if left == 2:
+                    with self.assertRaises(LookupError) as caught:
+                        recurse(1)
+                    self.assertIs(caught.exception, problem)
+                    with self.assertRaises(WasmEdgeError):
+                        trap()
+                    self.assertEqual(caller.memory().read(0, 5), b"guest")
+                    return 10
+                return recurse(left - 1) + right
+
+            store.register(host)
+            double = store.instantiate(store.module_from_file(BINARY)).exports["double"]
+            for invoke in (double, lambda n: double.call_async(n).result(5)):
+                self.assertEqual(invoke(4), 17)
+                with self.assertRaises(LookupError) as caught:
+                    invoke(1)
+                self.assertIs(caught.exception, problem)
+                self.assertEqual(invoke(2), 10)
 
     def test_guest_combines_python_callback_and_wasi(self):
         with Store() as store:

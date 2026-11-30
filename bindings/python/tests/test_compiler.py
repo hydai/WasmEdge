@@ -131,6 +131,8 @@ def imports(store):
     host = store.host_module("env")
     @host.function("gate", params=(ValType.I32,), results=(ValType.I32,))
     def gate(value):
+        if value == 10:
+            return echo(11) + 1
         entered.set()
         return value
     store.register(host)
@@ -139,6 +141,7 @@ cfg = Config(run_mode=RunMode[sys.argv[1]], interruptible=True)
 with open_module(sys.argv[2], config=cfg, configure_imports=imports) as module:
     spin = module.exports["spin"]
     echo = module.exports["call"]
+    assert echo(10) == echo.call_async(10).result(5) == 12
     for _ in range(2):
         entered.clear()
         call = spin.call_async(0)

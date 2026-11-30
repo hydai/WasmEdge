@@ -115,6 +115,40 @@ class AsyncTests(unittest.TestCase):
             self.assertEqual(exports["call"](24), 24)
             self.assertEqual(exports["call"].call_async(42).result(5), 42)
 
+    def test_cancel_interrupts_nested_call_on_active_executor(self):
+        entered, resume = Event(), Event()
+        visits = []
+
+        def gate(value):
+            visits.append(value)
+            if value in (1, 2):
+                entered.set()
+                self.assertTrue(resume.wait(5))
+                if value == 1:
+                    return recurse(0)
+                with self.assertRaises(WasmEdgeError):
+                    recurse(0)
+                with self.assertRaises(WasmEdgeError):
+                    recurse(99)
+            return value
+
+        with Store() as store:
+            exports = gated_guest(store, gate)
+            recurse, twice = exports["call"], exports["twice"]
+            for value in (1, 2):
+                entered.clear()
+                resume.clear()
+                call = twice.call_async(value)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    self.assertTrue(call.cancel())
+                finally:
+                    resume.set()
+                with self.assertRaises(CancelledError):
+                    call.result(5)
+            self.assertEqual(visits, [1, 2])
+            self.assertEqual(recurse(42), 42)
+
     def test_original_callback_exception_and_self_wait(self):
         class CallbackFailure(BaseException):
             pass
