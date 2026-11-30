@@ -16,7 +16,7 @@ See the [installation and GGUF examples](README.md) and the
 | WASI and native plugin modules | `register_wasi`, `WasiInstance`, `register_wasi_nn`, `plugins`, `load_plugins`, `register_plugin` |
 | Configuration and metering | `Config`, `WasmStandard`, `Proposal`, `instruction_costs`, `Statistics` |
 | Compilation and execution modes | `compile_file`, `compile_bytes`, `compiler_available`, `RunMode`, `OptimizationLevel`, `OutputFormat` |
-| Native async and cancellation | `Function.call_async`, `AsyncCall`, `await`, `wait`, `result`, `cancel` |
+| Native async and cancellation | `Function.call_async`, `Store.run_async`, `run_wasi_async`, `AsyncCall`, `await`, `wait`, `result`, `cancel` |
 
 ## Link a guest to Python
 
@@ -61,18 +61,23 @@ module itself when Python calls a host function directly. Use
 to access a linear memory by index. The frame and the memories, globals,
 tables and tags borrowed through it expire on callback return and are
 accessible only on its thread. Function references obtained through the
-frame live with the store. Their `type` can be inspected inside the callback.
-A Python exception propagates with its original traceback to the initiating
-call.
+frame live with the store. A host callback can inspect a function's `type` and
+call it synchronously, for example `caller.exports["transform"](value)`.
+A function saved earlier from the same store also works. The nested call uses
+the executor of the active calling frame, including when an async invocation
+entered the callback. A Python exception from a nested host function reaches
+the Python caller with its original traceback and can be handled there.
 
 ## Registration and ownership
 
 A store retains modules, instances, callbacks, references and native
 resources until `close()` or context exit. Borrowed exports keep the store
 reachable. A closed handle raises `StoreClosedError`. A store admits one
-active operation, including an outstanding async call. Reentry, simultaneous
-operations and closing a busy store raise `StoreBusyError`. Separate stores
-can run concurrently.
+active top-level operation, including an outstanding async call. Synchronous
+calls from a host callback run within that operation on the callback thread.
+Starting another async call, changing the registry, closing the store or
+calling it from another thread while busy raises `StoreBusyError`. Separate
+stores can run concurrently.
 
 Use `store.register(instance, name="alias")` for another import name,
 `store.modules` for a snapshot and `store.unregister("alias")` to release
@@ -120,13 +125,23 @@ with Store() as store:
     objects = state.add_table("items", TableType(ValType.EXTERNREF, Limits(2, 4)))
     objects[0] = item
     assert objects[0] is item
-    memory.write(8, b"abc")
+    with memory.view(8, 3) as data:
+        data[:] = b"abc"
     assert memory.read(8, 3) == b"abc"
     store.register(state)
 ```
 
-Memory reads copy bytes, including across subsequent guest growth. Sizes
-and growth use 64 KiB pages for memory and element counts for tables.
+`memory.read()` returns a copy. `memory.view(offset, length)` gives Python a
+live, writable `memoryview` over guest bytes. Pass `readonly=True` for a
+read-only view. The buffer owner keeps the store alive and holds exclusive
+access until all views, slices, buffer consumers and references to the
+exporter have been released. If an object retained by the store keeps a view
+(for example in `HostModule.data`), release it explicitly. Leave the `with` block and release any derived
+views before calling the guest, growing memory or closing the store.
+During host callbacks, use `caller.memory().read()` and `write()` so guest
+execution can resume as soon as the callback returns.
+
+Sizes and growth use 64 KiB pages for memory and element counts for tables.
 `grow` returns the prior size. Tables support nullable function and external
 references and accept an `initial` value at creation. Global writes respect
 Wasm mutability. Exported tags expose their signatures.
@@ -290,14 +305,32 @@ from wasmedge import Store
 
 async def compute():
     with Store() as store:
-        guest = store.instantiate(store.module_from_file("fib.wasm"))
-        call = guest.exports["fib"].call_async(10)
-        return await call
+        return await store.run_async("fib.wasm", "fib", 10)
 
 assert asyncio.run(compute()) == 55
 ```
 
-`AsyncCall` retains the function and native resources until its worker
+Use `store.run_async(source, export, *args)` for a fresh instance. It accepts
+a path, a Wasm buffer, or a parsed `Module` belonging to that store.
+The worker resolves the export signature and links imports to the store's
+registered providers. The guest start section and the requested export run
+in one native async operation. The store retains the resulting VM until
+close so references published by guest code stay valid. Instruction counts
+and costs accumulate across these invocations and ordinary function calls.
+A combined instruction rate requires enough native timing data.
+
+For an existing instance use `function.call_async(*args)` to preserve its
+state. For a WASI command, `await run_wasi_async(path, **options)`
+returns the same `RunResult` as `run_wasi`, including `proc_exit` status and
+optional statistics. Arguments, streams, environment, model aliases and
+accelerator selection use the command runner's conventions. Stream
+descriptors and Wasm source buffers are captured at submission. File
+loading, validation and execution can report errors through the handle.
+Cancellation requested during preparation takes effect before guest execution.
+The native one-shot workflow supports the interpreter and AOT artifacts.
+For eager JIT use `open_module` followed by `function.call_async()`.
+
+`AsyncCall` retains its native resources until its worker
 finishes. `done()` reports completion, `wait(timeout)` returns a boolean and
 `result(timeout)` returns the value or raises. Timeouts are in seconds and
 leave the work running. `cancel()` requests cooperative cancellation.
@@ -318,6 +351,13 @@ a compatible host NVIDIA driver and GPU. Apple GPU offload requires access
 to a Metal device. Hardware-specific inference checks are described in
 the [wheel design](DESIGN.md). Free-threaded CPython and subinterpreters are
 outside the validated configuration.
+
+The WAT input switch and the global table-element limit in the development
+headers were added after 0.18.1. The released wheels accept compiled Wasm
+modules. For a table defined by the Python host, use
+`TableType(ValType.FUNCREF, Limits(minimum, maximum))` to bound that table.
+This maximum applies to growth from both Python and the guest. Guest-defined
+tables follow the limits enforced by the released runtime.
 
 Component Model, the separate standardized `wasm_*` ABI, experimental
 hooks and lazy JIT, native plugin authoring, platform utilities and CLI/RPC

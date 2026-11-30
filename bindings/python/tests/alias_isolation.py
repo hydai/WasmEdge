@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
-from wasmedge import Model, Store, WasmEdgeError, WasmTerminationError, run_wasi
+from wasmedge import Model, Store, WasmEdgeError, WasmTerminationError, run_wasi, run_wasi_async
 
 
 def check_alias_isolation(fixtures: Path) -> None:
@@ -18,8 +18,11 @@ def check_alias_isolation(fixtures: Path) -> None:
         env = {"n_gpu_layers": "0", "n_predict": "2"}
         models = [Model(alias="default", path=weights)]
         try:
-            if api == "runner":
-                result = run_wasi(guest, args=args, env=env, models=models)
+            if api in ("runner", "async"):
+                if api == "async":
+                    result = run_wasi_async(guest, args=args, env=env, models=models).result(30)
+                else:
+                    result = run_wasi(guest, args=args, env=env, models=models)
                 return "exit", result.exit_code
             with Store() as store:
                 wasi = store.register_wasi(argv=[guest.name, *args], env=env)
@@ -47,7 +50,7 @@ def check_alias_isolation(fixtures: Path) -> None:
             return invoke(api, weights)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            for apis in (("runner", "runner"), ("store", "store"), ("runner", "store")):
+            for apis in (("runner", "runner"), ("store", "store"), ("runner", "store"), ("async", "async"), ("async", "store")):
                 for paths, expected in [
                     ((valid, invalid), (success, failure)),
                     ((invalid, valid), (failure, success)),

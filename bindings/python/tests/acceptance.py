@@ -53,7 +53,7 @@ def prepare_fixtures(directory, download):
 
 
 def execute(directory, accelerator, api):
-    from wasmedge import Model, Store, WasmTerminationError, run_wasi
+    from wasmedge import Model, Store, WasmTerminationError, run_wasi, run_wasi_async
 
     guest = directory / GUEST
     args = ["default", PROMPT]
@@ -63,8 +63,11 @@ def execute(directory, accelerator, api):
         "n_predict": "8",
         "n_gpu_layers": "0" if accelerator == "cpu" else "99",
     }
-    if api == "runner":
-        return run_wasi(guest, args=args, env=env, models=models, accelerator=accelerator).exit_code
+    if api in ("runner", "async"):
+        options = dict(args=args, env=env, models=models, accelerator=accelerator)
+        if api == "async":
+            return run_wasi_async(guest, **options).result(timeout=150).exit_code
+        return run_wasi(guest, **options).exit_code
 
     with Store() as store:
         wasi = store.register_wasi(argv=[guest.name, *args], env=env)
@@ -108,7 +111,7 @@ def main():
     parser.add_argument("--accelerator", choices=("cpu", "metal", "cuda"), default="cpu")
     parser.add_argument("--download", action="store_true", help="fetch missing fixtures before inference")
     parser.add_argument("--download-only", action="store_true", help="stage and verify fixtures without inference")
-    parser.add_argument("--api", choices=("runner", "store", "both"), default="both")
+    parser.add_argument("--api", choices=("runner", "store", "async", "both", "all"), default="all")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
@@ -116,7 +119,8 @@ def main():
     prepare_fixtures(args.fixtures, args.download or args.download_only)
     if args.download_only:
         return 0
-    for api in (("runner", "store") if args.api == "both" else (args.api,)):
+    modes = {"both": ("runner", "store"), "all": ("runner", "store", "async")}
+    for api in modes.get(args.api, (args.api,)):
         completed = subprocess.run(
             [sys.executable, "-I", __file__, "--worker", "--fixtures", str(args.fixtures),
              "--accelerator", args.accelerator, "--api", api],

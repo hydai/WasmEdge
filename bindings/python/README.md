@@ -45,6 +45,11 @@ result = run_wasi(
 print(result.exit_code)
 ```
 
+An asyncio application can use `await run_wasi_async(...)` with the same
+arguments, model aliases and accelerator. The returned `RunResult` includes
+the guest's exit status. To run an ordinary Wasm export from a file or buffer,
+use `await store.run_async(source, "export_name", *args)`.
+
 For hardware acceleration, pass `accelerator="metal"` or
 `accelerator="cuda"` and request GPU layers in the guest (for this example,
 `env={"n_gpu_layers": "99", "n_predict": "8"}`). Linux selects one GGML
@@ -81,6 +86,18 @@ with Store() as store:
     module = store.module_from_file("fib.wasm")
     fib = store.instantiate(module).exports["fib"]
     assert fib(10) == 55
+```
+
+For direct access to a guest buffer, borrow its exported memory for the
+duration of a Python operation. For example, a file's `readinto` can fill
+guest memory without an intermediate Python byte string.
+
+```python
+with Store() as store, open("input.bin", "rb") as source:
+    wasm = store.instantiate(store.module_from_file("app.wasm"))
+    with wasm.exports["memory"].view(0, 4096) as buffer:
+        count = source.readinto(buffer)
+    wasm.exports["consume"](count)
 ```
 
 A module can also come from bytes. Use `module.imports` and `module.exports`
