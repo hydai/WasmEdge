@@ -12,6 +12,16 @@ from ._capi import Result, String
 class Bytes(ct.Structure):
     _fields_ = [("length", ct.c_uint32), ("buf", ct.POINTER(ct.c_uint8))]
 
+    @classmethod
+    def wrap(cls, data: bytes | bytearray | memoryview):
+        with memoryview(data) as view:
+            if view.nbytes > 0xFFFFFFFF:
+                raise OverflowError("WebAssembly buffer exceeds uint32 length")
+            contents = view.tobytes()
+        return cls(
+            len(contents), ct.cast(ct.c_char_p(contents), ct.POINTER(ct.c_uint8))
+        )
+
 
 KINDS = ("function", "table", "memory", "global", "tag")
 

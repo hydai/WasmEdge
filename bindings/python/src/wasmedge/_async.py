@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from ._bridge import _Slot, _Slots
 from ._capi import Result, WasmEdgeError
+from ._config import set_limit
 
 if TYPE_CHECKING:
     from ._embedding import Function
@@ -134,7 +135,8 @@ class AsyncCall:
             if not executor:
                 raise WasmEdgeError("create async executor", "native allocation failed")
             resources.callback(store._api.executor_delete, executor)
-            store.config._apply_cost_limit(store._runtime, store._statistics)
+            if store._statistics and store._cost_limit is not None:
+                set_limit(store._runtime, store._statistics, store._cost_limit)
             call = cls.__new__(cls)
             call._state = state
             worker = Thread(

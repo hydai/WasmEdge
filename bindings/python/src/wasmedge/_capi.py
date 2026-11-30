@@ -7,7 +7,7 @@ import ctypes as ct
 import os
 import operator
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
@@ -128,11 +128,11 @@ class Runtime:
             )
 
     @contextmanager
-    def parsed_module(self, path: Path):
+    def parsed_module(self, path: Path, config=None):
         encoded = os.fsencode(path)
         if b"\0" in encoded:
             raise ValueError("module path cannot contain a NUL byte")
-        loader = self.loader_create(None)
+        loader = self.loader_create(config)
         if not loader:
             raise WasmEdgeError("create loader", "native allocation failed")
         module = ct.c_void_p()
@@ -231,16 +231,26 @@ def _plugin_preloads(runtime: Runtime, preloads, use_nn: bool, cuda: bool):
             runtime.set_preloads((ct.c_char_p * 0)(), 0)
 
 
-def new_vm(runtime: Runtime, preloads, use_nn: bool, cuda: bool) -> int:
-    with _plugin_preloads(runtime, preloads, use_nn, cuda):
-        conf = runtime.configure_create()
-        if not conf:
-            raise WasmEdgeError("create configuration", "native allocation failed")
-        try:
-            runtime.enable_host(conf, WASI_HOST_REGISTRATION)
-            vm = runtime.vm_create(conf, None)
-        finally:
-            runtime.configure_delete(conf)
+def new_vm(
+    runtime: Runtime,
+    preloads,
+    use_nn: bool,
+    cuda: bool,
+    config=None,
+    *,
+    wasi=True,
+    store=None,
+) -> int:
+    with ExitStack() as resources:
+        if config is None:
+            config = runtime.configure_create()
+            if not config:
+                raise WasmEdgeError("create configuration", "native allocation failed")
+            resources.callback(runtime.configure_delete, config)
+        if wasi:
+            runtime.enable_host(config, WASI_HOST_REGISTRATION)
+        with _plugin_preloads(runtime, preloads, use_nn, cuda):
+            vm = runtime.vm_create(config, store)
         if not vm:
             raise WasmEdgeError("create VM", "native allocation failed")
         return vm

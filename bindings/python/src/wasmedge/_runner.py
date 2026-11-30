@@ -15,6 +15,8 @@ from ._capi import (
     get_runtime,
     new_vm,
 )
+from ._compiler import _check_jit, _compiler_api
+from ._config import Config, Statistics, snapshot
 from ._logging import native_activity
 from ._wasi import (
     PathLike,
@@ -29,15 +31,17 @@ from ._wasi_nn import Model, _Accelerator, _preloads
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """Exit status returned by a WASI command, including explicit proc_exit."""
+    """WASI command exit status and an optional snapshot of execution statistics."""
 
     exit_code: int
+    statistics: Statistics | None = None
 
 
 @native_activity()
 def run_wasi(
     module: PathLike,
     *,
+    config: Config | None = None,
     args: Sequence[str] = (),
     env: Mapping[str, str] | None = None,
     preopens: Mapping[str, PathLike | Preopen] | None = None,
@@ -58,6 +62,10 @@ def run_wasi(
     On macOS, CPU and Metal share a plugin. The guest's GGML graph metadata
     controls actual layer offload. Guest traps raise WasmEdgeError.
     """
+    if config is None:
+        config = Config()
+    if not isinstance(config, Config):
+        raise TypeError("config must be a Config")
     path = Path(module)
     argv, environ, dirs = wasi_parameters(
         args, env, preopens, program_name=os.fsencode(path.name)
@@ -68,11 +76,15 @@ def run_wasi(
         fds = duplicate_streams(resources, stdin, stdout, stderr)
 
         runtime = get_runtime()
-        with runtime.parsed_module(path) as ast:
+        conf = resources.enter_context(config._configure(runtime))
+        _check_jit(runtime, config, conf)
+        with runtime.parsed_module(path, conf) as ast:
             use_nn = bool(models) or accelerator != "cpu" or runtime.needs_nn(ast)
-            vm = new_vm(runtime, preloads, use_nn, accelerator == "cuda")
+            vm = new_vm(runtime, preloads, use_nn, accelerator == "cuda", conf)
             resources.callback(runtime.vm_delete, vm)
             runtime.check("load", runtime.load(vm, ast))
+        stats = _compiler_api(runtime).statistics(vm) if config._measure else None
+        config._apply_statistics(runtime, stats)
         wasi = runtime.import_module(vm, WASI_HOST_REGISTRATION)
         if not wasi:
             raise WasmEdgeError("initialize WASI", "missing Preview 1 module")
@@ -92,4 +104,4 @@ def run_wasi(
                     "invoke _start", "expected a command export _start: () -> ()"
                 )
             runtime.check("invoke _start", runtime.execute(vm, start, None, 0, None, 0))
-        return RunResult(runtime.exit_code(wasi))
+        return RunResult(runtime.exit_code(wasi), snapshot(runtime, stats, config))

@@ -456,30 +456,40 @@ class Store(_NativeObject):
         self._bridge = get_bridge(self._runtime)
         self._config = config
         try:
-            conf, self._statistics = self._resources.enter_context(
-                config._native(self._runtime)
+            self._native_config = self._resources.enter_context(
+                config._configure(self._runtime)
             )
-            self._native_config = conf
-            self._handle = self._own(
-                self._api.store_create(), self._api.store_delete, "store"
-            )
-            self._loader = self._own(
-                self._runtime.loader_create(conf), self._runtime.loader_delete, "loader"
-            )
-            self._validator = self._own(
-                self._api.validator_create(conf),
-                self._api.validator_delete,
-                "validator",
-            )
-            self._executor = self._own(
-                self._api.executor_create(conf, self._statistics),
-                self._api.executor_delete,
-                "executor",
-            )
-            config._apply_cost_limit(self._runtime, self._statistics)
+            self._initialize_engines(self._native_config)
+            self._cost_limit = config.cost_limit
+            self._cost_table = config.cost_table
+            config._apply_statistics(self._runtime, self._statistics)
         except BaseException:
             self.close()
             raise
+
+    def _initialize_engines(self, conf):
+        if self._config.run_mode is _config.RunMode.JIT:
+            raise ValueError("use open_module() or run_wasi() for JIT execution")
+        self._statistics = None
+        if self._config._measure:
+            stats = _config._config_api(self._runtime)
+            self._statistics = self._own(stats.create(), stats.delete, "statistics")
+        self._handle = self._own(
+            self._api.store_create(), self._api.store_delete, "store"
+        )
+        self._loader = self._own(
+            self._runtime.loader_create(conf), self._runtime.loader_delete, "loader"
+        )
+        self._validator = self._own(
+            self._api.validator_create(conf),
+            self._api.validator_delete,
+            "validator",
+        )
+        self._executor = self._own(
+            self._api.executor_create(conf, self._statistics),
+            self._api.executor_delete,
+            "executor",
+        )
 
     def _own(self, native, delete, kind):
         if not native:
@@ -507,6 +517,27 @@ class Store(_NativeObject):
             yield
         finally:
             self._callback_thread.active = previous
+
+    def reset_statistics(self) -> None:
+        """Clear accumulated counters and time while preserving the cost schedule."""
+        with self._operation():
+            _config.clear(self._runtime, self._statistics)
+
+    def set_cost_limit(self, limit: int | None) -> None:
+        """Set the cumulative cost limit, or remove the limit with None."""
+        with self._operation():
+            if not self._config._measure_cost:
+                raise ValueError("enable cost measurement when creating the store")
+            self._cost_limit = _config.set_limit(self._runtime, self._statistics, limit)
+
+    def set_cost_table(self, costs: Sequence[int]) -> None:
+        """Set costs in native opcode order. Use instruction_costs for mnemonic overrides."""
+        with self._operation():
+            if not self._config._measure_cost:
+                raise ValueError("enable cost measurement when creating the store")
+            self._cost_table = _config.set_cost_table(
+                self._runtime, self._statistics, costs
+            )
 
     def _save_exception(self, error):
         with self._lock:
@@ -574,14 +605,7 @@ class Store(_NativeObject):
 
     def module_from_bytes(self, data: _Buffer) -> Module:
         with self._operation():
-            with memoryview(data) as view:
-                if view.nbytes > 0xFFFFFFFF:
-                    raise OverflowError("WebAssembly buffer exceeds uint32 length")
-                storage = view.tobytes()
-            native = Bytes(
-                len(storage), ct.cast(ct.c_char_p(storage), ct.POINTER(ct.c_uint8))
-            )
-            return self._parse(self._api.parse_bytes, native)
+            return self._parse(self._api.parse_bytes, Bytes.wrap(data))
 
     def _parse(self, parse, source):
         ast = ct.c_void_p()

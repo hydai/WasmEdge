@@ -6,7 +6,17 @@
 from ._async import AsyncCall
 from ._bridge import ExternRef, FuncType, ValType
 from ._capi import WasmEdgeError
-from ._config import Config, Proposal, Statistics
+from ._compiler import compile_bytes, compile_file, compiler_available, open_module
+from ._config import (
+    Config,
+    OptimizationLevel,
+    OutputFormat,
+    Proposal,
+    RunMode,
+    Statistics,
+    WasmStandard,
+    instruction_costs,
+)
 from ._embedding import (
     Caller,
     ExportType,
@@ -59,9 +69,12 @@ __all__ = [
     "MemoryType",
     "Model",
     "Module",
+    "OptimizationLevel",
+    "OutputFormat",
     "Plugin",
     "Preopen",
     "Proposal",
+    "RunMode",
     "RunResult",
     "RuntimeVersion",
     "Statistics",
@@ -75,9 +88,15 @@ __all__ = [
     "ValType",
     "WasiInstance",
     "WasmEdgeError",
+    "WasmStandard",
     "WasmTerminationError",
     "capture_logs",
+    "compile_bytes",
+    "compile_file",
+    "compiler_available",
+    "instruction_costs",
     "load_plugins",
+    "open_module",
     "plugins",
     "run_wasi",
     "runtime_version",

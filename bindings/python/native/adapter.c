@@ -39,6 +39,25 @@ typedef void (*PythonCallback)(const WasmEdge_CallingFrameContext *Frame,
                                ValueSlot *Returns, uint32_t ReturnLen,
                                uint8_t *Success);
 
+const char *wepy_opcode_name(uint32_t Index) {
+  static const char *const Names[] = {
+#define UseOpCode
+#define Line(NAME, STRING, ...) STRING,
+#define Line_FB Line
+#define Line_FC Line
+#define Line_FD Line
+#define Line_FE Line
+#include <wasmedge/enum.inc>
+#undef Line_FE
+#undef Line_FD
+#undef Line_FC
+#undef Line_FB
+#undef Line
+#undef UseOpCode
+  };
+  return Index < sizeof(Names) / sizeof(Names[0]) ? Names[Index] : NULL;
+}
+
 static uint8_t kindOf(WasmEdge_ValType Type) {
   if (WasmEdge_ValTypeIsI32(Type)) {
     return I32;
