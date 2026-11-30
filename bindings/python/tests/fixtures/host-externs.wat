@@ -1,0 +1,20 @@
+;; SPDX-License-Identifier: Apache-2.0
+(module
+  (type $unary (func (param i32) (result i32)))
+  (import "shared" "bytes" (memory 1 3))
+  (import "shared" "bias" (global $bias (mut i32)))
+  (import "shared" "ops" (table 1 3 funcref))
+
+  (func (export "apply") (param $address i32) (result i32)
+    (call_indirect (type $unary)
+      (i32.add (global.get $bias) (i32.load8_u (local.get $address)))
+      (i32.const 0)))
+  (func (export "update") (param $address i32) (param $value i32)
+    (i32.store8 (local.get $address) (local.get $value))
+    (global.set $bias (local.get $value)))
+  (func $double (type $unary)
+    (i32.mul (local.get 0) (i32.const 2)))
+  (elem declare func $double)
+  (func (export "install_double")
+    (table.set (i32.const 0) (ref.func $double)))
+  (func (export "grow") (param i32) (result i32) (memory.grow (local.get 0))))

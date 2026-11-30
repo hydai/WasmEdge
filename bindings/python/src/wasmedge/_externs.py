@@ -18,9 +18,9 @@ from ._capi import Result, String, WasmEdgeError, unsigned
 @dataclass(frozen=True, slots=True)
 class Limits:
     minimum: int
-    maximum: int | None
-    shared: bool
-    is_64_bit: bool
+    maximum: int | None = None
+    shared: bool = False
+    is_64_bit: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +43,22 @@ class TableType:
 @dataclass(frozen=True, slots=True)
 class TagType:
     signature: FuncType
+
+
+def host_bounds(limits: Limits, largest: int) -> tuple[int, int | None]:
+    if not isinstance(limits, Limits):
+        raise TypeError("limits must be a Limits descriptor")
+    if not isinstance(limits.shared, bool) or not isinstance(limits.is_64_bit, bool):
+        raise TypeError("shared and is_64_bit must be bools")
+    if limits.shared or limits.is_64_bit:
+        raise NotImplementedError("host exports require unshared 32-bit limits")
+    minimum = unsigned(limits.minimum, 32)
+    maximum = None if limits.maximum is None else unsigned(limits.maximum, 32)
+    if minimum > largest or (maximum is not None and maximum > largest):
+        raise OverflowError(f"limits exceed the supported maximum of {largest}")
+    if maximum is not None and minimum > maximum:
+        raise ValueError("minimum exceeds maximum")
+    return minimum, maximum
 
 
 class _ExternAPI:

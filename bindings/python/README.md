@@ -88,6 +88,47 @@ with Store() as store:
 The three core embedding milestones and the remaining C API families are
 described in the [embedding design](EMBEDDING.md).
 
+## Share host state with a guest
+
+Use a host module to define the memory, globals and tables that a guest
+imports. The example uses the bindings' `tests/fixtures/host-externs.wasm`
+guest. Its `apply` function reads a byte from memory, adds the global, then
+calls the function in table slot zero.
+
+```python
+from wasmedge import GlobalType, Limits, MemoryType, Store, TableType, ValType
+
+with Store() as store:
+    shared = store.host_module("shared")
+    memory = shared.add_memory("bytes", MemoryType(Limits(1, 3)))
+    bias = shared.add_global("bias", GlobalType(ValType.I32, mutable=True), -2)
+    table = shared.add_table("ops", TableType(ValType.FUNCREF, Limits(1, 3)))
+
+    @shared.function("inc", params=(ValType.I32,), results=(ValType.I32,))
+    def inc(value: int) -> int:
+        return value + 1
+
+    memory.write(12, bytes([8]))
+    table[0] = shared.exports["inc"]
+    store.register(shared)
+    guest = store.instantiate(store.module_from_file("tests/fixtures/host-externs.wasm"))
+    assert guest.exports["apply"](12) == 7
+    guest.exports["update"](12, 42)
+    assert bias.value == 42 and memory.read(12, 1) == b"*"
+```
+
+Define all named exports before registering the host module or calling its
+first function. Guest instances importing the same host module share its state. The returned handles stay valid until the
+owning store closes. Tables start with null entries and accept functions from
+the same store. Globals accept the same numeric and 16-byte vector values
+as exported function calls.
+
+Host memory and table definitions support unshared 32-bit limits. Memory
+limits are measured in 64 KiB pages and table limits in elements. When
+`Config.max_memory_pages` restricts a host memory, its reflected
+`memory.type.limits.maximum` includes that cap. It applies to growth
+from Python and Wasm.
+
 ## Run a GGUF model
 
 The upstream GGML example guest takes a model alias and a prompt. It reads

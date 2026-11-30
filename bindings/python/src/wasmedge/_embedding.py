@@ -256,9 +256,92 @@ class Caller(_NativeObject):
 
 
 class HostModule(Instance):
-    """A collection of Python host functions exported under Wasm names."""
+    """A module of host functions, memories, globals and tables for guest imports."""
 
     _registered = False
+
+    def _check_export(self, name: String, kind: str) -> String:
+        if self._registered:
+            raise WasmEdgeError(f"add host {kind}", "host module is already registered")
+        for find, _, _ in self._store._api.host_exports.values():
+            if find(self._handle, name):
+                raise ValueError(f"duplicate host export {_text(name)!r}")
+        return name
+
+    def _attach(self, kind, encoded, native, keepalive=None):
+        store = self._store
+        find, add, delete = store._api.host_exports[kind.__name__]
+        try:
+            if keepalive is None:
+                result = kind._borrow(store, native, store._operation)
+            else:
+                result = None
+                store._callbacks[native] = keepalive
+            store._runtime.check(
+                f"add host {kind.__name__.lower()}", add(self._handle, encoded, native)
+            )
+        except BaseException:
+            if find(self._handle, encoded) != native:
+                delete(native)
+                store._callbacks.pop(native, None)
+            raise
+        return result
+
+    def add_memory(
+        self, name: str, memory_type: _externs.MemoryType
+    ) -> _externs.Memory:
+        """Define an unshared 32-bit linear memory in 64 KiB pages."""
+        store = self._store
+        with store._operation():
+            key = self._check_export(_name(name), "memory")
+            if not isinstance(memory_type, _externs.MemoryType):
+                raise TypeError("memory_type must be a MemoryType")
+            minimum, maximum = _externs.host_bounds(memory_type.limits, 65536)
+            cap = store.config.max_memory_pages
+            if cap is not None and cap < 65536:
+                if minimum > cap:
+                    raise ValueError("initial memory exceeds max_memory_pages")
+                maximum = cap if maximum is None else min(maximum, cap)
+            native = store._bridge.create_memory(minimum, maximum)
+            return self._attach(_externs.Memory, key, native)
+
+    def add_global(
+        self,
+        name: str,
+        global_type: _externs.GlobalType,
+        value: int | float | bytes | bytearray | memoryview,
+    ) -> _externs.Global:
+        """Define a numeric or vector global with its initial Wasm value."""
+        store = self._store
+        with store._operation():
+            key = self._check_export(_name(name), "global")
+            if not isinstance(global_type, _externs.GlobalType):
+                raise TypeError("global_type must be a GlobalType")
+            if not isinstance(global_type.value_type, ValType):
+                raise TypeError("global value_type must be a ValType")
+            if not isinstance(global_type.mutable, bool):
+                raise TypeError("mutable must be a bool")
+            native = store._bridge.create_global(
+                global_type.value_type, value, global_type.mutable
+            )
+            return self._attach(_externs.Global, key, native)
+
+    def add_table(self, name: str, table_type: _externs.TableType) -> _externs.Table:
+        """Define a 32-bit nullable funcref table initialized with null entries."""
+        store = self._store
+        with store._operation():
+            key = self._check_export(_name(name), "table")
+            if not isinstance(table_type, _externs.TableType):
+                raise TypeError("table_type must be a TableType")
+            if not isinstance(table_type.element_type, ValType):
+                raise TypeError("table element_type must be a ValType")
+            if table_type.element_type is not ValType.FUNCREF:
+                raise NotImplementedError(
+                    "host tables require nullable funcref elements"
+                )
+            minimum, maximum = _externs.host_bounds(table_type.limits, 0xFFFFFFFF)
+            native = store._bridge.create_table(minimum, maximum)
+            return self._attach(_externs.Table, key, native)
 
     def function(
         self,
@@ -287,25 +370,11 @@ class HostModule(Instance):
                     caller._frame = None
 
             with store._operation():
-                if self._registered:
-                    raise WasmEdgeError(
-                        "add host function", "host module is already registered"
-                    )
-                if name in self._names:
-                    raise ValueError(f"duplicate host function {name!r}")
+                self._check_export(encoded, "function")
                 native, keepalive = store._bridge.host_function(
                     signature, dispatch, store._save_exception
                 )
-                try:
-                    store._runtime.check(
-                        "add host function",
-                        store._api.add_function(self._handle, encoded, native),
-                    )
-                except BaseException:
-                    store._api.function_delete(native)
-                    raise
-                store._callbacks.append(keepalive)
-                self._names.add(name)
+                self._attach(Function, encoded, native, keepalive)
             return callback
 
         return decorate
@@ -323,7 +392,7 @@ class Store(_NativeObject):
         self._closed = False
         self._busy = False
         self._callback_exception = None
-        self._callbacks = []
+        self._callbacks = {}
         self._registered = {}
         self._resources = ExitStack()
         self._runtime = get_runtime()
@@ -493,7 +562,6 @@ class Store(_NativeObject):
             )
             module = HostModule._from_handle(self, native)
             module._name = name
-            module._names = set()
             return module
 
     def _register_import(self, instance: Instance, name: str) -> None:

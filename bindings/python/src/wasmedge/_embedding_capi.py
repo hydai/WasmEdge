@@ -48,12 +48,15 @@ class EmbeddingAPI:
         )
         self.module_create = declare("ModuleInstanceCreate", ptr, String)
         self.module_delete = declare("ModuleInstanceDelete", None, ptr)
-        self.find_function = declare("ModuleInstanceFindFunction", ptr, ptr, String)
-        self.add_function = declare(
-            "ModuleInstanceAddFunction", Result, ptr, String, ptr
-        )
         self.function_type = declare("FunctionInstanceGetFunctionType", ptr, ptr)
-        self.function_delete = declare("FunctionInstanceDelete", None, ptr)
+        self.host_exports = {}
+        for kind in ("Function", "Memory", "Global", "Table"):
+            self.host_exports[kind] = (
+                declare("ModuleInstanceFind" + kind, ptr, ptr, String),
+                declare("ModuleInstanceAdd" + kind, Result, ptr, String, ptr),
+                declare(kind + "InstanceDelete", None, ptr),
+            )
+        self.find_function = self.host_exports["Function"][0]
         self.import_module_name = runtime.import_name
         self.module_descriptors = {}
         for role in ("Import", "Export"):

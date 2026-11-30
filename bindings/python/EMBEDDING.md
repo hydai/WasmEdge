@@ -12,13 +12,14 @@ bundled in the platform wheels.
 | Parse, validate, serialize and inspect core modules | `Store.module_from_file`, `module_from_bytes`, `validate`, `Module.serialize`, `imports`, `exports` |
 | Instantiate, register and call | `Store.instantiate`, `Store[name]`, `Instance.exports`, `Function.type`, typed calls with zero, one or multiple results |
 | Define Python imports | `Store.host_module`, `HostModule.function`, `Store.register` with an optional alias, callback-scoped `Caller.memory` |
+| Define state imported by guests | `HostModule.add_memory`, `add_global` and `add_table` with existing Python type descriptors |
 | Register WASI and GGUF imports | `Store.register_wasi`, `WasiInstance.exit_code`, `Store.register_wasi_nn` with per-store model aliases |
 | Exchange values | Signed integers, floats, 16-byte `v128`, copying memory access, mutable globals, nullable `funcref` table elements, tag reflection |
 | Configure and measure execution | Frozen `Config`, core `Proposal` overrides, maximum memory pages, cumulative cost limit and immutable `Store.statistics` snapshots |
 
 The [usage examples](README.md) and installed-wheel integration tests
 exercise this surface. Reference-valued function parameters/results,
-indexed reference types, host-created externs beyond functions, general
+indexed reference types, shared and 64-bit host definitions, general
 plugin registration, AOT compilation and native async are follow-on work.
 Use `run_wasi` to run a command in a fresh VM, or explicitly register
 WASI and WASI-NN alongside application-defined imports in a store.
@@ -82,9 +83,23 @@ lengths, including embedded NUL.
 | `Store(config=...)` | Store, Executor, optional Statistics and configuration | Python ownership root. Freeze a copy of configuration at construction. Keep statistics alive through executor destruction. |
 | `module_from_file` / `module_from_bytes` / `validate` | LoaderParseFromFile/Bytes, ASTModule, ValidatorValidate | Own the AST. The source bytes need only survive parsing. Cache successful validation for this configuration. |
 | `instantiate(module, name=...)` | ExecutorInstantiate for anonymous instances, ExecutorRegister for named ones | Own the instance returned on success. Resolve imports against this store. Handle a trap or termination from a Wasm start section before publishing an instance. |
-| `host_module` / `register` | ModuleInstanceCreate, FunctionInstanceCreateBinding, ModuleInstanceAddFunction, ExecutorRegisterImport/WithAlias | A successful add transfers the function to the module. Registration finalizes the native host module. Pin providers and callbacks for every dependent instance. |
+| `host_module` / `register` | ModuleInstanceCreate, FunctionInstanceCreateBinding, ModuleInstanceAddFunction, ExecutorRegisterImport/WithAlias | A successful add transfers the function to the module. Registration freezes its exports in Python. The runtime also finalizes the module on its first host-function call. Pin providers and callbacks for every dependent instance. |
 | `instance.exports[name]` / `function(*args)` | ModuleInstanceFind*, FunctionInstanceGetFunctionType, ExecutorInvoke | Exports borrow their instance and keep the ownership root reachable. Allocate output space using the signature's exact result count. |
 | `memory.read(offset, length)` / `write(offset, data)` / `grow(pages)` | MemoryInstanceGetData/SetData/GrowPage | Copy bytes across the boundary. Check the memory range and Python allocation size before allocating. A completed read is a stable snapshot after guest growth. |
+
+Host module export names share one namespace across functions, memories,
+tables and globals. A successful native add transfers ownership to the host
+module. Python exposes borrowed views and retains callback registrations until
+the store closes. Finish defining exports before registration or the first
+call to one of the module's host functions. Its memory, mutable globals and
+table entries can still change through guest or host
+operations. A function assigned to a table must belong to the same store.
+
+The WasmEdge 0.18.1 host memory constructor takes a descriptor independent
+of the executor configuration. For wasm32 memories the binding narrows the
+declared maximum when necessary to enforce `Config.max_memory_pages` in both
+host and guest calls. A minimum above that cap is rejected before allocation.
+The returned Python view reflects the effective native type used by the linker.
 
 The native Store registers names and borrows the registered instances. The
 Python Store retains the resources it promises to keep usable. In the first
@@ -211,7 +226,7 @@ runtime release that ships them.
 | Version, strings/bytes, result codes and values | Length-aware names and buffers, scalar and vector conversion, native error details | Runtime version queries and reference-valued function calls |
 | Loader, AST, validator and types | File and in-memory parsing, validation, serialization, immutable descriptors including limits and tag signatures | More detailed reference type descriptors |
 | Executor, store, VM and module instances | Reusable instances, registration and lookup by name, typed calls, explicit WASI Preview 1 and WASI-NN imports, VM-based command runner | Additional host integrations |
-| Host functions and calling frames | Typed Python imports, alias registration, callback-scoped memory | Host-created memories, tables, globals and tags |
+| Host functions and calling frames | Typed Python imports, alias registration, callback-scoped memory and host-defined memories, globals and nullable funcref tables | Host-defined tags require runtime C API support |
 | Externs and instance access | Copying memory I/O and growth, numeric and vector globals, nullable funcref table access and growth, tag reflection | Typed function references and Python-owned externrefs |
 | Configuration, statistics, logging and plugins | Core proposal overrides, maximum memory pages, execution statistics and cumulative cost limits | Logger, plugin discovery, generic plugin modules and remaining engine options |
 | Compiler, run modes and native async | Synchronous execution | AOT, additional modes, awaitable calls with cancellation and explicit ownership |

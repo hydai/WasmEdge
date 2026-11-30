@@ -112,6 +112,12 @@ def _index(value, width):
     return index
 
 
+def _owned(pointer, kind: str) -> int:
+    if not pointer:
+        raise WasmEdgeError("create host " + kind, "native allocation failed")
+    return pointer
+
+
 class Bridge:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -147,6 +153,15 @@ class Bridge:
             _Kinds,
             u32,
             ct.POINTER(_Callback),
+        )
+        self._create_memory = declare(
+            adapter, "wepy_create_memory", ptr, u64, u64, ct.c_bool
+        )
+        self._create_table = declare(
+            adapter, "wepy_create_table", ptr, u64, u64, ct.c_bool
+        )
+        self._create_global = declare(
+            adapter, "wepy_create_global", ptr, _Slots, ct.c_bool
         )
         self._global_kind = declare(adapter, "wepy_global_kind", ct.c_uint8, ptr)
         self._global_get = declare(adapter, "wepy_global_get", ct.c_bool, ptr, _Slots)
@@ -249,9 +264,21 @@ class Bridge:
             *map(_KINDS.index, signature.results)
         )
         pointer = self._host(params, len(params), results, len(results), keepalive)
-        if not pointer:
-            raise WasmEdgeError("create host function", "native allocation failed")
-        return pointer, keepalive
+        return _owned(pointer, "function"), keepalive
+
+    def create_memory(self, minimum: int, maximum: int | None) -> int:
+        return _owned(
+            self._create_memory(minimum, maximum or 0, maximum is not None), "memory"
+        )
+
+    def create_table(self, minimum: int, maximum: int | None) -> int:
+        return _owned(
+            self._create_table(minimum, maximum or 0, maximum is not None), "table"
+        )
+
+    def create_global(self, kind: ValType, value, mutable: bool) -> int:
+        slot = _encode(kind, value)
+        return _owned(self._create_global(ct.byref(slot), mutable), "global")
 
     def global_type(self, type_ptr):
         return _KINDS[self._global_kind(type_ptr)], bool(self._mutability(type_ptr))

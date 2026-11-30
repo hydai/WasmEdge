@@ -228,6 +228,70 @@ WasmEdge_FunctionInstanceContext *wepy_host_function(const uint8_t *ParamKinds,
   return Function;
 }
 
+static WasmEdge_LimitContext *createLimit32(uint64_t Min, uint64_t Max,
+                                            bool HasMax, uint64_t Bound) {
+  if (Min > Bound || (HasMax && (Max < Min || Max > Bound))) {
+    return NULL;
+  }
+  return HasMax ? WasmEdge_LimitCreateWithMax(Min, Max, false, false)
+                : WasmEdge_LimitCreate(Min, false);
+}
+
+WasmEdge_MemoryInstanceContext *wepy_create_memory(uint64_t Min, uint64_t Max,
+                                                   bool HasMax) {
+  WasmEdge_LimitContext *Limit = createLimit32(Min, Max, HasMax, 65536);
+  if (!Limit) {
+    return NULL;
+  }
+  WasmEdge_MemoryTypeContext *Type = WasmEdge_MemoryTypeCreate(Limit);
+  WasmEdge_LimitDelete(Limit);
+  if (!Type) {
+    return NULL;
+  }
+  WasmEdge_MemoryInstanceContext *Memory = WasmEdge_MemoryInstanceCreate(Type);
+  WasmEdge_MemoryTypeDelete(Type);
+  if (Memory && (WasmEdge_MemoryInstanceGetPageSize(Memory) != Min ||
+                 !WasmEdge_MemoryInstanceGetPointer(Memory, 0, 0))) {
+    WasmEdge_MemoryInstanceDelete(Memory);
+    return NULL;
+  }
+  return Memory;
+}
+
+WasmEdge_TableInstanceContext *wepy_create_table(uint64_t Min, uint64_t Max,
+                                                 bool HasMax) {
+  WasmEdge_LimitContext *Limit = createLimit32(Min, Max, HasMax, UINT32_MAX);
+  if (!Limit) {
+    return NULL;
+  }
+  WasmEdge_TableTypeContext *Type =
+      WasmEdge_TableTypeCreate(WasmEdge_ValTypeGenFuncRef(), Limit);
+  WasmEdge_LimitDelete(Limit);
+  if (!Type) {
+    return NULL;
+  }
+  WasmEdge_TableInstanceContext *Table = WasmEdge_TableInstanceCreate(Type);
+  WasmEdge_TableTypeDelete(Type);
+  return Table;
+}
+
+WasmEdge_GlobalInstanceContext *wepy_create_global(const ValueSlot *Slot,
+                                                   bool Mutable) {
+  WasmEdge_Value Val;
+  if (!encodeValue(&Val, Slot)) {
+    return NULL;
+  }
+  WasmEdge_GlobalTypeContext *Type = WasmEdge_GlobalTypeCreate(
+      Val.Type, Mutable ? WasmEdge_Mutability_Var : WasmEdge_Mutability_Const);
+  if (!Type) {
+    return NULL;
+  }
+  WasmEdge_GlobalInstanceContext *Global =
+      WasmEdge_GlobalInstanceCreate(Type, Val);
+  WasmEdge_GlobalTypeDelete(Type);
+  return Global;
+}
+
 uint8_t wepy_global_kind(const WasmEdge_GlobalTypeContext *Type) {
   return kindOf(WasmEdge_GlobalTypeGetValType(Type));
 }

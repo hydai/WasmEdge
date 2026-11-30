@@ -11,9 +11,14 @@ from pathlib import Path
 from threading import Barrier
 
 from wasmedge import (
+    Config,
+    GlobalType,
+    Limits,
+    MemoryType,
     Store,
     StoreBusyError,
     StoreClosedError,
+    TableType,
     ValType,
     WasmEdgeError,
     WasmTerminationError,
@@ -59,6 +64,163 @@ class HostModuleTests(unittest.TestCase):
         self.assertIsNone(ref())
         with self.assertRaises(StoreClosedError):
             double(42)
+
+    def test_guests_share_host_memory_global_and_function_table(self):
+        with Store(Config(max_memory_pages=2)) as store:
+            host = store.host_module("original")
+            limits = Limits(1, 3)
+            memory = host.add_memory("bytes", MemoryType(Limits(1)))
+            bias = host.add_global("bias", GlobalType(ValType.I32, True), -2)
+            ops = host.add_table("ops", TableType(ValType.FUNCREF, limits))
+            self.assertEqual(memory.type, MemoryType(Limits(1, 2)))
+            self.assertEqual(ops.type, TableType(ValType.FUNCREF, limits))
+            self.assertIsNone(ops[0])
+
+            @host.function("inc", params=(ValType.I32,), results=(ValType.I32,))
+            def inc(value):
+                return value + 1
+
+            ops[0] = host.exports["inc"]
+            store.register(host, name="shared")
+            module = store.module_from_file(FIXTURES / "host-externs.wasm")
+            first = store.instantiate(module).exports
+            second = store.instantiate(module).exports
+            memory.write(12, b"\x08")
+            self.assertEqual(first["apply"](12), 7)
+            first["update"](12, 20)
+            self.assertEqual(memory.read(12, 1), b"\x14")
+            self.assertEqual(bias.value, 20)
+            self.assertEqual(second["apply"](12), 41)
+            second["install_double"]()
+            self.assertEqual(ops[0](6), 12)
+            self.assertEqual(first["apply"](12), 80)
+            self.assertEqual(second["grow"](1), 1)
+            self.assertEqual(memory.size, 2)
+            self.assertEqual(first["grow"](1), -1)
+            with self.assertRaises(WasmEdgeError):
+                memory.grow(1)
+            with Store() as other:
+                foreign = other.host_module("other")
+                foreign.function("noop")(lambda: None)
+                with self.assertRaises(ValueError):
+                    ops[0] = foreign.exports["noop"]
+            self.assertEqual(ops[0](5), 10)
+        with self.assertRaises(StoreClosedError):
+            memory.read(0, 0)
+        with self.assertRaises(StoreClosedError):
+            _ = bias.value
+        with self.assertRaises(StoreClosedError):
+            _ = ops[0]
+
+    def test_host_extern_names_and_registration(self):
+        with Store() as store:
+            host = store.host_module("env")
+            field = GlobalType(ValType.I64, False)
+            tab = TableType(ValType.FUNCREF, Limits(0))
+            mem = MemoryType(Limits(0))
+            host.function("f")(lambda: None)
+            with self.assertRaises(ValueError):
+                host.add_memory("f", mem)
+            fixed = host.add_global("g", field, -(2**63))
+            with self.assertRaises(ValueError):
+                host.function("g")(lambda: None)
+            with self.assertRaises(ValueError):
+                host.add_table("g", tab)
+            self.assertEqual(fixed.value, -(2**63))
+            with self.assertRaises(TypeError):
+                fixed.value = 0
+            store.register(host, name="alias")
+            for add in (
+                lambda: host.add_memory("m", mem),
+                lambda: host.add_global("new", field, 0),
+                lambda: host.add_table("t", tab),
+            ):
+                with self.assertRaises(WasmEdgeError):
+                    add()
+            self.assertEqual(set(store["alias"].exports), {"f", "g"})
+
+    def test_native_add_failure_leaves_host_callable_and_registerable(self):
+        with Store() as store:
+            host = store.host_module("env")
+            host.function("f", results=(ValType.I32,))(lambda: 42)
+            function = host.exports["f"]
+            self.assertEqual(function(), 42)
+            for name, define in (
+                ("memory", lambda: host.add_memory("memory", MemoryType(Limits(0)))),
+                (
+                    "table",
+                    lambda: host.add_table(
+                        "table", TableType(ValType.FUNCREF, Limits(0))
+                    ),
+                ),
+                (
+                    "global",
+                    lambda: host.add_global("global", GlobalType(ValType.I32, True), 0),
+                ),
+                ("function", lambda: host.function("function")(lambda: None)),
+            ):
+                with self.subTest(name=name):
+                    with self.assertRaises(WasmEdgeError) as error:
+                        define()
+                    self.assertIsInstance(error.exception.code, int)
+                    self.assertNotEqual(error.exception.code, 0)
+                    self.assertNotIn(name, host.exports)
+            self.assertEqual(function(), 42)
+            store.register(host)
+            self.assertEqual(store["env"].exports["f"](), 42)
+
+    def test_host_global_initial_values_and_failed_conversion(self):
+        with Store() as store:
+            host = store.host_module("env")
+            field = GlobalType(ValType.I32, True)
+            with self.assertRaises(TypeError):
+                host.add_global("number", GlobalType(ValType.I32, 1), 0)
+            with self.assertRaises(NotImplementedError):
+                host.add_global("number", GlobalType(ValType.FUNCREF, True), None)
+            with self.assertRaises(OverflowError):
+                host.add_global("number", field, 2**31)
+            self.assertEqual(
+                host.add_global("number", field, -(2**31)).value, -(2**31)
+            )
+            vector_type = GlobalType(ValType.V128, True)
+            with self.assertRaises(ValueError):
+                host.add_global("vector", vector_type, b"too short")
+            data = bytearray(range(16))
+            vector = host.add_global("vector", vector_type, memoryview(data))
+            data[0] = 255
+            self.assertEqual(vector.value, bytes(range(16)))
+            self.assertEqual(vector.type, vector_type)
+            self.assertEqual(
+                host.add_global("f32", GlobalType(ValType.F32, False), 16777217).value,
+                16777216.0,
+            )
+            self.assertEqual(
+                host.add_global("f64", GlobalType(ValType.F64, False), -1.5).value, -1.5
+            )
+
+    def test_invalid_host_limits_leave_export_name_available(self):
+        with Store(Config(max_memory_pages=3)) as store:
+            host = store.host_module("env")
+            with self.assertRaises(ValueError):
+                host.add_memory("m", MemoryType(Limits(4)))
+            with self.assertRaises(ValueError):
+                host.add_memory("m", MemoryType(Limits(2, 1)))
+            with self.assertRaises(OverflowError):
+                host.add_memory("m", MemoryType(Limits(-1)))
+            with self.assertRaises(OverflowError):
+                host.add_memory("m", MemoryType(Limits(0, 65537)))
+            with self.assertRaises(OverflowError):
+                host.add_table("t", TableType(ValType.FUNCREF, Limits(0, 2**32)))
+            with self.assertRaises(NotImplementedError):
+                host.add_memory("m", MemoryType(Limits(0, 1, shared=True)))
+            with self.assertRaises(NotImplementedError):
+                host.add_memory("m", MemoryType(Limits(0, 1, is_64_bit=True)))
+            with self.assertRaises(NotImplementedError):
+                host.add_table("t", TableType(ValType.EXTERNREF, Limits(0)))
+            self.assertEqual(
+                host.add_table("t", TableType(ValType.FUNCREF, Limits(0))).size, 0
+            )
+            self.assertEqual(host.add_memory("m", MemoryType(Limits(0, 1))).grow(1), 0)
 
     def test_result_conversion_and_embedded_nul(self):
         with Store() as store:
