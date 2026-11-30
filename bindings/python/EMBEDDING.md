@@ -1,266 +1,324 @@
-# General Python embedding API
+# General Python embedding
 
-The SDK exposes Python objects and operations for the general capabilities
-of the WasmEdge C API. Native functions, pointers, deletion operations and
-the adapter ABI are private. The baseline is the WasmEdge 0.18.1 release
-bundled in the platform wheels.
+The platform wheel includes the stable WasmEdge 0.18.1 core embedding
+capabilities. Use `run_wasi` for a Preview 1 command, `Store` to link modules
+and share imports, and `open_module` for a scoped native VM with typed exports.
+The C functions, native handles, value layout and deletion order are private.
+See the [installation and GGUF examples](README.md) and the
+[pinned C API](https://github.com/WasmEdge/WasmEdge/tree/0.18.1/include/api/wasmedge).
 
-## Implementation status
-
-| Available in this branch | Public interface |
+| Capability | Python interface |
 | --- | --- |
-| Parse, validate, serialize and inspect core modules | `Store.module_from_file`, `module_from_bytes`, `validate`, `Module.serialize`, `imports`, `exports` |
-| Instantiate, register and call | `Store.instantiate`, `Store[name]`, `Instance.exports`, `Function.type`, typed calls with zero, one or multiple results |
-| Define Python imports | `Store.host_module`, `HostModule.function`, `Store.register` with an optional alias, callback-scoped `Caller.memory` |
-| Define state imported by guests | `HostModule.add_memory`, `add_global` and `add_table` with existing Python type descriptors |
-| Register WASI and GGUF imports | `Store.register_wasi`, `WasiInstance.exit_code`, `Store.register_wasi_nn` with per-store model aliases |
-| Exchange values | Signed integers, floats, 16-byte `v128`, copying memory access, mutable globals, nullable `funcref` table elements, tag reflection |
-| Configure and measure execution | Frozen `Config`, core `Proposal` overrides, maximum memory pages, cumulative cost limit and immutable `Store.statistics` snapshots |
+| Runtime information and diagnostics | `runtime_version`, `set_log_level`, `capture_logs`, `WasmEdgeError` |
+| Loading, validation and reflection | `Store.module_from_file`, `module_from_bytes`, `validate`, `Module.serialize`, `imports`, `exports` |
+| Linking and execution | `Store.instantiate`, `register`, `unregister`, `modules`, `Instance.name`, `Instance.exports`, `Function.type`, typed calls |
+| Host functions, state and value types | `HostModule.function`, `add_memory`, `add_global`, `add_table`, `Caller`, `FuncType`, `ValType`, extern type descriptors |
+| WASI and native plugin modules | `register_wasi`, `WasiInstance`, `register_wasi_nn`, `plugins`, `load_plugins`, `register_plugin` |
+| Configuration and metering | `Config`, `WasmStandard`, `Proposal`, `instruction_costs`, `Statistics` |
+| Compilation and execution modes | `compile_file`, `compile_bytes`, `compiler_available`, `RunMode`, `OptimizationLevel`, `OutputFormat` |
+| Native async and cancellation | `Function.call_async`, `AsyncCall`, `await`, `wait`, `result`, `cancel` |
 
-The [usage examples](README.md) and installed-wheel integration tests
-exercise this surface. Reference-valued function parameters/results,
-indexed reference types, shared and 64-bit host definitions, general
-plugin registration, AOT compilation and native async are follow-on work.
-Use `run_wasi` to run a command in a fresh VM, or explicitly register
-WASI and WASI-NN alongside application-defined imports in a store.
+## Link a guest to Python
 
-## Calling a guest and defining a host import
-
-A Python application can load a module once, look up a typed
-export and invoke it repeatedly. Creating a second instance must preserve
-the first instance's state and function handles. The test guest
-uses Fibonacci base cases 0 and 1.
-
-```python
-from wasmedge import Store
-
-with Store() as store:
-    module = store.module_from_file("fib.wasm")
-    first = store.instantiate(module)
-    fib = first.exports["fib"]
-    second = store.instantiate(module)
-    assert fib(10) == second.exports["fib"](10) == 55
-```
-
-A host import has an explicit Wasm signature. The same Python `int` can be
-an `i32` or an `i64`. The guest in this example imports `env.add` and exports
-`double`, which invokes the imported function on two copies of its input.
+This example uses the guest in `tests/fixtures/host-call.wasm`. It imports
+`env.add` and exports `double`. A host function declares its exact Wasm
+signature. The optional `cost` is charged when cost measurement is enabled.
 
 ```python
 from wasmedge import Store, ValType
 
-with Store() as store:
-    env = store.host_module("env")
+def add_imports(store: Store) -> None:
+    env = store.host_module("calculator", data={"calls": 0})
 
-    @env.function("add", params=(ValType.I32, ValType.I32), results=(ValType.I32,))
-    def add(left: int, right: int) -> int:
+    @env.function(
+        "add", params=(ValType.I32, ValType.I32), results=(ValType.I32,),
+        with_caller=True, cost=3,
+    )
+    def add(caller, left, right):
+        env.data["calls"] += 1
         return left + right
 
-    store.register(env)
-    module = store.module_from_file("uses_add.wasm")
-    assert store.instantiate(module).exports["double"](21) == 42
+    store.register(env, name="env")
+
+with Store() as store:
+    add_imports(store)
+    module = store.module_from_file("tests/fixtures/host-call.wasm")
+    assert module.imports[0].name == "add"
+    guest = store.instantiate(module, name="guest")
+    assert guest.exports["double"](21) == 42
+    assert store["env"].data["calls"] == 1
 ```
 
-`store.module_from_bytes(data)` is the in-memory counterpart. Both constructors
-parse and produce a reusable `Module`. `store.validate(module)` is available
-for applications that need validation diagnostics before instantiation.
-`instantiate` validates using the store's configuration and returns an
-independent `Instance`. A named instantiation also registers the instance for
-subsequent guest imports through `store.instantiate(module, name="math")`.
-`store.register(env, name="alias")` sets the import alias. Store
-lookups and registration conflicts follow the runtime's name rules.
-`instance.exports` resolves names lazily and raises `KeyError` for a missing
-export. `module.imports` and `module.exports` describe the names, extern kinds
-and types before instantiation. `function.type.params` and
-`function.type.results` describe the invocation contract. These descriptors
-are immutable Python snapshots. Encode Wasm names with UTF-8 and explicit
-lengths, including embedded NUL.
+A parsed module can be validated, serialized and instantiated repeatedly.
+Each instance has its own guest-defined state. `module.imports` and
+`module.exports` describe extern kinds and types. `instance.exports` is a
+name-to-handle mapping. Wasm names are length-aware UTF-8 strings.
 
-## Native mapping and lifetime
+`caller.store` identifies the owner. `caller.module_name` and
+`caller.export_names` describe the calling module, which can be the host
+module itself when Python calls a host function directly. Use
+`caller.exports[name]` to look up a named export or `caller.memory(index)`
+to access a linear memory by index. The frame and the memories, globals,
+tables and tags borrowed through it expire on callback return and are
+accessible only on its thread. Function references obtained through the
+frame live with the store. Their `type` can be inspected inside the callback.
+A Python exception propagates with its original traceback to the initiating
+call.
 
-| Python object or operation | Public WasmEdge 0.18.1 counterpart | Lifetime |
-| --- | --- | --- |
-| `Store(config=...)` | Store, Executor, optional Statistics and configuration | Python ownership root. Freeze a copy of configuration at construction. Keep statistics alive through executor destruction. |
-| `module_from_file` / `module_from_bytes` / `validate` | LoaderParseFromFile/Bytes, ASTModule, ValidatorValidate | Own the AST. The source bytes need only survive parsing. Cache successful validation for this configuration. |
-| `instantiate(module, name=...)` | ExecutorInstantiate for anonymous instances, ExecutorRegister for named ones | Own the instance returned on success. Resolve imports against this store. Handle a trap or termination from a Wasm start section before publishing an instance. |
-| `host_module` / `register` | ModuleInstanceCreate, FunctionInstanceCreateBinding, ModuleInstanceAddFunction, ExecutorRegisterImport/WithAlias | A successful add transfers the function to the module. Registration freezes its exports in Python. The runtime also finalizes the module on its first host-function call. Pin providers and callbacks for every dependent instance. |
-| `instance.exports[name]` / `function(*args)` | ModuleInstanceFind*, FunctionInstanceGetFunctionType, ExecutorInvoke | Exports borrow their instance and keep the ownership root reachable. Allocate output space using the signature's exact result count. |
-| `memory.read(offset, length)` / `write(offset, data)` / `grow(pages)` | MemoryInstanceGetData/SetData/GrowPage | Copy bytes across the boundary. Check the memory range and Python allocation size before allocating. A completed read is a stable snapshot after guest growth. |
+## Registration and ownership
 
-Host module export names share one namespace across functions, memories,
-tables and globals. A successful native add transfers ownership to the host
-module. Python exposes borrowed views and retains callback registrations until
-the store closes. Finish defining exports before registration or the first
-call to one of the module's host functions. Its memory, mutable globals and
-table entries can still change through guest or host
-operations. A function assigned to a table must belong to the same store.
+A store retains modules, instances, callbacks, references and native
+resources until `close()` or context exit. Borrowed exports keep the store
+reachable. A closed handle raises `StoreClosedError`. A store admits one
+active operation, including an outstanding async call. Reentry, simultaneous
+operations and closing a busy store raise `StoreBusyError`. Separate stores
+can run concurrently.
 
-The WasmEdge 0.18.1 host memory constructor takes a descriptor independent
-of the executor configuration. For wasm32 memories the binding narrows the
-declared maximum when necessary to enforce `Config.max_memory_pages` in both
-host and guest calls. A minimum above that cap is rejected before allocation.
-The returned Python view reflects the effective native type used by the linker.
+Use `store.register(instance, name="alias")` for another import name,
+`store.modules` for a snapshot and `store.unregister("alias")` to release
+that name for future linking. Existing consumers and handles retain their
+providers. A duplicate registration preserves the current provider.
+`instance.name` reports the native module name. Define all host exports
+before registration or the first call to one of the module's host functions.
 
-The native Store registers names and borrows the registered instances. The
-Python Store retains the resources it promises to keep usable. In the first
-design, one store is the lifetime boundary for its modules, instances,
-registrations and borrowed exports. Explicit `close()` is idempotent and
-invalidates all children. Subsequent operations on them raise a closed-handle
-error before entering C. A live export keeps its store alive across Python
-garbage collection. Closing the store releases consumers before providers,
-and the executor before statistics. Failed duplicate registration preserves
-the existing name and its live exports. Registration or instantiation failure
-releases partially owned resources exactly once. Cross-store registration
-and use of handles are rejected. Explicit per-instance disposal and provider
-replacement require dependency-aware ownership if exposed later.
+A Wasm start section executes during instantiation. A trap can leave a
+function or external reference in a host table, global or Python callback.
+The store keeps the native instance backing that reference alive across
+subsequent instantiations, including subsequent failures. It publishes a
+named instance only after successful instantiation. An explicit WASI exit
+during instantiation or a function call raises `WasmTerminationError` and
+updates the corresponding `WasiInstance.exit_code`.
 
-This choice bounds resource retention by the store's lifetime. Applications
-that create short-lived independent workloads can give each workload its own
-store. Wasm start sections execute during instantiation. A module can run a
-start section even if it has no exported `_start`. When a start section
-terminates, check the native result and output pointer separately.
-`ResultOK` accepts termination. General instantiation must only return an
-`Instance` for a successfully created native instance. An early exit should
-be reported as a distinct termination outcome. The existing command runner
-continues to report guest exit status through `RunResult`.
+## Values and host state
 
-[Store and executor contracts](https://github.com/WasmEdge/WasmEdge/blob/0.18.1/include/api/wasmedge/wasmedge_execution.h#L143-L325)
-· [Module and host-function contracts](https://github.com/WasmEdge/WasmEdge/blob/0.18.1/include/api/wasmedge/wasmedge_instance.h)
-· [Core start-section execution](https://github.com/WasmEdge/WasmEdge/blob/0.18.1/lib/executor/instantiate/module.cpp#L142-L165)
-· [Two-result C API test](https://github.com/WasmEdge/WasmEdge/blob/0.18.1/test/api/APIUnitTest.cpp#L1873-L1892)
-
-## Values, results and exceptions
-
-| Wasm signature | Python contract |
+| Wasm value | Python representation |
 | --- | --- |
-| `i32`, `i64` | Accept an integer in the signed range for the width, reject overflow with `OverflowError`, return a signed Python `int`. This is a Python conversion policy for signless Wasm integer bits. Specify an explicit bit-pattern form before adding unsigned convenience conversions. |
-| `f32`, `f64` | Accept Python floats and integers convertible to float. Round `f32` at the native boundary and return Python `float`. Cover infinities, NaN and signed zero. |
-| Zero, one, multiple results | Return `None`, the single value, or an ordered tuple of values. Host callback results follow the same arity and conversion rules. Type or arity mismatch raises `TypeError`. |
-| `v128` | Accept a buffer containing exactly 16 bytes and return immutable bytes in Wasm byte order. |
-| Function and external references | Function signatures with reference parameters/results raise `NotImplementedError` before invocation. Nullable `funcref` table elements are represented by a same-store `Function` or `None`. |
+| `i32`, `i64` | Signed Python integer in range. Out-of-range arguments raise `OverflowError`. |
+| `f32`, `f64` | Python float, with rounding to the Wasm width. |
+| `v128` | A 16-byte input buffer and immutable bytes on return. |
+| Nullable `funcref` | A function from the same store or `None`. |
+| Nullable `externref` | A Python object, a same-store `ExternRef` returned by native code, or `None`. |
 
-Preserve the existing `WasmEdgeError` base class and native category, code and
-operation for runtime failures. Reserve normal Python errors for bad arguments
-and missing exports. A Python host exception should return to the initiating
-Python call with its original traceback, including when a start section calls
-an import during instantiation. A guest-generated trap remains distinguishable
-from a Python exception. A failed call must leave the next invocation usable.
+Zero results return `None`, one result returns its value and multiple results
+return a tuple in declaration order. These conversions also apply to host
+callbacks. For Python-owned external references, passing an object through
+Wasm preserves its Python identity. The store keeps a strong reference until
+close, including after the guest overwrites a table slot or global. An
+externalized guest GC object can make an opaque round trip through a global,
+table or host callback. When a guest function directly returns such an object,
+0.18.1 can erase its dynamic GC type before Python receives the value.
+A later guest cast or type test can therefore fail on that return path.
 
-For example, `instance.exports["divide_pair"](9, 4)` could return `(2, 1)`
-for a guest that exports the quotient and remainder as two `i32` results.
-A memory export supports `memory.read(offset, length)` and
-`memory.write(offset, data)`. A numeric or vector global exposes
-`global_.value` subject to Wasm mutability. Tables expose indexed access,
-size and growth for nullable function references. An `externref`
-design must retain the referenced Python object while guest globals, tables
-or calls can reach it, including after Python garbage collection.
+```python
+from wasmedge import GlobalType, Limits, MemoryType, Store, TableType, ValType
 
-## Adapter, callbacks and concurrency
+with Store() as store:
+    state = store.host_module("state")
+    memory = state.add_memory("bytes", MemoryType(Limits(1, 3)))
+    counter = state.add_global("count", GlobalType(ValType.I32, mutable=True), 0)
+    item = {"id": 7}
+    objects = state.add_table("items", TableType(ValType.EXTERNREF, Limits(2, 4)))
+    objects[0] = item
+    assert objects[0] is item
+    memory.write(8, b"abc")
+    assert memory.read(8, 3) == b"abc"
+    store.register(state)
+```
 
-The current private `ctypes` declarations suffice for the command runner.
-General invocation crosses additional ABI boundaries. `WasmEdge_Value`
-contains a platform-dependent 128-bit payload and the generation/accessor
-functions pass structures by value. The native callback returns a
-`WasmEdge_Result` structure. Compile a small private C adapter against the
-exact shipped headers. It allocates aligned native value arrays, calls the
-public value constructors/accessors, and implements the native callback for
-`FunctionInstanceCreateBinding`. Its Python-facing ABI uses opaque handles,
-fixed-width scalar slots, explicit lengths and output pointers.
+Memory reads copy bytes, including across subsequent guest growth. Sizes
+and growth use 64 KiB pages for memory and element counts for tables.
+`grow` returns the prior size. Tables support nullable function and external
+references and accept an `initial` value at creation. Global writes respect
+Wasm mutability. Exported tags expose their signatures.
 
-The base wheel owns this adapter and links it to the same packaged runtime
-used by the runner. The CUDA add-on continues to supply its plugin. Build
-the adapter once per supported platform in release CI. Avoid a dependency on
-`Python.h` or libpython so the base wheel can retain its `py3-none` platform
-tag. Verify the shared-library dependencies, foreign struct calling conventions
-and calls in an installed wheel on each platform. Include the adapter source
-and matching header provenance for source builds. WASI and WASI-NN imports are opt-in for a
-general store. The SDK duplicates stream descriptors for the store's lifetime
-and tears down a partially initialized WASI module on registration failure.
-The runner and store both hold the same process lock while selecting the NN
-plugin, setting model preloads, constructing the VM or plugin module, and
-clearing the preload list. Guest execution proceeds outside this lock.
+A shared memory requires an explicit maximum, as in `Limits(1, 2, shared=True)`. Set
+`is_64_bit=True` for a 64-bit memory or table descriptor. Enable the relevant
+guest proposals when needed. The SDK caps host-defined memories, including memory64, at 65,536 pages
+to match the 0.18.1 allocator on the wheel platforms. A lower `Config.max_memory_pages`
+restricts host and guest growth and is reflected in host memory limits.
+Shared tables are unsupported. The 0.18.1 C API exposes tag reflection
+without host tag construction. Indexed and other GC reference types can be
+reflected as `ValType.REF` or `REF_NULL`. Python calls and host definitions
+requiring these types raise `NotImplementedError` before execution.
 
-Installed-wheel tests round-trip numeric arguments, vectors and multiple
-results through `ExecutorInvoke` and a host callback on Linux x86_64 and
-macOS arm64. The callback uses its native argument and result counts. The
-adapter allocates and frees the value arrays within the native call.
+## WASI and plugins
 
-A registration owns its Python callable, the `ctypes` callback thunk and
-its native registration data. A calling frame offered to a callback that
-requests it is valid only during that callback; frame-derived memory handles
-expire with it. A native trampoline initializes an output status to failure
-before entering Python. Validate and convert **all** results before marking
-success. Catch Python exceptions, including conversion failures, inside the
-callback and preserve the first exception in the active operation. Return a
-native user error, then re-raise the Python exception when the outer C call
-returns. Release that operation's saved exception and traceback.
+`register_wasi` accepts the full `argv`, environment, directory mappings
+and standard streams. `Preopen(path, read_only=True)` grants read-only
+guest rights. The store retains duplicates of the supplied stream
+descriptors. Use `wasi.duplicate_fd(guest_fd)` to obtain a caller-owned
+POSIX descriptor and close it with `os.close` when finished.
 
-Start with synchronous invocation and one active native operation per store.
-Protect the transition into and out of the active state. Release the state
-lock before calling native code or user Python. Concurrent calls, same-store
-reentry and `close()` during an active call return a busy error. Frame-local
-memory access from the callback uses the active operation. Distinct stores
-can execute concurrently. Track callback errors on the owning operation because
-callbacks entered from a native thread can receive a fresh Python thread
-state. Native async, free-threaded CPython and subinterpreters need separate
-lifecycle tests before they become supported combinations.
+```python
+from wasmedge import Preopen, Store
 
-[Value layout](https://github.com/WasmEdge/WasmEdge/blob/0.18.1/include/api/wasmedge/wasmedge_value.h#L22-L36)
-· [Language binding trampoline](https://github.com/WasmEdge/WasmEdge/blob/0.18.1/include/api/wasmedge/wasmedge_instance.h#L604-L684)
-· [CPython callbacks](https://docs.python.org/3.15/library/ctypes.html#callback-functions)
-· [Wheel tags](https://packaging.python.org/en/latest/specifications/platform-compatibility-tags/)
+with Store() as store:
+    first = store.register_wasi(argv=["first"], preopens={"assets": Preopen(".", read_only=True)})
+    store.unregister("wasi_snapshot_preview1")
+    second = store.register_wasi(argv=["second"])
+```
 
-## Coverage and implementation order
+Register the new WASI instance before linking the next guest. Already
+instantiated guests keep their original environment, exit status and open
+files. This allows separate configurations without changing a live guest's
+descriptor table. `register_wasi_nn(models=[...], accelerator=...)` supplies
+the packaged GGML module with its own aliases. See the [GGUF walkthrough](README.md).
 
-The reference is the runtime in the wheels, **WasmEdge 0.18.1**. Its headers
-declare 302 distinct `WasmEdge_*` functions, including conditional and
-deprecated APIs. The SDK at `dc50785a6` declares 30 of those privately and
-exposes four Python names. The counts describe the starting point. Coverage
-of a capability requires a documented Python operation and an installed-wheel
-test. The source checkout already has newer APIs, including the WAT toggle
-and explicit table and memory instance limits; record them against the first
-runtime release that ships them.
+```python
+from wasmedge import Store, load_plugins, plugins, runtime_version
 
-| C API family | Implemented | Follow-on work |
-| --- | --- | --- |
-| Version, strings/bytes, result codes and values | Length-aware names and buffers, scalar and vector conversion, native error details | Runtime version queries and reference-valued function calls |
-| Loader, AST, validator and types | File and in-memory parsing, validation, serialization, immutable descriptors including limits and tag signatures | More detailed reference type descriptors |
-| Executor, store, VM and module instances | Reusable instances, registration and lookup by name, typed calls, explicit WASI Preview 1 and WASI-NN imports, VM-based command runner | Additional host integrations |
-| Host functions and calling frames | Typed Python imports, alias registration, callback-scoped memory and host-defined memories, globals and nullable funcref tables | Host-defined tags require runtime C API support |
-| Externs and instance access | Copying memory I/O and growth, numeric and vector globals, nullable funcref table access and growth, tag reflection | Typed function references and Python-owned externrefs |
-| Configuration, statistics, logging and plugins | Core proposal overrides, maximum memory pages, execution statistics and cumulative cost limits | Logger, plugin discovery, generic plugin modules and remaining engine options |
-| Compiler, run modes and native async | Synchronous execution | AOT, additional modes, awaitable calls with cancellation and explicit ownership |
-| Specialized surfaces | Tracked separately | Experimental hooks, native plugin authoring, CLI/RPC drivers, platform utilities, Component Model and standardized `wasm_*` C API |
+version = runtime_version()
+assert (version.major, version.minor, version.patch) == (0, 18, 1)
+load_plugins()
+logging_plugin = next(p for p in plugins() if p.name == "wasi_logging")
+with Store() as store:
+    logging = store.register_plugin(logging_plugin, "wasi:logging/logging", name="logging")
+    assert "log" in logging.exports
+```
 
-[0.18.1 public headers](https://github.com/WasmEdge/WasmEdge/tree/0.18.1/include/api/wasmedge)
-· [0.18.1 export allowlist](https://github.com/WasmEdge/WasmEdge/blob/0.18.1/.github/scripts/whitelist.symbols)
-· [#633 VM tests](https://github.com/SAtacker/WasmEdge/blob/8cfc06538a970bd405b5e377c75b6ff19dffa082/bindings/python/tests/test_vm.py#L26-L56)
-· [#633 host tests](https://github.com/SAtacker/WasmEdge/blob/8cfc06538a970bd405b5e377c75b6ff19dffa082/bindings/python/tests/test_host.py#L114-L131)
+`load_plugins()` searches native default paths. Pass a library or directory
+to select an explicit path. It returns newly loaded descriptors, while
+`plugins()` returns the current process-wide registry. Use `register_wasi_nn`
+when a model requires the wheel's GGML backend selection and preloads.
+If native default paths contain another WASI-NN plugin, register the packaged
+backend before scanning those paths. The native registry keeps the first
+plugin registered under a given name for the lifetime of the process.
 
-### Milestone acceptance
+```python
+from wasmedge import LogLevel, Store, WasmEdgeError, capture_logs, set_log_level
 
-1. **Guest invocation.** Install a platform wheel, load `fib` from both a
-   file and bytes, instantiate twice and retain the first function handle.
-   Use an exported mutable counter to prove instance independence.
-   Verify mixed numeric types, zero/one/multiple results, input overflow,
-   missing export, parse/validation/link failures and traps. Run a second
-   successful call after a trap. Exercise guest start-section termination
-   without producing a phantom instance.
-2. **Python imports.** Run the `env.add` guest. Drop the user's reference
-   to the callable and force GC before invoking. Test a callback from a start
-   section, a wrong result count, a raised exception with its traceback,
-   callback-time close/reentry, and two stores failing concurrently with
-   distinct exceptions. Exercise failure to register a duplicate name.
-3. **State and capabilities.** Verify exact-end empty memory reads, bounds
-   checks, host writes visible to the guest, growth through Wasm, and earlier
-   byte snapshots after growth. Cover immutable globals, nullable funcref
-   tables, provider/consumer lifetimes, tag signatures and proposal settings.
-   Check cost limits both during initialization and during a function call.
-   Later slices add plugin, AOT and async cancellation tests.
+set_log_level(LogLevel.WARNING)
+with capture_logs() as log, Store() as store:
+    try:
+        store.module_from_bytes(b"invalid")
+    except WasmEdgeError as error:
+        print(error.operation, error.category, error.code)
+    for record in log.drain():
+        print(record.level, record.message)
+```
 
-Run the existing Preview 1, model isolation and CPU/Metal/CUDA acceptance
-paths as their hardware becomes available. The design review checked 18
-representative native entry points in both existing base wheels, including
-`ExecutorInvoke`, `FunctionInstanceCreateBinding` and `MemoryInstanceGetData`.
-This establishes symbol availability. The installed-wheel tests in this branch cover the
-three milestones above.
+Logging controls are process-wide. Enter capture before starting native
+work. Each capture receives records from all SDK threads at the active
+threshold. Leaving the last capture restores the default native sink when
+native work finishes and preserves the threshold set through the SDK. The
+C API has no getter for a sink installed by a separate embedder. Records
+include a logger name, a Unix timestamp in seconds and a native thread ID.
+Plugin output written directly to stdout or stderr follows the host streams.
+
+## Configuration and statistics
+
+`Config` is immutable. Choose a standard with `standard=WasmStandard.WASM_2`
+or individual `enable_proposals` and `disable_proposals`. Standard selection
+precedes explicit overrides. `config.has_proposal(proposal)` includes native
+proposal dependencies. Memory pages, stack bytes (`max_stack_bytes`) and
+WASI Unix-domain sockets (`allow_af_unix`) are independently configurable.
+
+```python
+from wasmedge import Config, Store, instruction_costs
+
+schedule = instruction_costs({"i32.const": 2}, default=1)
+config = Config(count_instructions=True, measure_time=True, cost_table=schedule)
+with Store(config) as store:
+    store.set_cost_limit(100_000)
+    guest = store.instantiate(store.module_from_file("fib.wasm"))
+    guest.exports["fib"](10)
+    print(store.statistics)
+    store.reset_statistics()
+    store.set_cost_limit(None)
+```
+
+`instruction_costs` maps Wasm mnemonics to the runtime's instruction order.
+A custom table or cost limit enables cost measurement. Set
+`measure_cost=True` for the default schedule. `set_cost_table` changes an
+existing schedule, and the cumulative limit covers guest instructions and
+declared host function costs. Reset clears time and counters while
+preserving the table and limit. `store.statistics` and
+`run_wasi(..., config=config).statistics` are immutable snapshots or
+`None` when measurement is disabled. An instruction rate requires both
+instruction counting and time measurement.
+
+## AOT and eager JIT
+
+```python
+from wasmedge import Config, OutputFormat, RunMode, Store, compile_file, open_module
+
+artifact = compile_file("fib.wasm", "fib.aot.wasm", config=Config(output_format=OutputFormat.WASM))
+with Store(Config(run_mode=RunMode.AOT)) as store:
+    guest = store.instantiate(store.module_from_file(artifact))
+    assert guest.exports["fib"](10) == 55
+
+with open_module("tests/fixtures/host-call.wasm",
+                 config=Config(run_mode=RunMode.JIT), configure_imports=add_imports) as guest:
+    assert guest.exports["double"](21) == 42
+```
+
+`add_imports` is the function from the first example. It receives the owning
+store before the VM loads the active guest, so it can also register WASI,
+GGML models, native plugin modules or named Wasm dependencies. Dependencies
+instantiated during setup for a JIT guest run in the interpreter. The
+active VM performs eager JIT at instantiation. The same native workflow is
+available to `run_wasi` through its `config` argument. The native VM tries
+to register built-in plugin modules at construction and can log a duplicate
+name when an explicit WASI-NN provider already owns that name. The guest
+uses the explicit provider.
+
+`compile_bytes` accepts a bytes-like object. Both compilers return a
+`Path` and replace the destination after a successful build.
+`OutputFormat.NATIVE` emits a host shared library. Native artifacts execute
+host machine code and require a compatible target. `OutputFormat.WASM`
+embeds native code in a universal Wasm file that also retains Wasm code.
+`RunMode.AOT` enables loading native libraries and AOT sections. A plain
+Wasm input still runs through the interpreter in this mode.
+
+`compiler_available()` checks for LLVM. Requested compilation and JIT on a
+runtime without LLVM raise `WasmEdgeError`. LLVM rejects the annotations
+proposal. `optimization_level`, `generic_binary` and `interruptible` select
+compiler options. Enable instruction/cost instrumentation at AOT compile
+time when the compiled guest must report those measurements. `dump_ir=True`
+writes native diagnostics under fixed names in the current working directory
+(`wasm.ll`, `wasm-opt.ll` for AOT or `wasm-jit.ll` for JIT). Use a dedicated
+working directory when collecting IR. If eager JIT fails during compilation
+or linking, WasmEdge 0.18.1 can log the failure and run its interpreter. Its
+stable ABI exposes the selected run mode but provides no per-function
+confirmation of the generated engine.
+
+## Async execution
+
+```python
+import asyncio
+from wasmedge import Store
+
+async def compute():
+    with Store() as store:
+        guest = store.instantiate(store.module_from_file("fib.wasm"))
+        call = guest.exports["fib"].call_async(10)
+        return await call
+
+assert asyncio.run(compute()) == 55
+```
+
+`AsyncCall` retains the function and native resources until its worker
+finishes. `done()` reports completion, `wait(timeout)` returns a boolean and
+`result(timeout)` returns the value or raises. Timeouts are in seconds and
+leave the work running. `cancel()` requests cooperative cancellation.
+Cancelling a Python task awaiting a call also requests cancellation, and
+dropping the last call handle requests it on collection. A running Python
+host callback must return before the native engine can observe interruption.
+For AOT and JIT, compile with `interruptible=True`. After cancellation, wait
+for native completion before reusing or closing the store, for example with
+`await asyncio.to_thread(call.wait)` in asynchronous cleanup. Python host
+exceptions propagate through `await` or `result()`. Use separate stores
+for overlapping native workloads.
+
+## Release boundary
+
+The Python contract targets the stable 0.18.1 core embedding ABI on
+the Linux x86_64 and macOS Apple Silicon platform wheels. Linux CUDA needs
+a compatible host NVIDIA driver and GPU. Apple GPU offload requires access
+to a Metal device. Hardware-specific inference checks are described in
+the [wheel design](DESIGN.md). Free-threaded CPython and subinterpreters are
+outside the validated configuration.
+
+Component Model, the separate standardized `wasm_*` ABI, experimental
+hooks and lazy JIT, native plugin authoring, platform utilities and CLI/RPC
+drivers are outside this SDK's stable embedding scope.

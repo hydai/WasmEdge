@@ -6,7 +6,7 @@ The SDK runs WASI Preview 1 commands from Python. Its first inference workload
 is a GGUF language model used by a guest through the WASI-NN GGML backend.
 The application supplies the compiled guest and model weights. The wheel
 supplies WasmEdge and its native plugin. See the [installation instructions
-and Python example](README.md) for the public entry point.
+and Python examples](README.md).
 
 `run_wasi` creates a VM for one command. The caller supplies arguments,
 an explicit environment, directory mappings, standard streams and any model
@@ -16,18 +16,20 @@ aliases. The guest owns the inference protocol and writes its output.
 streaming can reach the process streams directly.
 
 The same distribution supports embedding core Wasm modules, inspecting
-their exports and providing Python host functions. A store can also register
+their imports and exports, calling functions synchronously or asynchronously,
+compiling AOT artifacts and providing Python host functions. A store can also register
 Preview 1 and the GGML module explicitly, using the same input validation
 and plugin preload coordination as the command runner. See the
-[embedding design and implementation status](EMBEDDING.md).
+[stable 0.18.1 embedding coverage](EMBEDDING.md).
 
 ## C API boundary and lifetime
 
-The private binding declares the C functions used for this path with
-`ctypes`. A Preview 1 command exports `_start: () -> ()`. This entry point
-takes no Wasm values and needs no Python callback trampoline. Limiting the
-first interface to commands avoids mirroring the platform-specific
-`WasmEdge_Value` layout or defining a general host callback ABI.
+The public API uses Python values, context managers and exceptions. The command
+runner calls the stable WasmEdge C API through private `ctypes` declarations.
+The general embedding path also uses a bundled C11 adapter for calling conventions
+that cross `WasmEdge_Value` by value, typed callbacks and reference identity. It
+compiles against the verified release headers and links with the same bundled
+runtime. It has no dependency on `Python.h` or libpython.
 
 1. Parse the guest and inspect its imports. Activate WASI-NN when requested by
    the caller or imported by the guest. Resolve the runtime and selected
@@ -71,8 +73,8 @@ both plugins register under the same native name.
 | macOS 15 or newer, Apple Silicon CPU | Base arm64 wheel | Generate with zero model layers offloaded. Headless environments can disable Metal enumeration in the host before Python starts. |
 | macOS 15 or newer, Apple Silicon Metal | Same arm64 wheel | Run on physical hardware and check the Metal device, positive layer offload and generated text. |
 
-Wheel tags describe the platform and Python ABI; standard tags on Linux do
-not encode CUDA availability. Both Linux plugins require BMI2. The macOS
+Wheel tags describe the platform and Python ABI. The CUDA extra selects the
+Linux GPU plugin. Both Linux plugins require BMI2. The macOS
 deployment floor follows the core library's Mach-O load command. The private
 FFI uses the standard library so the wheels use the `py3-none` Python/ABI
 tags, with `Requires-Python >=3.11` in their metadata.
@@ -80,8 +82,8 @@ tags, with `Requires-Python >=3.11` in their metadata.
 Wheel builders pull exact WasmEdge release archives, verify SHA-256 before
 extracting selected native files, set library lookup paths and include the
 licenses. The CUDA plugin uses CUDA 12 libraries supplied by binary NVIDIA
-packages and the host's driver. Its compressed wheel is approximately 339 MB;
-public distribution requires an index that accepts the artifact size.
+packages and the host's driver. Its compressed wheel is approximately 339 MB.
+Public distribution requires an index that accepts the artifact size.
 `wasmedge-wasi` and `wasmedge-wasi-ggml-cuda` are the local distribution
 names. Publishing is a separate release decision.
 
@@ -98,6 +100,9 @@ and [PyPI upload limits](https://docs.pypi.org/project-management/storage-limits
 * Run the pinned GGML guest with `stories260K.gguf`, a fixed prompt and an
   eight-token generation budget. Verify a continuation distinct from the
   input and backend logs. The GPU checks also require measured layer offload.
+* Exercise the general embedding surface against the installed wheel, including
+  Python imports, reference identity, native async, computed costs, eager JIT
+  and executable AOT artifacts.
 * Run overlapping VMs that assign the same alias to different model files.
   Compare each outcome with its serial counterpart, including a load failure.
 
@@ -105,11 +110,15 @@ and [PyPI upload limits](https://docs.pypi.org/project-management/storage-limits
 [model fixture digest](../../test/plugins/wasi_nn/CMakeLists.txt) and
 [model isolation test](tests/alias_isolation.py).
 
-## Relationship to the 2021 prototype
+## Relationship to PR #633
 
-PR #633 established the public C API as a useful integration boundary and
-exercised Wasm guests from Python. Its export invocation and Python host
-callback scenarios remain references for a future general embedding API.
-The initial SDK puts WASI command execution and inference first.
-
-[PR #633](https://github.com/WasmEdge/WasmEdge/pull/633)
+The 2021 prototype used the public C ABI, exercised named guest exports and
+allowed Wasm to call Python. Its tests for functions, memory, tables and
+VM execution still provide good cross-language acceptance scenarios. This
+SDK keeps those ideas. A Python store owns dependent handles, signatures
+drive conversion, and native errors carry the operation and runtime code.
+The platform wheel supplies the ABI adapter, runtime and GGML plugin together.
+The public contract starts at Python 3.11 and is organized by embedding task.
+See the [original PR](https://github.com/WasmEdge/WasmEdge/pull/633),
+[VM examples](https://github.com/SAtacker/WasmEdge/blob/8cfc06538a970bd405b5e377c75b6ff19dffa082/bindings/python/tests/test_vm.py)
+and [host callback tests](https://github.com/SAtacker/WasmEdge/blob/8cfc06538a970bd405b5e377c75b6ff19dffa082/bindings/python/tests/test_host.py).

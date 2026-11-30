@@ -25,110 +25,6 @@ wheels and their dependencies in the wheelhouse and add `--no-index`.
 python -m pip install --only-binary=:all: --find-links ./dist 'wasmedge-wasi[cuda]==0.18.1'
 ```
 
-## Embed a core Wasm module
-
-A store owns parsed modules and their instances. For a guest that exports
-`fib(i32) -> i32`, keep the function and call it as often as needed.
-
-```python
-from wasmedge import Store
-
-with Store() as store:
-    module = store.module_from_file("fib.wasm")
-    fib = store.instantiate(module).exports["fib"]
-    assert fib(10) == 55
-```
-
-A module can also come from bytes. Use `module.imports` and `module.exports`
-to inspect its Wasm interface, and `module.serialize()` to get Wasm bytes.
-Each call to `store.instantiate(module)` creates independent guest state.
-A named instance, created with `name="math"`, can satisfy imports in later
-modules and is available as `store["math"]`.
-
-A guest that imports `env.add` can call a Python function. This example uses
-the `host-call.wasm` guest from the SDK's test fixtures.
-
-```python
-from wasmedge import Store, ValType
-
-with Store() as store:
-    env = store.host_module("env")
-
-    @env.function("add", params=(ValType.I32, ValType.I32), results=(ValType.I32,))
-    def add(left: int, right: int) -> int:
-        return left + right
-
-    store.register(env)
-    module = store.module_from_file("host-call.wasm")
-    assert store.instantiate(module).exports["double"](21) == 42
-```
-
-- Function arguments and results support signed `i32` and `i64`, `f32`,
-  `f64` and 16-byte `v128` values. Calls return `None`, one value, or a
-  tuple in Wasm result order. Python callback exceptions propagate to the
-  initiating call, including when the guest calls the import during startup.
-- Exported memories provide copying `read(offset, length)` and
-  `write(offset, data)`, a `size` in 64 KiB pages and `grow(pages)` returning
-  the previous size. Use `with_caller=True` on a host function to receive a
-  `Caller` as its first argument. Its `caller.memory()` is usable on the
-  callback thread until the callback returns.
-- Read or update a global through `global_export.value`. A nullable
-  `funcref` table accepts functions from the same store and `None`. Exports
-  and import/export descriptors expose immutable type information, including
-  limits and tag signatures.
-- `Config` accepts core proposal overrides, a maximum memory page count,
-  instruction/time/cost measurements and a cumulative cost limit. For
-  example, use `Store(Config(count_instructions=True))` and read
-  `store.statistics.instruction_count` after invocation. By default,
-  `store.statistics` is `None`.
-- Closing a store invalidates its exports. One operation can run at a time
-  on each store. Overlapping calls, reentry and closing a busy store raise
-  `StoreBusyError`. Independent stores can run concurrently.
-
-The three core embedding milestones and the remaining C API families are
-described in the [embedding design](EMBEDDING.md).
-
-## Share host state with a guest
-
-Use a host module to define the memory, globals and tables that a guest
-imports. The example uses the bindings' `tests/fixtures/host-externs.wasm`
-guest. Its `apply` function reads a byte from memory, adds the global, then
-calls the function in table slot zero.
-
-```python
-from wasmedge import GlobalType, Limits, MemoryType, Store, TableType, ValType
-
-with Store() as store:
-    shared = store.host_module("shared")
-    memory = shared.add_memory("bytes", MemoryType(Limits(1, 3)))
-    bias = shared.add_global("bias", GlobalType(ValType.I32, mutable=True), -2)
-    table = shared.add_table("ops", TableType(ValType.FUNCREF, Limits(1, 3)))
-
-    @shared.function("inc", params=(ValType.I32,), results=(ValType.I32,))
-    def inc(value: int) -> int:
-        return value + 1
-
-    memory.write(12, bytes([8]))
-    table[0] = shared.exports["inc"]
-    store.register(shared)
-    guest = store.instantiate(store.module_from_file("tests/fixtures/host-externs.wasm"))
-    assert guest.exports["apply"](12) == 7
-    guest.exports["update"](12, 42)
-    assert bias.value == 42 and memory.read(12, 1) == b"*"
-```
-
-Define all named exports before registering the host module or calling its
-first function. Guest instances importing the same host module share its state. The returned handles stay valid until the
-owning store closes. Tables start with null entries and accept functions from
-the same store. Globals accept the same numeric and 16-byte vector values
-as exported function calls.
-
-Host memory and table definitions support unshared 32-bit limits. Memory
-limits are measured in 64 KiB pages and table limits in elements. When
-`Config.max_memory_pages` restricts a host memory, its reflected
-`memory.type.limits.maximum` includes that cap. It applies to growth
-from Python and Wasm.
-
 ## Run a GGUF model
 
 The upstream GGML example guest takes a model alias and a prompt. It reads
@@ -158,17 +54,49 @@ in a headless macOS environment, set the **host** environment variable
 `GGML_METAL_DEVICES=0` before starting Python. This disables Metal device
 enumeration in the bundled llama.cpp.
 
-For an ordinary WASI command, call `run_wasi(path, args=[...])`.
-`preopens={"data": Path("./inputs")}` grants the guest access to that host
-directory. Guest environment variables and directories are explicit.
+For an ordinary command, call `run_wasi(path, args=[...])`. The guest receives
+the filename as its first argument. Pass
+`preopens={"data": Preopen("./inputs", read_only=True)}` for read-only input
+directories, importing `Preopen` from `wasmedge`. A plain path grants the
+default read/write directory rights. The caller supplies the guest environment.
 `stdin`, `stdout` and `stderr` accept file descriptors or file objects with
 `fileno()`. The caller retains ownership. The example guest enables native
 GGML streaming, which writes to the host's stdout. Redirection of WASI
 stdout applies to output written by the guest. A guest's `proc_exit(n)`
-returns `RunResult(exit_code=n)`; a runtime failure raises `WasmEdgeError`.
-Native errors expose the operation, category and code.
+returns a `RunResult` with `exit_code == n`. Pass a measurement-enabled
+`Config` to receive the final `result.statistics` snapshot. A runtime failure
+raises `WasmEdgeError` with the operation, category and native code.
 
 [GGML example guest](https://github.com/second-state/WasmEdge-WASINN-examples/tree/f66cd2bbcef56bb7199432b724febcaddc2b9e93/wasmedge-ggml/basic)
+
+## Embed a core Wasm module
+
+A store owns parsed modules and their instances. For a guest that exports
+`fib(i32) -> i32`, keep the function and call it as often as needed.
+
+```python
+from wasmedge import Store
+
+with Store() as store:
+    module = store.module_from_file("fib.wasm")
+    fib = store.instantiate(module).exports["fib"]
+    assert fib(10) == 55
+```
+
+A module can also come from bytes. Use `module.imports` and `module.exports`
+to inspect its Wasm interface, and `module.serialize()` to get Wasm bytes.
+Each call to `store.instantiate(module)` creates independent guest state.
+A named instance, created with `name="math"`, can satisfy imports in later
+modules and is available as `store["math"]`.
+
+Typed calls accept Wasm integer, float, vector and nullable reference values.
+Host functions, shared state, module registration, native plugins, cost
+limits and awaitable calls use the same store ownership rules. AOT artifacts
+can be built from Python. To execute with eager JIT, open the guest in a VM
+with `open_module(path, config=Config(run_mode=RunMode.JIT))`.
+
+See the [embedding guide](EMBEDDING.md) for Python imports, AOT and JIT
+examples, reference lifetimes, async cancellation and the 0.18.1 limits.
 
 ## Use WASI and GGUF in a Store
 
@@ -204,16 +132,17 @@ retains the most recent `proc_exit` status for that environment. An ordinary
 return leaves that status intact. Guest traps raise `WasmEdgeError`.
 
 `register_wasi_nn` accepts the same `models` and `accelerator` options as
-`run_wasi`. Each store gets its own model aliases. A store can register each
-standard module name once. Look them up as `store["wasi_snapshot_preview1"]`
-and `store["wasi_ephemeral_nn"]`.
+`run_wasi`. Each store gets its own model aliases. Lookup uses `store["wasi_snapshot_preview1"]` and
+`store["wasi_ephemeral_nn"]`. To give new guests a new environment, unregister
+the corresponding name and register a new module. Existing guests retain
+their original bindings and streams.
 
 ## Build and test the wheels
 
 From `bindings/python` on the target platform, build the wheel from the
 verified WasmEdge release archives. Set `WASMEDGE_RELEASE_CACHE` to reuse
 downloaded archives. On macOS, wheel builders need the Apple command line
-tools to relocate and sign the plugin. Wheel builders also need a C11 compiler;
+tools to relocate and sign the plugin. Wheel builders also need a C11 compiler.
 Linux builders use `readelf` to check the adapter's glibc requirements.
 Installing a platform wheel uses the prebuilt adapter.
 
