@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import Lock, get_ident, local
 from typing import Never, Self, TypeVar
+from weakref import finalize
 
 from . import _config, _externs, _wasi
 from ._async import AsyncCall, _async_api
@@ -116,37 +117,82 @@ class _Handle(_NativeObject):
         return obj
 
 
-class Module(_Handle):
-    """A parsed module retained by its store and available for repeated instantiation."""
+class _ModuleContext:
+    def __init__(self, store, conf):
+        self._runtime = store._runtime
+        self._api = store._api
+        self._bridge = store._bridge
+        self.lock = Lock()
+        has = _config._config_api(self._runtime).has
+        self.proposals = frozenset(p for p in _config.Proposal if has(conf, p.value))
+        self.aot = store.config.run_mode is _config.RunMode.AOT
+        with ExitStack() as resources:
+            self.loader = self._runtime.loader_create(conf)
+            if not self.loader:
+                raise WasmEdgeError("create loader", "native allocation failed")
+            resources.callback(self._runtime.loader_delete, self.loader)
+            self.validator = self._api.validator_create(conf)
+            if not self.validator:
+                raise WasmEdgeError("create validator", "native allocation failed")
+            resources.callback(self._api.validator_delete, self.validator)
+            finalize(self, resources.pop_all().close).atexit = False
+
+    def validate(self, module):
+        with self.lock:
+            if not module._validated:
+                self._runtime.check(
+                    "validate module",
+                    self._api.validate(self.validator, module._handle),
+                )
+                module._validated = True
+
+
+class Module(_NativeObject):
+    """A parsed core module reusable by stores with compatible loader settings."""
 
     _validated = False
 
+    def __init__(self) -> None:
+        raise TypeError(
+            "parse a Module using Store.module_from_file or module_from_bytes"
+        )
+
+    @classmethod
+    def _from_ast(cls, context, handle):
+        if not handle:
+            raise WasmEdgeError("create module", "native handle is missing")
+        obj = object.__new__(cls)
+        obj._context = context
+        obj._handle = handle
+        finalize(obj, context._runtime.ast_delete, handle).atexit = False
+        return obj
+
+    @native_activity()
     def _describe(self, role):
-        store = self._store
-        with store._operation():
-            store._validate(self)
-            count, listing, get_name, get_kind, getters = store._api.module_descriptors[
-                role
-            ]
-            descriptors = (ct.c_void_p * count(self._handle))()
-            listing(self._handle, descriptors, len(descriptors))
-            result = []
-            for item in descriptors:
-                kind = KINDS[get_kind(item)]
-                handle = getters[kind](self._handle, item)
-                if not handle:
-                    raise WasmEdgeError("reflect " + kind, "native type is unavailable")
-                if kind == "function":
-                    value_type = store._bridge.signature(handle)
-                else:
-                    value_type = _externs.describe_type(store, kind, handle)
-                name = _text(get_name(item))
-                if role == "Import":
-                    module = _text(store._api.import_module_name(item))
-                    result.append(ImportType(module, name, kind, value_type))
-                else:
-                    result.append(ExportType(name, kind, value_type))
-            return tuple(result)
+        context = self._context
+        context.validate(self)
+        count, listing, get_name, get_kind, getters = context._api.module_descriptors[
+            role
+        ]
+        descriptors = (ct.c_void_p * count(self._handle))()
+        listing(self._handle, descriptors, len(descriptors))
+        result = []
+        for item in descriptors:
+            kind = KINDS[get_kind(item)]
+            handle = getters[kind](self._handle, item)
+            if not handle:
+                raise WasmEdgeError("reflect " + kind, "native type is unavailable")
+            if kind == "function":
+                value_type = context._bridge.signature(handle)
+            else:
+                value_type = _externs.describe_type(context, kind, handle)
+            name = _text(get_name(item))
+            if role == "Import":
+                module = _text(context._api.import_module_name(item))
+                result.append(ImportType(module, name, kind, value_type))
+            else:
+                result.append(ExportType(name, kind, value_type))
+        return tuple(result)
 
     @property
     def imports(self) -> tuple[ImportType, ...]:
@@ -156,18 +202,19 @@ class Module(_Handle):
     def exports(self) -> tuple[ExportType, ...]:
         return self._describe("Export")
 
+    @native_activity()
     def serialize(self) -> bytes:
-        store = self._store
-        with store._operation():
+        context = self._context
+        with context.lock:
             output = Bytes()
             try:
-                result = store._api.serialize(
-                    store._loader, self._handle, ct.byref(output)
+                result = context._api.serialize(
+                    context.loader, self._handle, ct.byref(output)
                 )
-                store._runtime.check("serialize module", result)
+                context._runtime.check("serialize module", result)
                 return ct.string_at(output.buf, output.length)
             finally:
-                store._api.bytes_delete(output)
+                context._api.bytes_delete(output)
 
 
 class Function(_Handle):
@@ -556,6 +603,7 @@ class Store(_NativeObject):
         self._extern_values = {}
         self._extern_tokens = {}
         self._registered = {}
+        self._modules: set[Module] = set()
         self._has_failed_instance = False
         self._run_totals = None
         self._resources = ExitStack()
@@ -585,14 +633,7 @@ class Store(_NativeObject):
         self._handle = self._own(
             self._api.store_create(), self._api.store_delete, "store"
         )
-        self._loader = self._own(
-            self._runtime.loader_create(conf), self._runtime.loader_delete, "loader"
-        )
-        self._validator = self._own(
-            self._api.validator_create(conf),
-            self._api.validator_delete,
-            "validator",
-        )
+        self._module_context = _ModuleContext(self, conf)
         self._executor = self._own(
             self._api.executor_create(conf, self._statistics),
             self._api.executor_delete,
@@ -749,6 +790,8 @@ class Store(_NativeObject):
                 return
             self._closed = True
         self._resources.close()
+        self._modules.clear()
+        self._module_context = None
         self._registered.clear()
         self._callbacks.clear()
         self._extern_values.clear()
@@ -785,19 +828,32 @@ class Store(_NativeObject):
             return self._parse(self._api.parse_bytes, Bytes.wrap(data))
 
     def _parse(self, parse, source):
+        context = self._module_context
         ast = ct.c_void_p()
-        result = parse(self._loader, ct.byref(ast), source)
+        with context.lock:
+            result = parse(context.loader, ct.byref(ast), source)
         self._runtime.check("parse module", result)
-        self._own(ast, self._runtime.ast_delete, "module")
-        return Module._from_handle(self, ast)
+        try:
+            return Module._from_ast(context, ast)
+        except BaseException:
+            self._runtime.ast_delete(ast)
+            raise
+
+    def _check_module(self, module):
+        if not isinstance(module, Module):
+            raise TypeError("expected Module")
+        context = self._module_context
+        if (
+            context.proposals != module._context.proposals
+            or context.aot != module._context.aot
+        ):
+            raise ValueError(
+                "module requires matching Wasm proposals and AOT loader mode"
+            )
 
     def _validate(self, module):
-        self._check_owner(module, Module)
-        if not module._validated:
-            self._runtime.check(
-                "validate module", self._api.validate(self._validator, module._handle)
-            )
-            module._validated = True
+        self._check_module(module)
+        module._context.validate(module)
 
     def validate(self, module: Module) -> None:
         with self._operation():
@@ -833,6 +889,7 @@ class Store(_NativeObject):
                 self._renew_native_store()
             native = ct.c_void_p()
             args = (self._executor, ct.byref(native), self._handle, module._handle)
+            self._modules.add(module)
             if name is None:
                 result = self._api.instantiate(*args)
             else:
@@ -868,11 +925,9 @@ class Store(_NativeObject):
             raise ValueError(
                 "the one-shot VM does not compile eager JIT; use open_module()"
             )
-        if isinstance(source, Module):
-            self._check_owner(source, Module)
-        elif isinstance(source, (bytes, bytearray, memoryview)):
+        if isinstance(source, (bytes, bytearray, memoryview)):
             source = Bytes.wrap(source)
-        else:
+        elif not isinstance(source, Module):
             source = os.path.abspath(os.fsencode(source))
             if b"\0" in source:
                 raise ValueError("module path cannot contain a NUL byte")
@@ -935,6 +990,7 @@ class Store(_NativeObject):
                         )
                     resources.callback(self._finish_run, stats)
                 self._resources.callback(owned.pop_all().close)
+            self._modules.add(module)
             return (
                 lambda: async_api.run_module(
                     vm, module._handle, key, params, len(params)
@@ -947,6 +1003,8 @@ class Store(_NativeObject):
 
         with ExitStack() as resources:
             resources.enter_context(self._operation())
+            if isinstance(source, Module):
+                self._check_module(source)
             return AsyncCall._launch(resources.pop_all(), async_api, self, prepare)
 
     def host_module(self, name: str, *, data: object = None) -> HostModule:

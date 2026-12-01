@@ -354,8 +354,7 @@ class HostModuleTests(unittest.TestCase):
                     executor.submit(memory.read, 0, 1).result(timeout=5)
                 with self.assertRaises(StoreBusyError):
                     executor.submit(store.close).result(timeout=5)
-                with self.assertRaises(ValueError):
-                    other.validate(module)
+                other.validate(module)
                 return left + right
 
             store.register(host)

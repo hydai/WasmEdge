@@ -231,8 +231,7 @@ class ModuleAsyncTests(unittest.TestCase):
                 store.run_async(module, "mixed", -1, 9, 1.5, -0.5).result(5),
                 (-0.5, -1, 1.5, 9),
             )
-            with self.assertRaises(ValueError):
-                other.run_async(module, "fib", 1)
+            self.assertEqual(other.run_async(module, "fib", 1).result(5), 1)
             mutable = bytearray(path.read_bytes())
             call = store.run_async(mutable, "noop\0茶")
             mutable.clear()

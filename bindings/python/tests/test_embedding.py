@@ -4,7 +4,10 @@
 import gc
 import unittest
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
 
 from wasmedge import (
     Config,
@@ -13,6 +16,7 @@ from wasmedge import (
     Limits,
     MemoryType,
     Proposal,
+    RunMode,
     Store,
     StoreBusyError,
     StoreClosedError,
@@ -114,11 +118,108 @@ class EmbeddingTests(unittest.TestCase):
             with self.assertRaises(WasmEdgeError) as linking:
                 store.instantiate(imports)
             self.assertEqual(linking.exception.operation, "instantiate")
-            with self.assertRaises(ValueError):
+            with self.assertRaises(WasmEdgeError) as other_linking:
                 other.instantiate(imports)
+            self.assertEqual(other_linking.exception.operation, "instantiate")
             self.assertEqual(
                 store.instantiate(store.module_from_file(GUEST)).exports["fib"](2), 1
             )
+
+    def test_share_module_after_parser_close_without_reparsing(self):
+        def parse():
+            with Store() as origin:
+                module = origin.module_from_file(GUEST)
+                return module, weakref.ref(origin)
+
+        module, origin = parse()
+        gc.collect()
+        self.assertIsNone(origin())
+        self.assertIn(b"fib", module.serialize())
+        self.assertIn("fib", {exp.name for exp in module.exports})
+        with (
+            Store(Config(count_instructions=True, max_memory_pages=1)) as left,
+            Store(Config(allow_af_unix=True)) as right,
+            patch.object(Store, "_parse", side_effect=AssertionError("reparsed AST")),
+            patch.object(
+                type(module), "serialize", side_effect=AssertionError("serialized AST")
+            ),
+        ):
+            left.validate(module)
+            a = left.instantiate(module).exports
+            b = right.instantiate(module).exports
+            self.assertEqual(
+                [a["increment"](), a["increment"](), b["increment"]()], [1, 2, 1]
+            )
+            self.assertEqual(a["grow"](1), -1)
+            self.assertEqual(b["grow"](1), 1)
+            self.assertEqual(right.run_async(module, "increment").result(5), 1)
+            self.assertGreater(left.statistics.instruction_count, 0)
+
+    def test_module_rejects_incompatible_parser_profiles(self):
+        with Store(Config(enable_proposals={Proposal.SIMD})) as origin:
+            module = origin.module_from_file(GUEST)
+        for config in (
+            Config(disable_proposals={Proposal.SIMD}),
+            Config(run_mode=RunMode.AOT),
+        ):
+            with self.subTest(config=config), Store(config) as store:
+                with self.assertRaisesRegex(ValueError, "matching Wasm proposals"):
+                    store.validate(module)
+                with self.assertRaisesRegex(ValueError, "matching Wasm proposals"):
+                    store.instantiate(module)
+                with self.assertRaisesRegex(ValueError, "matching Wasm proposals"):
+                    store.run_async(module, "fib", 10)
+        with Store() as store:
+            self.assertEqual(store.instantiate(module).exports["fib"](5), 5)
+
+    def test_shared_module_allows_concurrent_callbacks_in_independent_stores(self):
+        with Store() as origin:
+            module = origin.module_from_file(FIXTURES / "host-call.wasm")
+        gate = Barrier(2)
+
+        def invoke(offset, use_async):
+            with Store() as store:
+                host = store.host_module("env")
+
+                @host.function(
+                    "add", params=(ValType.I32, ValType.I32), results=(ValType.I32,)
+                )
+                def add(a, b):
+                    gate.wait(5)
+                    return a + b + offset
+
+                store.register(host)
+                if use_async:
+                    return store.run_async(module, "double", 10).result(5)
+                return store.instantiate(module).exports["double"](10)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(invoke, 1, True)
+            second = pool.submit(invoke, 2, False)
+            self.assertEqual([first.result(10), second.result(10)], [21, 22])
+
+    def test_failed_start_pins_shared_module_for_escaped_references(self):
+        config = Config(enable_proposals={Proposal.GC, Proposal.FUNCTION_REFERENCES})
+        with Store(config) as origin:
+            module = origin.module_from_file(FIXTURES / "reference-start.wasm")
+        ref = weakref.ref(module)
+        with Store(config) as target:
+            captured = []
+            env = target.host_module("env")
+
+            @env.function("capture", params=(ValType.FUNCREF, ValType.EXTERNREF))
+            def capture(func, obj):
+                captured.append(func)
+
+            target.register(env)
+            with self.assertRaises(WasmEdgeError):
+                target.instantiate(module)
+            del module
+            gc.collect()
+            self.assertIsNotNone(ref())
+            self.assertEqual(captured[0](2), 3)
+        gc.collect()
+        self.assertIsNone(ref())
 
     def test_memory_bounds_and_growth(self):
         with Store() as store:

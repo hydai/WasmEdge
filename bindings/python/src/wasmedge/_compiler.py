@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 
 from ._capi import TERMINATED, Result, WasmEdgeError, get_runtime, new_vm
 from ._config import Config, Proposal, RunMode, _config_api, set_cost_table
-from ._embedding import Instance, Store, WasmTerminationError
+from ._embedding import Instance, Module, Store, WasmTerminationError
 from ._embedding_capi import Bytes
 from ._logging import native_activity
 from ._wasi import PathLike
@@ -132,6 +132,9 @@ def _load_active(store, source, config):
     with store._operation():
         conf = store._resources.enter_context(config._configure(runtime))
         _check_jit(runtime, config, conf)
+        if isinstance(source, Module):
+            store._validate(source)
+            store._modules.add(source)
         vm = store._own(
             new_vm(
                 runtime,
@@ -153,7 +156,9 @@ def _load_active(store, source, config):
         store._restore_cost_limit()
         if store._cost_table is not None:
             set_cost_table(runtime, store._statistics, store._cost_table)
-        if isinstance(source, (bytes, bytearray, memoryview)):
+        if isinstance(source, Module):
+            loaded = runtime.load(vm, source._handle)
+        elif isinstance(source, (bytes, bytearray, memoryview)):
             loaded = api.load_bytes(vm, Bytes.wrap(source))
         else:
             loaded = api.load_file(vm, _path(source))
@@ -176,14 +181,15 @@ def _load_active(store, source, config):
 
 @contextmanager
 def open_module(
-    source: PathLike | bytes | bytearray | memoryview,
+    source: PathLike | bytes | bytearray | memoryview | Module,
     *,
     config: Config | None = None,
     configure_imports: Callable[[Store], None] | None = None,
 ) -> Iterator[Instance]:
     """Open a core module in a fresh native VM and borrow its exports for the block.
 
-    Pass a filename or a bytes-like object containing Wasm. Before loading the guest,
+    Pass a filename, a bytes-like object, or a compatible parsed Module.
+    Before loading the guest,
     configure_imports can register named dependencies, Python callbacks, WASI and
     plugins on the owning store. With JIT, dependencies instantiated during setup use
     the interpreter and the active guest uses the native VM's JIT workflow.

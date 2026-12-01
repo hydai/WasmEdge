@@ -276,6 +276,24 @@ with open_module(sys.argv[2], config=cfg, configure_imports=imports) as module:
         self.assertGreater(result.statistics.instruction_count, 0)
         self.assertEqual(result.statistics.total_cost, 5)
 
+    def test_open_parsed_module_in_independent_vms(self):
+        with Store() as parser:
+            module = parser.module_from_file(GUEST)
+        api = _compiler_api(get_runtime())
+        with (
+            patch.object(api, "load_bytes", side_effect=AssertionError("reparsed bytes")),
+            patch.object(api, "load_file", side_effect=AssertionError("reopened file")),
+            open_module(module) as first,
+            open_module(module, config=Config(count_instructions=True)) as second,
+        ):
+            self.assertEqual(first.exports["increment"](), 1)
+            self.assertEqual(first.exports["increment"](), 2)
+            self.assertEqual(second.exports["increment"](), 1)
+        with self.assertRaises(ValueError), open_module(
+            module, config=Config(run_mode=RunMode.AOT)
+        ):
+            self.fail("opened an interpreter AST with an AOT loader")
+
     def test_vm_lifetime_and_jit_workflow(self):
         with open_module(CONST) as instance:
             main = instance.exports["main"]
@@ -293,11 +311,17 @@ with open_module(sys.argv[2], config=cfg, configure_imports=imports) as module:
             program = """
 import sys
 from pathlib import Path
-from wasmedge import Config, RunMode, open_module, run_wasi
+from wasmedge import Config, RunMode, Store, open_module, run_wasi
 config = Config(run_mode=RunMode.JIT, dump_ir=True, interruptible=True)
 with open_module(sys.argv[1], config=config) as instance:
     assert instance.exports["fib"](11) == 89
 ir = Path("wasm-jit.ll")
+assert "target triple" in ir.read_text()
+ir.unlink()
+with Store() as parser:
+    module = parser.module_from_file(sys.argv[1])
+with open_module(module, config=config) as instance:
+    assert instance.exports["fib"](11) == 89
 assert "target triple" in ir.read_text()
 ir.unlink()
 assert run_wasi(sys.argv[2], config=config).exit_code == 0
