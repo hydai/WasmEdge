@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Generic, TypeVar
 
 from ._bridge import _Slot, _Slots
 from ._capi import Result, String, WasmEdgeError, _ExecutionInterrupted
+from ._config import set_limit
 
 if TYPE_CHECKING:
     from ._embedding import Function
@@ -133,13 +134,19 @@ class AsyncCall(Generic[_T]):
             resources.enter_context(store._operation())
             signature = function._signature()
             params = store._bridge.encode_arguments(store, signature, args)
-            executor = store._api.executor_create(
-                store._native_config, store._statistics
-            )
+            execution = function._execution
+            if execution is None:
+                conf, stats = store._native_config, store._statistics
+            else:
+                conf, stats = execution.native_config, execution.statistics
+            executor = store._api.executor_create(conf, stats)
             if not executor:
                 raise WasmEdgeError("create async executor", "native allocation failed")
             resources.callback(store._api.executor_delete, executor)
-            store._restore_cost_limit()
+            if execution is None:
+                store._restore_cost_limit()
+            elif stats is not None:
+                set_limit(store._runtime, stats, execution.config.cost_limit)
             api = _async_api(store._bridge)
             plan = (
                 partial(api.start, executor, function._handle, params, len(params)),

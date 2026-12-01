@@ -10,12 +10,17 @@ from unittest.mock import patch
 
 from wasmedge import (
     Config,
+    GlobalType,
+    Limits,
+    MemoryType,
     OptimizationLevel,
     OutputFormat,
     Proposal,
     RunMode,
     Store,
+    StoreBusyError,
     StoreClosedError,
+    TableType,
     ValType,
     WasmTerminationError,
     WasmEdgeError,
@@ -294,6 +299,119 @@ with open_module(sys.argv[2], config=cfg, configure_imports=imports) as module:
         ):
             self.fail("opened an interpreter AST with an AOT loader")
 
+    def test_two_vms_share_store_providers_and_keep_escaped_references(self):
+        with Store() as store:
+            shared = store.host_module("shared")
+            memory = shared.add_memory("bytes", MemoryType(Limits(1, 3)))
+            bias = shared.add_global("bias", GlobalType(ValType.I32, mutable=True), 0)
+            table = shared.add_table("ops", TableType(ValType.FUNCREF, Limits(1, 3)))
+            store.register(shared)
+            plugin_name = "wasi:logging/logging"
+            store.register(shared, name=plugin_name)
+            guest = store.module_from_file(GUEST.with_name("host-externs.wasm"))
+
+            runtime = get_runtime()
+            with (
+                patch.object(runtime, "vm_create", wraps=runtime.vm_create) as create,
+                open_module(guest, store=store) as first,
+                open_module(guest, store=store) as second,
+            ):
+                self.assertEqual(
+                    [call.args[1] for call in create.call_args_list],
+                    [store._handle, store._handle],
+                )
+                store.register(first, name="first")
+                store["first"].exports["update"](0, 3)
+                self.assertEqual(bias.value, 3)
+                self.assertEqual(memory.read(0, 1), b"\x03")
+                second.exports["install_double"]()
+                self.assertEqual(first.exports["apply"](0), 12)
+                self.assertEqual(store[plugin_name], shared)
+                store.register(shared, name="wasi_ephemeral_nn")
+                with memory.view(0, 1), self.assertRaises(StoreBusyError):
+                    with open_module(guest, store=store):
+                        self.fail("opened a VM while its store had an outstanding view")
+            saved = table[0]
+            self.assertEqual(saved(7), 14)
+            store.unregister("first")
+            store.unregister("shared")
+            with self.assertRaises(WasmEdgeError), open_module(guest, store=store):
+                self.fail("a new VM resolved a removed provider")
+            self.assertEqual(second.exports["apply"](0), 12)
+            self.assertEqual(saved.call_async(6).result(5), 12)
+        with self.assertRaises(StoreClosedError):
+            saved(5)
+
+    def test_shared_vm_callbacks_and_execution_settings(self):
+        host_config = Config(count_instructions=True)
+        vm_config = Config(
+            cost_table=instruction_costs({"local.get": 1}, default=0), cost_limit=5
+        )
+        seen = []
+
+        def add_imports(owner):
+            self.assertIs(owner, store)
+            env = owner.host_module("env")
+
+            @env.function(
+                "add",
+                params=[ValType.I32, ValType.I32],
+                results=[ValType.I32],
+                with_caller=True,
+            )
+            def add(caller, left, right):
+                seen.append(caller.store)
+                return left + right
+
+            owner.register(env)
+
+        guest = GUEST.with_name("host-call.wasm")
+        with Store(host_config) as store:
+            with (
+                open_module(
+                    guest, store=store, config=vm_config, configure_imports=add_imports
+                ) as limited,
+                open_module(guest, store=store) as sibling,
+            ):
+                self.assertIs(limited.config, vm_config)
+                self.assertIs(sibling.config, host_config)
+                self.assertEqual(limited.exports["double"](5), 10)
+                self.assertEqual(limited.exports["double"].call_async(9).result(5), 18)
+                self.assertEqual(limited.statistics.total_cost, 4)
+                with self.assertRaises(WasmEdgeError):
+                    limited.exports["double"](4)
+                self.assertEqual(sibling.exports["double"](7), 14)
+                self.assertGreater(sibling.statistics.instruction_count, 0)
+                self.assertEqual(store.statistics.instruction_count, 0)
+                self.assertEqual(seen, [store, store, store])
+        with self.assertRaises(StoreClosedError), open_module(guest, store=store):
+            self.fail("opened a VM on a closed store")
+
+    def test_shared_vm_uses_its_parser_profile_and_preserves_failed_starts(self):
+        cfg = Config(enable_proposals={Proposal.GC, Proposal.FUNCTION_REFERENCES})
+        with Store(cfg) as parser:
+            module = parser.module_from_file(GUEST.with_name("reference-start.wasm"))
+        captured = []
+        with Store(Config(disable_proposals={Proposal.SIMD})) as store:
+            env = store.host_module("env")
+
+            @env.function("capture", params=[ValType.FUNCREF, ValType.EXTERNREF])
+            def capture(func, obj):
+                captured.append(func)
+
+            store.register(env)
+            with self.assertRaisesRegex(ValueError, "matching Wasm proposals"):
+                with open_module(module, store=store):
+                    self.fail("opened an incompatible parsed module")
+            for _ in range(2):
+                with self.assertRaises(WasmEdgeError), open_module(
+                    module, store=store, config=cfg
+                ):
+                    self.fail("trapping start published an active guest")
+            self.assertEqual(len(captured), 2)
+            store.instantiate(store.module_from_bytes(CONST))
+            self.assertEqual([f(21) for f in captured], [22, 22])
+
     def test_vm_lifetime_and_jit_workflow(self):
         with open_module(CONST) as instance:
             main = instance.exports["main"]
@@ -320,6 +438,11 @@ assert "target triple" in ir.read_text()
 ir.unlink()
 with Store() as parser:
     module = parser.module_from_file(sys.argv[1])
+    with open_module(module, store=parser, config=config) as instance:
+        assert instance.exports["fib"](10) == 55
+        assert "target triple" in ir.read_text()
+        ir.unlink()
+    assert parser.instantiate(module).exports["fib"](10) == 55
 with open_module(module, config=config) as instance:
     assert instance.exports["fib"](11) == 89
 assert "target triple" in ir.read_text()

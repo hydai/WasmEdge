@@ -117,15 +117,27 @@ class _Handle(_NativeObject):
         return obj
 
 
+@dataclass(frozen=True, slots=True)
+class _VMExecution:
+    config: _config.Config
+    native_config: int
+    executor: int
+    statistics: int | None
+
+
+def _module_profile(runtime, conf, mode):
+    has = _config._config_api(runtime).has
+    proposals = frozenset(p for p in _config.Proposal if has(conf, p.value))
+    return proposals, mode is _config.RunMode.AOT
+
+
 class _ModuleContext:
     def __init__(self, store, conf):
         self._runtime = store._runtime
         self._api = store._api
         self._bridge = store._bridge
         self.lock = Lock()
-        has = _config._config_api(self._runtime).has
-        self.proposals = frozenset(p for p in _config.Proposal if has(conf, p.value))
-        self.aot = store.config.run_mode is _config.RunMode.AOT
+        self.profile = _module_profile(self._runtime, conf, store.config.run_mode)
         with ExitStack() as resources:
             self.loader = self._runtime.loader_create(conf)
             if not self.loader:
@@ -220,6 +232,8 @@ class Module(_NativeObject):
 class Function(_Handle):
     """A typed callable backed by the owning instance."""
 
+    _execution: _VMExecution | None = None
+
     def _signature(self):
         return self._store._bridge.signature(
             self._store._api.function_type(self._handle)
@@ -234,7 +248,7 @@ class Function(_Handle):
 
     def __call__(self, *args: object) -> object:
         store = self._store
-        with store._invocation() as executor:
+        with store._invocation(self._execution) as executor:
             return store._bridge.invoke(
                 store, executor, self._handle, self._signature(), args
             )
@@ -257,17 +271,20 @@ def _export_names(api, module):
 
 
 class _Exports(Mapping[str, _Export]):
-    def __init__(self, store, module, access):
+    def __init__(self, store, module, access, execution=None):
         self._store = store
         self._module = module
         self._access = access
+        self._execution = execution
 
     def __getitem__(self, name: str) -> _Export:
         with self._access():
             key = _name(name)
             native = self._store._api.find_function(self._module, key)
             if native:
-                return Function._from_handle(self._store, native)
+                function = Function._from_handle(self._store, native)
+                function._execution = self._execution
+                return function
             return _externs.resolve_export(
                 self._store, self._module, key, name, self._access
             )
@@ -286,6 +303,23 @@ class _Exports(Mapping[str, _Export]):
 class Instance(_Handle):
     """An independent core module instance with a lazy mapping of its exports."""
 
+    _execution: _VMExecution | None = None
+
+    @property
+    def config(self) -> _config.Config:
+        """Configuration used for direct calls to this instance's exports."""
+        return self._execution.config if self._execution else self._store.config
+
+    @property
+    def statistics(self) -> _config.Statistics | None:
+        """Snapshot of the counters on this instance's VM or owning executor."""
+        if self._execution is None:
+            return self._store.statistics
+        with self._store._operation():
+            return _config.snapshot(
+                self._store._runtime, self._execution.statistics, self._execution.config
+            )
+
     @property
     def name(self) -> str:
         """The native module name, which can differ from its import alias."""
@@ -295,7 +329,9 @@ class Instance(_Handle):
     @property
     def exports(self) -> Mapping[str, _Export]:
         with self._store._operation():
-            return _Exports(self._store, self._handle, self._store._operation)
+            return _Exports(
+                self._store, self._handle, self._store._operation, self._execution
+            )
 
 
 class WasiInstance(Instance):
@@ -697,12 +733,12 @@ class Store(_NativeObject):
             raise interruption
 
     @contextmanager
-    def _invocation(self):
+    def _invocation(self, execution):
         thread = self._callback_thread
         frame = getattr(thread, "frame", None)
         if frame is None:
             with self._operation():
-                yield self._executor
+                yield execution.executor if execution else self._executor
             return
         self._check_callback_interruption()
         executor = self._api.frame_executor(frame)
@@ -840,20 +876,18 @@ class Store(_NativeObject):
             self._runtime.ast_delete(ast)
             raise
 
-    def _check_module(self, module):
+    def _check_module(self, module, profile=None):
         if not isinstance(module, Module):
             raise TypeError("expected Module")
-        context = self._module_context
-        if (
-            context.proposals != module._context.proposals
-            or context.aot != module._context.aot
-        ):
+        if profile is None:
+            profile = self._module_context.profile
+        if profile != module._context.profile:
             raise ValueError(
                 "module requires matching Wasm proposals and AOT loader mode"
             )
 
-    def _validate(self, module):
-        self._check_module(module)
+    def _validate(self, module, profile=None):
+        self._check_module(module, profile)
         module._context.validate(module)
 
     def validate(self, module: Module) -> None:
