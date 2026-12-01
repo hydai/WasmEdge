@@ -121,6 +121,8 @@ with `open_module(path, config=Config(run_mode=RunMode.JIT))`.
 
 See the [embedding guide](EMBEDDING.md) for Python imports, AOT and JIT
 examples, reference lifetimes, async cancellation and the 0.18.1 limits.
+The [PR #633 migration table](DESIGN.md#migrating-operations-from-pr-633)
+maps historical operations to the current SDK and its tests.
 
 ## Use WASI and GGUF in a Store
 

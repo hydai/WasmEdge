@@ -183,8 +183,9 @@ the validated module concurrently.
 to the caller's store. Its active guest has its own executor, configuration
 and statistics and links to the store's registered instances. By default
 the VM inherits the store's configuration. Each VM can use a different
-execution mode or resource budget. Calls from a host callback use the
-executor of its active calling frame.
+execution mode or resource budget. Unbound calls from a host callback use the
+executor of its active calling frame. Binding a function to a VM selects
+that VM even in a nested callback.
 
 The store retains attached VMs and the references their guests publish,
 including after a start function traps. Registering or removing an import
@@ -223,3 +224,30 @@ native ownership handles are implementation details.
 The historical integer function index migrates to a nullable function
 instance reference, as required by the 0.18.1 value API. The comparison
 covers the shipped host modules of that release.
+
+### Migrating operations from PR #633
+
+The comparison uses the [original binding declarations](https://github.com/WasmEdge/WasmEdge/blob/8cfc06538a970bd405b5e377c75b6ff19dffa082/bindings/python/pywasmedge/src/WasmEdge.cpp)
+and the [original examples and tests](https://github.com/WasmEdge/WasmEdge/tree/8cfc06538a970bd405b5e377c75b6ff19dffa082/bindings/python/tests).
+The table gives the public entry points and the wheel tests that exercise them.
+
+| Operations in #633 | Python 3 interface | Wheel tests |
+| --- | --- | --- |
+| Version components, log threshold, result status, code and message | `runtime_version()`, `get_log_level()`, `set_log_level()`, `ResultCode`, `HostError`, `HostTermination` | [services](tests/test_services.py), [host callbacks](tests/test_hosts.py) |
+| Proposal and compiler settings, host registration, memory limits, measurement flags | `Config`, `has_proposal`, `register_wasi`, registry lookup and `unregister` | [compiler and configuration](tests/test_compiler.py), [WASI](tests/test_wasi.py) |
+| Instruction count and rate, total cost, live cost table and limit | `store.statistics`, `vm.statistics`, `set_cost_table`, `set_cost_limit`, `reset_statistics` | [metering](tests/test_compiler.py), [async calls](tests/test_async.py) |
+| Values, types, limits, function signatures and host callbacks | Python integers, floats, buffers, nullable function and object references, `ValType`, `FuncType`, `Limits`, `HostModule.function` | [values](tests/test_values.py), [host callbacks](tests/test_hosts.py) |
+| Loader, validator, AST, imports and exports | `Store.module_from_file`, `module_from_bytes`, `validate`, `Module.imports`, `Module.exports` and their typed descriptors | [module loading and reflection](tests/test_embedding.py) |
+| Store find, list and count by instance, name and external kind | `store.modules`, `store[name]`, `instance.exports`, mapping lookup, iteration, type filtering and `len` | [embedding](tests/test_embedding.py), [services](tests/test_services.py) |
+| Host functions, globals, memories, tables and WASI import objects | `host_module`, `add_global`, `add_memory`, `add_table`, typed exports, `register_wasi`, `WasiInstance.reinitialize`, `exit_code` | [shared host objects](tests/test_hosts.py), [WASI](tests/test_wasi.py) |
+| Executor instantiation, import and named-module registration, invocation | `Store.instantiate`, `register`, `VM.instantiate(..., name=...)`, `VM.bind_function` and typed calls | [host lifetimes](tests/test_hosts.py), [VM execution](tests/test_compiler.py) |
+| VM with private or external store, active guest, registered calls, export signatures, WASI and statistics lookup | `open_vm`, `open_module`, `guest.vm`, `vm.active_instance`, `vm.store`, `vm.statistics`, `vm.registered_function`, `Function.type` | [VM execution](tests/test_compiler.py), [services](tests/test_services.py) |
+| Run, register and stage guests from a file, buffer or AST | `VM.instantiate` followed by a typed call, optional `name=`, `VM.load`, `VM.validate`, `VM.run_async` | [VM execution](tests/test_compiler.py), [async calls](tests/test_async.py) |
+| Async active, registered and one-shot execution, wait, timed wait, result arity, cancel and release | `Function.call_async`, `VM.run_async`, `AsyncCall.wait`, `result`, `return_count`, `cancel` and managed lifetime | [async calls](tests/test_async.py) |
+| Compile Wasm to a file | `compile_file`, `compile_bytes`, `OutputFormat` and `OptimizationLevel` | [AOT compilation](tests/test_compiler.py) |
+
+Use ordinary Python values at call sites and obtain their Wasm types from
+the function signature. Use handles or `None` for `funcref`. A former
+`AsyncDelete` call becomes releasing the Python handle after completion.
+The examples in the [embedding guide](EMBEDDING.md) cover linking,
+execution, metering and WASI updates.

@@ -2,21 +2,22 @@
 
 The platform wheel includes the stable WasmEdge 0.18.1 core embedding
 capabilities. Use `run_wasi` for a Preview 1 command, `Store` to link modules
-and share imports, and `open_module` for a scoped native VM with typed exports.
+and share imports, and `open_vm` to select the executor for an invocation.
+`open_module` also loads an active guest and exposes its typed exports.
 The C functions, native handles, value layout and deletion order are private.
 See the [installation and GGUF examples](README.md) and the
 [pinned C API](https://github.com/WasmEdge/WasmEdge/tree/0.18.1/include/api/wasmedge).
 
 | Capability | Python interface |
 | --- | --- |
-| Runtime information and diagnostics | `runtime_version`, `set_log_level`, `capture_logs`, `WasmEdgeError` |
+| Runtime information and diagnostics | `runtime_version`, `get_log_level`, `set_log_level`, `capture_logs`, `ResultCode`, `WasmEdgeError` |
 | Loading, validation and reflection | `Store.module_from_file`, `module_from_bytes`, `validate`, `Module.serialize`, `imports`, `exports` |
-| Linking and execution | `Store.instantiate`, `register`, `unregister`, `modules`, `Instance.name`, `Instance.exports`, `Function.type`, typed calls |
+| Linking and execution | `Store.instantiate`, `register`, `unregister`, `modules`, `Instance.name`, `Instance.exports`, `Function.type`, `VM.instantiate`, `VM.registered_function`, `VM.bind_function` |
 | Host functions, state and value types | `HostModule.function`, `add_memory`, `add_global`, `add_table`, `Caller`, `FuncType`, `ValType`, extern type descriptors |
 | WASI and native plugin modules | `register_wasi`, `WasiInstance`, `register_wasi_nn`, `plugins`, `load_plugins`, `register_plugin` |
 | Configuration and metering | `Config`, `WasmStandard`, `Proposal`, `instruction_costs`, `Statistics` |
 | Compilation and execution modes | `compile_file`, `compile_bytes`, `compiler_available`, `RunMode`, `OptimizationLevel`, `OutputFormat` |
-| Native async and cancellation | `Function.call_async`, `Store.run_async`, `run_wasi_async`, `AsyncCall`, `await`, `wait`, `result`, `cancel` |
+| Native async and cancellation | `Function.call_async`, `VM.run_async`, `Store.run_async`, `run_wasi_async`, `AsyncCall`, `await`, `wait`, `result`, `cancel` |
 
 ## Link a guest to Python
 
@@ -72,7 +73,7 @@ with open_module(module) as guest:
     assert guest.exports["fib"](8) == 21
 ```
 
-`caller.store` identifies the owner. `caller.module_name` and
+`caller.store` identifies the store executing the call. `caller.module_name` and
 `caller.export_names` describe the calling module, which can be the host
 module itself when Python calls a host function directly. Use
 `caller.exports[name]` to look up a named export or `caller.memory(index)`
@@ -83,7 +84,9 @@ frame live with the store. A host callback can inspect a function's `type` and
 call it synchronously, for example `caller.exports["transform"](value)`.
 A function saved earlier from the same store also works. The nested call uses
 the executor of the active calling frame, including when an async invocation
-entered the callback. A Python exception from a nested host function reaches
+entered the callback. Use `other_vm.bind_function(function)` or
+`other_vm.registered_function(module, name)` to select that VM explicitly
+inside a callback. A Python exception from a nested host function reaches
 the Python caller with its original traceback and can be handled there.
 
 To report an application-specific native error, raise
@@ -127,21 +130,27 @@ codes belong to `HostError(code, message)`.
 
 ## Registration and ownership
 
-A store retains instances, their source modules, callbacks, references and
-native resources until `close()` or context exit. Borrowed exports keep the store
-reachable. A closed handle raises `StoreClosedError`. A store admits one
-active top-level operation, including an outstanding async call. Synchronous
-calls from a host callback run within that operation on the callback thread.
-Starting another async call, changing the registry, closing the store or
-calling it from another thread while busy raises `StoreBusyError`. Separate
-stores can run concurrently.
+A store retains its native instances, modules, callbacks and references.
+Borrowed exports keep their store reachable. Closing a store invalidates
+handles obtained from it. Use `store.modules` for a snapshot of import
+names and `store.unregister("alias")` to free a name for future linking.
+Existing guests keep their provider. A failed duplicate registration
+preserves the current binding. Define host exports before registration or
+the first call to a host function.
 
-Use `store.register(instance, name="alias")` for another import name,
-`store.modules` for a snapshot and `store.unregister("alias")` to release
-that name for future linking. Existing consumers and handles retain their
-providers. A duplicate registration preserves the current provider.
-`instance.name` reports the native module name. Define all host exports
-before registration or the first call to one of the module's host functions.
+Use `destination.register(instance, name="alias")` to share a live
+provider between stores. Each registry has its own import names. Both
+registries see writes to the same exported memory, global and table.
+Get handles from `destination["alias"]` for use after the source store
+closes. The linked stores retain their underlying resources until the
+last store closes, including after removing an alias. A new instantiation
+of the same parsed `Module` creates fresh guest state.
+
+Registration, linking, memory views and direct Python changes to guest
+state need exclusive access across linked stores. Function invocation
+through VMs can overlap. Synchronize access to shared mutable state in
+guest code and Python callbacks. Close a store after its own calls and
+borrowed memory views have finished. An idle peer can close independently.
 
 A Wasm start section executes during instantiation. A trap can leave a
 function or external reference in a host table, global or Python callback.
@@ -158,14 +167,14 @@ updates the corresponding `WasiInstance.exit_code`.
 | `i32`, `i64` | Signed Python integer in range. Out-of-range arguments raise `OverflowError`. |
 | `f32`, `f64` | Python float, with rounding to the Wasm width. |
 | `v128` | A 16-byte input buffer and immutable bytes on return. |
-| Nullable `funcref` | A function from the same store or `None`. |
-| Nullable `externref` | A Python object, a same-store `ExternRef` returned by native code, or `None`. |
+| Nullable `funcref` | A function from this store or a linked open store, or `None`. |
+| Nullable `externref` | A Python object, an `ExternRef` returned by native code in this store or a linked open store, or `None`. |
 
 Zero results return `None`, one result returns its value and multiple results
 return a tuple in declaration order. These conversions also apply to host
 callbacks. For Python-owned external references, passing an object through
-Wasm preserves its Python identity. The store keeps a strong reference until
-close, including after the guest overwrites a table slot or global. An
+Wasm preserves its Python identity. The linked stores keep a strong reference until
+the last one closes, including after the guest overwrites a table slot or global. An
 externalized guest GC object can make an opaque round trip through a global,
 table or host callback. When a guest function directly returns such an object,
 0.18.1 can erase its dynamic GC type before Python receives the value.
@@ -301,9 +310,16 @@ Logging controls are process-wide. Enter capture before starting native
 work. Each capture receives records from all SDK threads at the active
 threshold. Leaving the last capture restores the default native sink when
 native work finishes and preserves the threshold set through the SDK. The
-C API has no getter for a sink installed by a separate embedder. Records
+SDK exposes its selected threshold through `get_log_level()`. The C API
+has no getter for a sink installed by a separate embedder. Records
 include a logger name, a Unix timestamp in seconds and a native thread ID.
 Plugin output written directly to stdout or stderr follows the host streams.
+
+Use `ResultCode(code, category=0)` to inspect a numeric status without
+running a guest. Its truth value uses the native success predicate, which
+also accepts normal termination. Its `message` property looks up the
+runtime's description and returns `None` for an unassigned WASM code.
+`HostError` and `HostTermination` report outcomes from a live callback.
 
 ## Configuration and statistics
 
@@ -401,20 +417,51 @@ with Store() as shared:
         print(second.statistics)
 ```
 
-Each attached VM inherits `shared.config` unless a configuration is
-supplied explicitly. Direct calls to its exports run with that VM's
-configuration and statistics. A function reference read from a shared
-table uses the Store's executor when invoked directly from Python. Inside
-a host callback, nested calls use the executor of the current guest and
-`caller.store` identifies the shared Store. Starting a second top-level
-operation while the Store is busy raises `StoreBusyError`. Use separate
-stores for overlapping executions.
+Each VM inherits `shared.config` unless given its own configuration.
+Use `open_vm` to execute registered functions before loading an anonymous
+guest. Use `guest.vm` to select the VM created by `open_module`.
+`vm.active_instance` gives the most recent anonymous guest. Before the first
+one is instantiated it returns `None`. Registering a named module leaves
+the current anonymous guest available.
+`vm.instantiate` accepts a file, a bytes-like object or a parsed module.
+Pass `name=` to make the resulting instance available for later imports.
+To inspect or validate without instantiation, use `module = vm.load(source)`
+and `vm.validate(module)`. These use the selected VM's loading settings
+even when its store was created with different proposals.
 
-The supplied Store owns the VM, its active instance and escaped function
-references until the Store closes. Exports can be used after leaving the
-`open_module` block while that Store is open. Removing an import name
-affects subsequent linking. Guests already linked to that provider retain
-their binding.
+```python
+from wasmedge import Config, Store, open_vm
+
+with Store() as shared, open_vm(store=shared, config=Config(measure_cost=True)) as vm:
+    vm.instantiate("fib.wasm", name="math")
+    fib = vm.registered_function("math", "fib")
+    vm.set_cost_limit(100_000)
+    assert fib(10) == 55
+    assert vm.statistics.total_cost > 0
+    vm.reset_statistics()
+    assert vm.statistics.total_cost == 0
+```
+
+A function obtained from a table can also be called with an explicit VM
+using `vm.bind_function(function)`. Both forms support `call_async`.
+Calls through the selected VM, including `vm.run_async`, accumulate in its
+statistics. Use `set_cost_table`, `set_cost_limit` and `reset_statistics`
+between calls. Other VMs have their own counters and limits.
+
+Functions on distinct VMs can execute concurrently against the same store.
+Function calls on a single VM can also overlap. An unmetered VM allocates
+executors on demand. A VM with statistics enabled has two invocation slots
+by default. Call `vm.reserve_concurrency(n)` while it is idle to prepare
+more. All slots use the same counters and cumulative cost limit. A call
+that exceeds the available metered slots raises `StoreBusyError`.
+Use a separate VM for simultaneous one-shot runs. Each one-shot run
+needs exclusive access to its VM for preparation and metering.
+
+An external store owns the VM, its active instance and escaped function
+references until that store closes. With a private store, the context
+manager closes it on exit. For eager JIT, use `open_module` and call the
+active guest's exports. The registered-module and one-shot paths in
+0.18.1 use the interpreter for ordinary Wasm inputs and can load AOT code.
 
 ## Async execution
 
@@ -437,6 +484,12 @@ in one native async operation. The store retains the resulting VM until
 close so references published by guest code stay valid. Instruction counts
 and costs accumulate across these invocations and ordinary function calls.
 A combined instruction rate requires enough native timing data.
+
+After `vm.run_async` finishes, use `vm.active_instance.exports` to continue
+working with the same memory, globals and tables. A failure before a new
+guest is instantiated preserves the previous guest. If the new guest was
+instantiated and the requested export was missing or trapped, the new guest
+is active. Earlier instance handles still refer to their original guests.
 
 For an existing instance use `function.call_async(*args)` to preserve its
 state. For a WASI command, `await run_wasi_async(path, **options)`
@@ -464,8 +517,8 @@ host callback must return before the native engine can observe interruption.
 For AOT and JIT, compile with `interruptible=True`. After cancellation, wait
 for native completion before reusing or closing the store, for example with
 `await asyncio.to_thread(call.wait)` in asynchronous cleanup. Python host
-exceptions propagate through `await` or `result()`. Use separate stores
-for overlapping native workloads.
+exceptions propagate through `await` or `result()`. Use `vm.registered_function(...).call_async(...)` for overlapping calls to
+an existing registered instance.
 
 ## Release boundary
 
