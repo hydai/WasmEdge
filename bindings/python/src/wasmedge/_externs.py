@@ -184,7 +184,8 @@ class Memory(_Extern):
             else:
                 buffer = array_type()
             weakref.finalize(buffer, store._release_memory_view).atexit = False
-            store._memory_exported = True
+            with store._lock:
+                store._memory_exported = True
             view = memoryview(buffer).cast("B")
             return view.toreadonly() if readonly else view
 

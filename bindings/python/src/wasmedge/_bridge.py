@@ -9,6 +9,7 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 from functools import cache
+from weakref import WeakValueDictionary
 
 from ._capi import TERMINATED, HostError, HostTermination, Result, WasmEdgeError
 
@@ -95,6 +96,18 @@ def _check_signature(signature):
             raise NotImplementedError(f"unsupported function value type: {kind.value}")
 
 
+_live_tokens = WeakValueDictionary()
+
+
+class _ExternToken:
+    def __init__(self, bridge, slot, value):
+        self.value = value
+        self.address = ct.c_uint32()
+        bridge._externref(ct.byref(slot), ct.byref(self.address))
+        self.bits = bytes(slot.data.v128)
+        self.identity = slot.external_identity
+
+
 def _encode(store, kind, value):
     slot = _Slot()
     slot.kind = _KINDS.index(kind)
@@ -127,15 +140,13 @@ def _encode(store, kind, value):
             slot.data.v128[:] = value._bits
         else:
             with store._lock:
-                key = id(value)
-                if key not in store._extern_tokens:
-                    token = ct.c_uint32()
-                    store._bridge._externref(ct.byref(slot), ct.byref(token))
-                    bits = bytes(slot.data.v128)
-                    store._extern_values[slot.external_identity] = value
-                    store._extern_tokens[key] = token, bits
+                token = _live_tokens.get(id(value))
+                if token is None:
+                    token = _ExternToken(store._bridge, slot, value)
+                    _live_tokens[id(value)] = token
                 else:
-                    slot.data.v128[:] = store._extern_tokens[key][1]
+                    slot.data.v128[:] = token.bits
+                store._group.externrefs[token.identity] = token
     else:
         raise NotImplementedError(f"unsupported value type: {kind.value}")
     return slot
@@ -154,8 +165,9 @@ def _decode(store, slot):
     if kind is ValType.EXTERNREF:
         if slot.is_null:
             return None
-        if slot.external_identity in store._extern_values:
-            return store._extern_values[slot.external_identity]
+        token = store._group.externrefs.get(slot.external_identity)
+        if token is not None:
+            return token.value
         bits = bytes(slot.data.v128)
         return ExternRef._borrow(store, bits)
     if kind not in _SUPPORTED:
@@ -299,8 +311,10 @@ class Bridge:
         _check_signature(signature)
 
         def callback(frame, params, param_len, outputs, output_len, status):
+            errors = None
             try:
-                with store._callback_scope(frame):
+                calling_store, errors, logical = store._callback_target(frame)
+                with calling_store._callback_scope(frame, logical):
                     if param_len != len(signature.params) or output_len != len(
                         signature.results
                     ):
@@ -308,8 +322,9 @@ class Bridge:
                             "host callback signature does not match native call"
                         )
                     value = dispatch(
+                        calling_store,
                         frame,
-                        tuple(_decode(store, params[i]) for i in range(param_len)),
+                        tuple(_decode(calling_store, params[i]) for i in range(param_len)),
                     )
                     if output_len == 0:
                         if value is not None:
@@ -326,7 +341,7 @@ class Bridge:
                             f"host function must return a tuple of {output_len} values"
                         )
                     encoded = [
-                        _encode(store, kind, item)
+                        _encode(calling_store, kind, item)
                         for kind, item in zip(signature.results, values)
                     ]
                     for i, slot in enumerate(encoded):
@@ -335,7 +350,8 @@ class Bridge:
             except (HostTermination, WasmTerminationError):
                 status[0] = Result(TERMINATED)
             except BaseException as exc:
-                store._save_exception(exc)
+                if errors is not None:
+                    calling_store._save_exception(exc, frame, errors)
                 if isinstance(exc, HostError):
                     status[0] = self.runtime.result_gen(exc._native_category, exc.code)
 

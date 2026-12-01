@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Generic, TypeVar
 
 from ._bridge import _Slot, _Slots
 from ._capi import Result, String, WasmEdgeError, _ExecutionInterrupted
-from ._config import set_limit
 
 if TYPE_CHECKING:
     from ._embedding import Function
@@ -51,9 +50,10 @@ _async_api = cache(_AsyncAPI)
 
 
 class _Pending:
-    def __init__(self, api, store):
+    def __init__(self, api, store, executor):
         self.store = weakref.ref(store) if store is not None else None
         self.api = api
+        self.executor = executor
         self.future = Future()
         self.future.set_running_or_notify_cancel()
         self.lock = Lock()
@@ -116,11 +116,14 @@ class _Pending:
 
     def check_wait(self):
         store = self.store() if self.store is not None else None
-        if store is not None and store._in_callback() and not self.future.done():
+        if store is None or not store._in_callback() or self.future.done():
+            return
+        frame = store._callback_thread.frame
+        if self.executor is None or self.executor == store._api.frame_executor(frame):
             from ._embedding import StoreBusyError
 
             raise StoreBusyError(
-                "wait for call", "a callback cannot wait on its own store"
+                "wait for call", "a callback cannot wait on its own call"
             )
 
 
@@ -135,10 +138,10 @@ class AsyncCall(Generic[_T]):
         store = function._store
         resources = ExitStack()
         try:
-            resources.enter_context(store._operation())
+            execution = function._execution
+            resources.enter_context(store._execution_operation(execution))
             signature = function._signature()
             params = store._bridge.encode_arguments(store, signature, args)
-            execution = function._execution
             if execution is None:
                 conf, stats = store._native_config, store._statistics
             else:
@@ -147,25 +150,28 @@ class AsyncCall(Generic[_T]):
             if not executor:
                 raise WasmEdgeError("create async executor", "native allocation failed")
             resources.callback(store._api.executor_delete, executor)
+            resources.enter_context(store._route_callbacks(executor, execution))
             if execution is None:
                 store._restore_cost_limit()
-            elif stats is not None:
-                set_limit(store._runtime, stats, execution.config.cost_limit)
+            else:
+                execution.restore_cost_limit(store)
             api = _async_api(store._bridge)
             plan = (
                 partial(api.start, executor, function._handle, params, len(params)),
                 len(signature.results),
                 partial(store._bridge.decode_results, store),
             )
-            return cls._launch(resources.pop_all(), api, store, lambda _: plan)
+            return cls._launch(
+                resources.pop_all(), api, store, lambda _: plan, executor=executor
+            )
         finally:
             resources.close()
 
     @classmethod
-    def _launch(cls, resources, api, store, prepare):
+    def _launch(cls, resources, api, store, prepare, *, executor=None):
         state = None
         try:
-            state = _Pending(api, store)
+            state = _Pending(api, store, executor)
             call = cls.__new__(cls)
             call._state = state
             worker = Thread(

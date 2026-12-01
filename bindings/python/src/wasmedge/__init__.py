@@ -6,7 +6,15 @@
 from ._async import AsyncCall
 from ._bridge import ExternRef, FuncType, ValType
 from ._capi import HostError, HostTermination, ResultCode, WasmEdgeError
-from ._compiler import compile_bytes, compile_file, compiler_available, open_module
+from ._compiler import (
+    VM,
+    VMInstance,
+    compile_bytes,
+    compile_file,
+    compiler_available,
+    open_module,
+    open_vm,
+)
 from ._config import (
     Config,
     OptimizationLevel,
@@ -88,6 +96,8 @@ __all__ = [
     "TableType",
     "Tag",
     "TagType",
+    "VM",
+    "VMInstance",
     "ValType",
     "WasiInstance",
     "WasmEdgeError",
@@ -101,6 +111,7 @@ __all__ = [
     "instruction_costs",
     "load_plugins",
     "open_module",
+    "open_vm",
     "plugins",
     "run_wasi",
     "run_wasi_async",

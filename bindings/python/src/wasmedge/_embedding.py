@@ -8,11 +8,13 @@ from __future__ import annotations
 import ctypes as ct
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
-from threading import Lock, get_ident, local
+from functools import partial
+from itertools import count
+from threading import Lock, RLock, get_ident, local
 from typing import Never, Self, TypeVar
-from weakref import finalize
+from weakref import WeakSet, finalize
 
 from . import _config, _externs, _wasi
 from ._async import AsyncCall, _async_api
@@ -31,6 +33,8 @@ from ._logging import native_activity
 from ._plugins import Plugin, create_plugin_module
 from ._embedding_capi import KINDS, Bytes, embedding_api
 from ._wasi_nn import Model, _Accelerator, _preloads
+
+_active_executors: dict[int, tuple[Store, list[BaseException], int]] = {}
 
 _ExternType = (
     FuncType
@@ -92,6 +96,49 @@ class ExportType:
     type: _ExternType
 
 
+_store_lock = RLock()
+_acquisitions = count()
+
+
+class _StoreGroup:
+    """Keep native dependencies and reference tokens alive across linked registries."""
+
+    def __init__(self, store):
+        self.stores = WeakSet([store])
+        self.resources = []
+        self.host_callbacks = {}
+        self.modules = set()
+        self.externrefs = {}
+
+    def callback(self, release, *args):
+        self.resources.append((next(_acquisitions), partial(release, *args)))
+
+    def enter_context(self, context):
+        with ExitStack() as owned:
+            value = owned.enter_context(context)
+            self.callback(owned.pop_all().close)
+            return value
+
+    def join(self, other):
+        self.resources.extend(other.resources)
+        self.host_callbacks.update(other.host_callbacks)
+        self.modules.update(other.modules)
+        self.externrefs.update(other.externrefs)
+        for store in tuple(other.stores):
+            store._group = self
+            self.stores.add(store)
+        other.stores.clear()
+
+    def close(self):
+        with ExitStack() as cleanup:
+            for _, release in sorted(self.resources):
+                cleanup.callback(release)
+            self.resources.clear()
+        self.host_callbacks.clear()
+        self.modules.clear()
+        self.externrefs.clear()
+
+
 class _NativeObject:
     def __copy__(self) -> Never:
         raise TypeError(f"{type(self).__name__} cannot be copied")
@@ -117,12 +164,35 @@ class _Handle(_NativeObject):
         return obj
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(eq=False, slots=True)
 class _VMExecution:
     config: _config.Config
     native_config: int
     executor: int
     statistics: int | None
+    module_context: _ModuleContext
+    cost_limit: int | None
+    cost_table: tuple[int, ...] | None
+    run_totals: _config.Statistics | None = None
+
+    def snapshot(self, store):
+        return _config.combine_statistics(
+            self.run_totals, _config.snapshot(store._runtime, self.statistics, self.config)
+        )
+
+    def restore_cost_limit(self, store):
+        if self.statistics is not None:
+            spent = self.run_totals.total_cost if self.run_totals else 0
+            remaining = (
+                None if self.cost_limit is None else max(0, self.cost_limit - spent)
+            )
+            _config.set_limit(store._runtime, self.statistics, remaining)
+
+    def finish_run(self, store, stats):
+        self.run_totals = _config.combine_statistics(
+            self.run_totals, _config.snapshot(store._runtime, stats, self.config)
+        )
+        self.restore_cost_limit(store)
 
 
 def _module_profile(runtime, conf, mode):
@@ -132,12 +202,12 @@ def _module_profile(runtime, conf, mode):
 
 
 class _ModuleContext:
-    def __init__(self, store, conf):
+    def __init__(self, store, conf, mode):
         self._runtime = store._runtime
         self._api = store._api
         self._bridge = store._bridge
         self.lock = Lock()
-        self.profile = _module_profile(self._runtime, conf, store.config.run_mode)
+        self.profile = _module_profile(self._runtime, conf, mode)
         with ExitStack() as resources:
             self.loader = self._runtime.loader_create(conf)
             if not self.loader:
@@ -232,6 +302,8 @@ class Module(_NativeObject):
 class Function(_Handle):
     """A typed callable backed by the owning instance."""
 
+    _explicit_execution = False
+
     _execution: _VMExecution | None = None
 
     def _signature(self):
@@ -243,12 +315,12 @@ class Function(_Handle):
     def type(self) -> FuncType:
         if self._store._in_callback():
             return self._signature()
-        with self._store._operation():
+        with self._store._lookup():
             return self._signature()
 
     def __call__(self, *args: object) -> object:
         store = self._store
-        with store._invocation(self._execution) as executor:
+        with store._invocation(self._execution, self._explicit_execution) as executor:
             return store._bridge.invoke(
                 store, executor, self._handle, self._signature(), args
             )
@@ -271,14 +343,15 @@ def _export_names(api, module):
 
 
 class _Exports(Mapping[str, _Export]):
-    def __init__(self, store, module, access, execution=None):
+    def __init__(self, store, module, access, execution=None, *, lookup=None):
         self._store = store
         self._module = module
+        self._lookup = lookup or access
         self._access = access
         self._execution = execution
 
     def __getitem__(self, name: str) -> _Export:
-        with self._access():
+        with self._lookup():
             key = _name(name)
             native = self._store._api.find_function(self._module, key)
             if native:
@@ -290,11 +363,11 @@ class _Exports(Mapping[str, _Export]):
             )
 
     def __iter__(self) -> Iterator[str]:
-        with self._access():
+        with self._lookup():
             return iter(_export_names(self._store._api, self._module))
 
     def __len__(self) -> int:
-        with self._access():
+        with self._lookup():
             return sum(
                 count(self._module) for count, _ in self._store._api.instance_names
             )
@@ -315,30 +388,37 @@ class Instance(_Handle):
         """Snapshot of the counters on this instance's VM or owning executor."""
         if self._execution is None:
             return self._store.statistics
-        with self._store._operation():
-            return _config.snapshot(
-                self._store._runtime, self._execution.statistics, self._execution.config
-            )
+        with self._store._execution_operation(self._execution):
+            return self._execution.snapshot(self._store)
 
     @property
     def name(self) -> str:
         """The native module name, which can differ from its import alias."""
-        with self._store._operation():
+        with self._store._lookup():
             return _text(self._store._api.module_name(self._handle))
 
     @property
     def exports(self) -> Mapping[str, _Export]:
-        with self._store._operation():
+        with self._store._lookup():
             return _Exports(
-                self._store, self._handle, self._store._operation, self._execution
+                self._store,
+                self._handle,
+                self._store._operation,
+                self._execution,
+                lookup=self._store._lookup,
             )
+
+
+@dataclass(slots=True)
+class _WasiState:
+    stream_fds: set[int]
+    reserved_count: int
 
 
 class WasiInstance(Instance):
     """The Preview 1 environment shared by guests in its store."""
 
-    _stream_fds: set[int]
-    _reserved_count: int
+    _wasi_state: _WasiState
 
     @property
     def exit_code(self) -> int:
@@ -388,7 +468,7 @@ class WasiInstance(Instance):
                 store._api.module_delete(probe)
 
             count = 3 + len(dirs)
-            for number in range(self._reserved_count, count):
+            for number in range(self._wasi_state.reserved_count, count):
                 if _wasi.native_fd(runtime, self._handle, number) is not None:
                     raise WasmEdgeError(
                         "reinitialize WASI",
@@ -414,26 +494,26 @@ class WasiInstance(Instance):
                         raise WasmEdgeError(
                             "reinitialize WASI", f"fd_close({number}) returned {errno}"
                         )
-                    if handle in self._stream_fds and handle not in fds:
+                    if handle in self._wasi_state.stream_fds and handle not in fds:
                         os.close(handle)
-                        self._stream_fds.remove(handle)
+                        self._wasi_state.stream_fds.remove(handle)
 
-            self._stream_fds.update(fds)
+            self._wasi_state.stream_fds.update(fds)
             pending.pop_all()
             try:
-                clear_slots(self._reserved_count)
+                clear_slots(self._wasi_state.reserved_count)
                 runtime.init_wasi(self._handle, *options)
                 _wasi.check_fds(runtime, self._handle, dirs, fds)
             except BaseException as error:
-                clear_slots(max(self._reserved_count, count))
+                clear_slots(max(self._wasi_state.reserved_count, count))
                 runtime.init_wasi(self._handle, *arguments, None, 0, *fds)
-                self._reserved_count = 3
+                self._wasi_state.reserved_count = 3
                 _wasi.check_fds(runtime, self._handle, (), fds)
                 error.add_note(
                     "WASI adopted the new arguments, environment and streams with no preopens."
                 )
                 raise
-            self._reserved_count = count
+            self._wasi_state.reserved_count = count
 
 
 class Caller(_NativeObject):
@@ -485,14 +565,27 @@ class Caller(_NativeObject):
             return _externs.caller_memory(self._store, self._frame, index, self._access)
 
 
+@dataclass(slots=True)
+class _HostState:
+    data: object
+    registered: bool = False
+
+
 class HostModule(Instance):
     """A module of host functions, memories, globals and tables for guest imports."""
 
-    data: object
-    _registered = False
+    _host_state: _HostState
+
+    @property
+    def data(self) -> object:
+        return self._host_state.data
+
+    @data.setter
+    def data(self, value: object) -> None:
+        self._host_state.data = value
 
     def _check_export(self, name: String, kind: str) -> String:
-        if self._registered:
+        if self._host_state.registered:
             raise WasmEdgeError(f"add host {kind}", "host module is already registered")
         for find, _, _ in self._store._api.host_exports.values():
             if find(self._handle, name):
@@ -600,10 +693,10 @@ class HostModule(Instance):
             if not callable(callback):
                 raise TypeError("a host function must be callable")
 
-            def dispatch(frame, args):
+            def dispatch(calling_store, frame, args):
                 if not with_caller:
                     return callback(*args)
-                caller = Caller._for_callback(store, frame)
+                caller = Caller._for_callback(calling_store, frame)
                 try:
                     return callback(caller, *args)
                 finally:
@@ -629,20 +722,17 @@ class Store(_NativeObject):
             config = _config.Config()
         if not isinstance(config, _config.Config):
             raise TypeError("config must be a Config")
-        self._lock = Lock()
+        self._lock = _store_lock
+        self._group = _StoreGroup(self)
         self._closed = False
         self._busy = False
         self._memory_exported = False
-        self._callback_exception = None
-        self._callbacks = {}
+        self._executing: set[int] = set()
+        self._readers = 0
         self._callback_thread = local()
-        self._extern_values = {}
-        self._extern_tokens = {}
         self._registered = {}
-        self._modules: set[Module] = set()
         self._has_failed_instance = False
         self._run_totals = None
-        self._resources = ExitStack()
         self._runtime = get_runtime()
         self._api = embedding_api(self._runtime)
         self._bridge = get_bridge(self._runtime)
@@ -659,6 +749,18 @@ class Store(_NativeObject):
             self.close()
             raise
 
+    @property
+    def _resources(self):
+        return self._group
+
+    @property
+    def _modules(self):
+        return self._group.modules
+
+    @property
+    def _callbacks(self):
+        return self._group.host_callbacks
+
     def _initialize_engines(self, conf):
         if self._config.run_mode is _config.RunMode.JIT:
             raise ValueError("use open_module() or run_wasi() for JIT execution")
@@ -669,7 +771,7 @@ class Store(_NativeObject):
         self._handle = self._own(
             self._api.store_create(), self._api.store_delete, "store"
         )
-        self._module_context = _ModuleContext(self, conf)
+        self._module_context = _ModuleContext(self, conf, self.config.run_mode)
         self._executor = self._own(
             self._api.executor_create(conf, self._statistics),
             self._api.executor_delete,
@@ -715,43 +817,59 @@ class Store(_NativeObject):
         return getattr(self._callback_thread, "frame", None) is not None
 
     @contextmanager
-    def _callback_scope(self, frame):
+    def _callback_scope(self, frame, logical_executor):
         thread = self._callback_thread
         previous = getattr(thread, "frame", None)
-        thread.frame = frame
+        previous_logical = getattr(thread, "logical_executor", None)
+        if previous is None:
+            thread.frames = {}
+            thread.interruptions = {}
+        previous_frame = thread.frames.get(logical_executor)
+        thread.frame = thread.frames[logical_executor] = frame
+        thread.logical_executor = logical_executor
         try:
             yield
-            self._check_callback_interruption()
+            if logical_executor in thread.interruptions:
+                raise thread.interruptions[logical_executor]
         finally:
             thread.frame = previous
-            if previous is None:
-                thread.interruption = None
-
-    def _check_callback_interruption(self):
-        interruption = getattr(self._callback_thread, "interruption", None)
-        if interruption is not None:
-            raise interruption
+            thread.logical_executor = previous_logical
+            if previous_frame is None:
+                del thread.frames[logical_executor]
+                thread.interruptions.pop(logical_executor, None)
+            else:
+                thread.frames[logical_executor] = previous_frame
 
     @contextmanager
-    def _invocation(self, execution):
+    def _invocation(self, execution, explicit=False):
         thread = self._callback_thread
         frame = getattr(thread, "frame", None)
+        logical = execution.executor if execution else self._executor
+        if frame is not None:
+            if thread.logical_executor in thread.interruptions:
+                raise thread.interruptions[thread.logical_executor]
+            if explicit:
+                frame = thread.frames.get(logical)
+            else:
+                logical = thread.logical_executor
         if frame is None:
-            with self._operation():
-                yield execution.executor if execution else self._executor
+            with self._execution_operation(execution, allow_callback=explicit):
+                with self._route_callbacks(logical, execution):
+                    yield logical
             return
-        self._check_callback_interruption()
+        if logical in thread.interruptions:
+            raise thread.interruptions[logical]
         executor = self._api.frame_executor(frame)
         if not executor:
             raise WasmEdgeError("invoke", "calling frame has no executor")
         previous = getattr(thread, "errors", None)
         errors = []
-        thread.errors = errors
+        thread.errors = executor, errors
         try:
             yield executor
         except _ExecutionInterrupted as interrupted:
             if not errors:
-                thread.interruption = interrupted
+                thread.interruptions[logical] = interrupted
             raise
         finally:
             thread.errors = previous
@@ -782,57 +900,120 @@ class Store(_NativeObject):
                 self._runtime, self._statistics, costs
             )
 
-    def _save_exception(self, error):
-        errors = getattr(self._callback_thread, "errors", None)
-        if errors is not None:
+    @contextmanager
+    def _route_callbacks(self, executor, execution):
+        logical = execution.executor if execution else self._executor
+        errors = []
+        with self._lock:
+            if executor in _active_executors:
+                raise StoreBusyError("execute", "executor is already in use")
+            _active_executors[executor] = self, errors, logical
+        try:
+            yield
+        finally:
+            with self._lock:
+                del _active_executors[executor]
+            if errors:
+                _raise_callback_error(errors[0])
+
+    def _callback_target(self, frame):
+        executor = self._api.frame_executor(frame)
+        with self._lock:
+            return _active_executors[executor]
+
+    def _save_exception(self, error, frame, invocation_errors):
+        nested = getattr(self._callback_thread, "errors", None)
+        errors = invocation_errors
+        if nested is not None and nested[0] == self._api.frame_executor(frame):
+            errors = nested[1]
+        with self._lock:
             if not errors:
                 errors.append(error)
-            return
-        with self._lock:
-            if self._callback_exception is None:
-                self._callback_exception = error
 
     def _release_memory_view(self):
-        self._memory_exported = False
+        with self._lock:
+            self._memory_exported = False
+
+    def _require_available(self, operation, *, allow_callback=False):
+        for store in self._group.stores:
+            if store._busy and not (allow_callback and store is self and self._in_callback()):
+                raise StoreBusyError(operation, "another operation is active")
+            if store._memory_exported:
+                raise StoreBusyError(
+                    operation, "a zero-copy memory view is still exported"
+                )
 
     def _require_idle(self, operation):
-        if self._busy:
-            raise StoreBusyError(operation, "another operation is active")
-        if self._memory_exported:
-            raise StoreBusyError(operation, "a zero-copy memory view is still exported")
+        self._require_available(operation)
+        if any(store._executing or store._readers for store in self._group.stores):
+            raise StoreBusyError(operation, "another execution is active")
+
+    def _check_open(self):
+        if self._closed:
+            raise StoreClosedError("access store", "store is closed")
+
+    @contextmanager
+    def _lookup(self):
+        with native_activity():
+            with self._lock:
+                self._check_open()
+                self._require_available("inspect store", allow_callback=True)
+                self._readers += 1
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._readers -= 1
+
+    @contextmanager
+    def _execution_operation(self, execution, *, allow_callback=False):
+        with native_activity():
+            with self._lock:
+                self._check_open()
+                self._require_available("execute", allow_callback=allow_callback)
+                key = execution.executor if execution else self._executor
+                if key in self._executing:
+                    raise StoreBusyError(
+                        "execute", "another execution is active on this VM"
+                    )
+                self._executing.add(key)
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._executing.remove(key)
 
     @contextmanager
     def _operation(self):
         with native_activity():
             with self._lock:
-                if self._closed:
-                    raise StoreClosedError("access store", "store is closed")
+                self._check_open()
                 self._require_idle("access store")
                 self._busy = True
             try:
                 yield
             finally:
                 with self._lock:
-                    error = self._callback_exception
-                    self._callback_exception = None
                     self._busy = False
-                if error is not None:
-                    _raise_callback_error(error)
 
     @native_activity()
     def close(self) -> None:
         with self._lock:
-            self._require_idle("close store")
             if self._closed:
                 return
+            if self._busy or self._executing or self._readers:
+                raise StoreBusyError("close store", "another operation is active")
+            if self._memory_exported:
+                raise StoreBusyError("close store", "a zero-copy memory view is still exported")
             self._closed = True
-        self._resources.close()
-        self._modules.clear()
+            group = self._group
+            group.stores.discard(self)
+            self._group = None
+            last_store = not group.stores
+        if last_store:
+            group.close()
         self._module_context = None
         self._registered.clear()
-        self._callbacks.clear()
-        self._extern_values.clear()
-        self._extern_tokens.clear()
 
     def __enter__(self) -> Self:
         with self._operation():
@@ -848,7 +1029,9 @@ class Store(_NativeObject):
     def _check_owner(self, value, cls):
         if not isinstance(value, cls):
             raise TypeError(f"expected {cls.__name__}")
-        if value._store is not self:
+        if value._store._closed:
+            raise StoreClosedError("access reference", "originating store is closed")
+        if value._store._group is not self._group:
             raise ValueError(f"{cls.__name__} belongs to a different store")
 
     def module_from_file(
@@ -864,8 +1047,9 @@ class Store(_NativeObject):
         with self._operation():
             return self._parse(self._api.parse_bytes, Bytes.wrap(data))
 
-    def _parse(self, parse, source):
-        context = self._module_context
+    def _parse(self, parse, source, context=None):
+        if context is None:
+            context = self._module_context
         ast = ct.c_void_p()
         with context.lock:
             result = parse(context.loader, ct.byref(ast), source)
@@ -919,12 +1103,17 @@ class Store(_NativeObject):
 
     def instantiate(self, module: Module, *, name: str | None = None) -> Instance:
         with self._operation():
-            self._validate(module)
-            if self._has_failed_instance:
-                self._renew_native_store()
-            native = ct.c_void_p()
-            args = (self._executor, ct.byref(native), self._handle, module._handle)
-            self._modules.add(module)
+            return self._instantiate(module, name, None)
+
+    def _instantiate(self, module, name, execution):
+        self._validate(module, execution.module_context.profile if execution else None)
+        if self._has_failed_instance:
+            self._renew_native_store()
+        native = ct.c_void_p()
+        executor = execution.executor if execution else self._executor
+        args = (executor, ct.byref(native), self._handle, module._handle)
+        self._modules.add(module)
+        with self._route_callbacks(executor, execution):
             if name is None:
                 result = self._api.instantiate(*args)
             else:
@@ -940,11 +1129,12 @@ class Store(_NativeObject):
                     category=0,
                 )
             self._runtime.check("instantiate", result)
-            self._own(native, self._api.module_delete, "instance")
-            instance = Instance._from_handle(self, native)
-            if name is not None:
-                self._registered[name] = instance
-            return instance
+        self._own(native, self._api.module_delete, "instance")
+        instance = Instance._from_handle(self, native)
+        instance._execution = execution
+        if name is not None:
+            self._registered[name] = instance
+        return instance
 
     def run_async(
         self,
@@ -953,10 +1143,17 @@ class Store(_NativeObject):
         *args: object,
     ) -> AsyncCall[object]:
         """Load, instantiate and invoke an export under one cancelable native run."""
+        return self._run_async(source, export, args, execution=None)
+
+    def _run_async(self, source, export, args, *, execution):
         from ._compiler import _compiler_api
 
+        config = execution.config if execution else self.config
+        context = execution.module_context if execution else self._module_context
+        native_config = execution.native_config if execution else self._native_config
+
         key = _name(export)
-        if self.config.run_mode is _config.RunMode.JIT:
+        if config.run_mode is _config.RunMode.JIT:
             raise ValueError(
                 "the one-shot VM does not compile eager JIT; use open_module()"
             )
@@ -972,10 +1169,10 @@ class Store(_NativeObject):
             if isinstance(source, Module):
                 module = source
             elif isinstance(source, Bytes):
-                module = self._parse(self._api.parse_bytes, source)
+                module = self._parse(self._api.parse_bytes, source, context)
             else:
-                module = self._parse(self._runtime.parse_file, source)
-            self._validate(module)
+                module = self._parse(self._runtime.parse_file, source, context)
+            self._validate(module, context.profile)
             descriptor = self._api.export_descriptors(module._handle).get(export)
             function_type = self._api.export_function_type(module._handle, descriptor)
             if not function_type:
@@ -998,7 +1195,7 @@ class Store(_NativeObject):
                     self._runtime.check(
                         "link module",
                         self._api.register_host(
-                            self._executor,
+                            execution.executor if execution else self._executor,
                             registry,
                             self._registered[name]._handle,
                             _name(name),
@@ -1009,21 +1206,28 @@ class Store(_NativeObject):
                     (ct.c_char_p * 0)(),
                     False,
                     False,
-                    self._native_config,
+                    native_config,
                     wasi=False,
                     store=registry,
                 )
                 owned.callback(self._runtime.vm_delete, vm)
-                if self._statistics is not None:
-                    stats = _compiler_api(self._runtime).statistics(vm)
-                    if self._cost_table is not None:
-                        _config.set_cost_table(self._runtime, stats, self._cost_table)
-                    if self._cost_limit is not None:
-                        spent = self._snapshot_statistics().total_cost
-                        _config.set_limit(
-                            self._runtime, stats, max(0, self._cost_limit - spent)
+                vm_api = _compiler_api(self._runtime)
+                resources.enter_context(self._route_callbacks(vm_api.executor(vm), execution))
+                if config._measure:
+                    stats = vm_api.statistics(vm)
+                    table = execution.cost_table if execution else self._cost_table
+                    limit = execution.cost_limit if execution else self._cost_limit
+                    if table is not None:
+                        _config.set_cost_table(self._runtime, stats, table)
+                    if limit is not None:
+                        totals = (
+                            execution.snapshot(self) if execution else self._snapshot_statistics()
                         )
-                    resources.callback(self._finish_run, stats)
+                        _config.set_limit(self._runtime, stats, max(0, limit - totals.total_cost))
+                    if execution:
+                        resources.callback(execution.finish_run, self, stats)
+                    else:
+                        resources.callback(self._finish_run, stats)
                 self._resources.callback(owned.pop_all().close)
             self._modules.add(module)
             return (
@@ -1037,9 +1241,9 @@ class Store(_NativeObject):
             )
 
         with ExitStack() as resources:
-            resources.enter_context(self._operation())
+            resources.enter_context(self._execution_operation(execution))
             if isinstance(source, Module):
-                self._check_module(source)
+                self._check_module(source, context.profile)
             return AsyncCall._launch(resources.pop_all(), async_api, self, prepare)
 
     def host_module(self, name: str, *, data: object = None) -> HostModule:
@@ -1050,7 +1254,7 @@ class Store(_NativeObject):
                 "host module",
             )
             module = HostModule._from_handle(self, native)
-            module.data = data
+            module._host_state = _HostState(data)
             return module
 
     def _register_import(self, instance: Instance, name: str) -> None:
@@ -1062,12 +1266,29 @@ class Store(_NativeObject):
 
     def register(self, module: Instance, *, name: str | None = None) -> None:
         with self._operation():
-            self._check_owner(module, Instance)
-            if name is None:
-                name = _text(self._api.module_name(module._handle))
-            self._register_import(module, name)
-            if isinstance(module, HostModule):
-                module._registered = True
+            if not isinstance(module, Instance):
+                raise TypeError("expected Instance")
+            source = module._store
+            if source._closed:
+                raise StoreClosedError("register module", "originating store is closed")
+            independent = source._group is not self._group
+            with source._operation() if independent else nullcontext():
+                if name is None:
+                    name = _text(self._api.module_name(module._handle))
+                if source is not self:
+                    provider = type(module)._from_handle(self, module._handle)
+                    if isinstance(module, HostModule):
+                        provider._host_state = module._host_state
+                    elif isinstance(module, WasiInstance):
+                        provider._wasi_state = module._wasi_state
+                else:
+                    provider = module
+                self._register_import(provider, name)
+                if independent:
+                    with self._lock:
+                        self._group.join(source._group)
+                if isinstance(provider, HostModule):
+                    provider._host_state.registered = True
 
     @contextmanager
     def _new_import(self, name: str) -> Iterator[ExitStack]:
@@ -1113,8 +1334,7 @@ class Store(_NativeObject):
             resources.callback(self._api.module_delete, native)
             wasi = WasiInstance._from_handle(self, native)
             _wasi.check_fds(self._runtime, native, dirs, fds)
-            wasi._stream_fds = owned
-            wasi._reserved_count = 3 + len(dirs)
+            wasi._wasi_state = _WasiState(owned, 3 + len(dirs))
             self._register_import(wasi, name)
             return wasi
 
@@ -1137,7 +1357,7 @@ class Store(_NativeObject):
     @property
     def modules(self) -> Mapping[str, Instance]:
         """Snapshot of the names available to newly instantiated guests."""
-        with self._operation():
+        with self._lookup():
             return dict(self._registered)
 
     def unregister(self, name: str) -> None:
@@ -1162,5 +1382,5 @@ class Store(_NativeObject):
             return module
 
     def __getitem__(self, name: str) -> Instance:
-        with self._operation():
+        with self._lookup():
             return self._registered[name]

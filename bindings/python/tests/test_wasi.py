@@ -210,6 +210,22 @@ class WasiCommandTests(unittest.TestCase):
             wasi.reinitialize()
             self.assertEqual(reader.read(), b"")
 
+    def test_shared_environment_keeps_streams_and_preopens_until_last_store(self):
+        with Store() as owner, Store() as other, tempfile.TemporaryDirectory() as tmp:
+            wasi = owner.register_wasi(preopens={"one": tmp})
+            other.register(wasi)
+            borrowed = other["wasi_snapshot_preview1"]
+            borrowed.reinitialize(preopens={"one": tmp, "two": tmp})
+            owner.close()
+            fd = borrowed.duplicate_fd(4)
+            os.close(fd)
+            borrowed.reinitialize(argv=["worker"])
+            with self.assertRaises(KeyError):
+                borrowed.duplicate_fd(4)
+            self.assertEqual(borrowed.exit_code, 0)
+            with self.assertRaises(StoreClosedError):
+                wasi.duplicate_fd(1)
+
     def test_reinitialize_failure_after_preflight_clears_partial_preopens(self):
         with Store() as store, tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

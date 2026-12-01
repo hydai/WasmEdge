@@ -30,6 +30,7 @@ from wasmedge import (
     compiler_available,
     instruction_costs,
     open_module,
+    open_vm,
     run_wasi,
 )
 from wasmedge._capi import get_runtime
@@ -386,6 +387,140 @@ with open_module(sys.argv[2], config=cfg, configure_imports=imports) as module:
                 self.assertEqual(seen, [store, store, store])
         with self.assertRaises(StoreClosedError), open_module(guest, store=store):
             self.fail("opened a VM on a closed store")
+
+    def test_select_vm_for_registered_exports_and_update_live_budget(self):
+        cheap = instruction_costs({"i32.const": 2}, default=0)
+        expensive = instruction_costs({"i32.const": 7}, default=0)
+        config = Config(cost_table=cheap)
+        with Store(config) as store:
+            with (
+                open_module(GUEST, store=store) as provider,
+                open_vm(store=store, config=Config(cost_table=expensive)) as caller,
+            ):
+                store.register(provider, name="math")
+                self.assertIs(caller.store, store)
+                baseline = provider.statistics.total_cost
+                inc = caller.registered_function("math", "increment")
+                self.assertEqual(inc(), 1)
+                self.assertEqual(caller.statistics.total_cost, 7)
+                self.assertEqual(provider.statistics.total_cost, baseline)
+                self.assertEqual(store.statistics.total_cost, 0)
+                caller.set_cost_table(cheap)
+                caller.set_cost_limit(9)
+                self.assertEqual(inc.call_async().result(5), 2)
+                self.assertEqual(caller.statistics.total_cost, 9)
+                with self.assertRaises(WasmEdgeError):
+                    inc()
+                caller.set_cost_limit(None)
+                self.assertEqual(inc.call_async().result(5), 3)
+                self.assertEqual(provider.vm.registered_function("math", "increment")(), 4)
+                self.assertEqual(provider.statistics.total_cost, baseline + 2)
+                self.assertEqual(caller.statistics.total_cost, 11)
+                caller.reset_statistics()
+                self.assertEqual(caller.statistics.total_cost, 0)
+                self.assertEqual(inc(), 5)
+                self.assertEqual(caller.statistics.total_cost, 2)
+                store.unregister("math")
+                with self.assertRaises(KeyError):
+                    caller.registered_function("math", "increment")
+                with self.assertRaises(KeyError):
+                    caller.registered_function("missing", "increment")
+                caller.instantiate(CONST, name="math")
+                self.assertEqual(caller.registered_function("math", "main")(), 42)
+                self.assertEqual(inc(), 6)
+        with self.assertRaises(StoreClosedError):
+            inc()
+        with self.assertRaises(StoreClosedError):
+            caller.set_cost_limit(None)
+
+    def test_vm_binds_anonymous_guest_function_without_registration(self):
+        cost = instruction_costs({"i32.const": 5}, default=0)
+        with Store() as store, Store() as other:
+            initial = store.instantiate(store.module_from_file(GUEST))
+            inc = initial.exports["increment"]
+            self.assertEqual(inc(), 1)
+            with open_vm(store=store, config=Config(cost_table=cost)) as vm:
+                self.assertEqual(vm.bind_function(inc)(), 2)
+                bound = vm.bind_function(inc)
+                self.assertEqual(bound.call_async().result(5), 3)
+                self.assertEqual(vm.statistics.total_cost, 10)
+                self.assertEqual(inc(), 4)
+                self.assertEqual(set(store.modules), set())
+                foreign = other.instantiate(other.module_from_file(GUEST)).exports["increment"]
+                with self.assertRaises(ValueError):
+                    vm.bind_function(foreign)
+                with self.assertRaises(TypeError):
+                    vm.bind_function(initial)
+        with self.assertRaises(StoreClosedError):
+            vm.bind_function(inc)
+
+    def test_vm_binding_in_callbacks_selects_executor_and_preserves_ancestor(self):
+        cheap = Config(cost_table=instruction_costs({"i32.const": 2}, default=0))
+        expensive = Config(cost_table=instruction_costs({"i32.const": 7}, default=0))
+        failed = ValueError("nested callback")
+        with (
+            Store() as store,
+            open_vm(store=store, config=cheap) as first,
+            open_vm(store=store, config=expensive) as second,
+        ):
+            env = store.host_module("env")
+
+            @env.function("add", params=[ValType.I32, ValType.I32], results=[ValType.I32])
+            def add(left, right):
+                if left == 1:
+                    return second.registered_function("constants", "main")()
+                if left == 3:
+                    return inherited() + first_main() + second_call(4)
+                if left == 4:
+                    return first_main() + second_main()
+                if left == 5:
+                    raise failed
+                with self.assertRaises(ValueError) as error:
+                    second_call(5)
+                self.assertIs(error.exception, failed)
+                return left + right
+
+            store.register(env)
+            constants = second.instantiate(CONST, name="constants")
+            inherited = constants.exports["main"]
+            first_main = first.bind_function(inherited)
+            second_main = second.bind_function(inherited)
+            guest = GUEST.with_name("host-call.wasm")
+            double = first.instantiate(guest).exports["double"]
+            second_call = second.bind_function(double)
+            second.reset_statistics()
+            first.instantiate(GUEST.with_name("host-start.wasm"))
+            self.assertEqual(second.statistics.total_cost, 7)
+            for invoke, cost in (
+                (double, 6),
+                (lambda n: double.call_async(n).result(5), 6),
+                (lambda n: first.run_async(guest, "double", n).result(5), 8),
+            ):
+                first.reset_statistics()
+                second.reset_statistics()
+                self.assertEqual(invoke(3), 168)
+                self.assertEqual(first.statistics.total_cost, cost)
+                self.assertEqual(second.statistics.total_cost, 7)
+                self.assertEqual(invoke(6), 12)
+
+    def test_vm_instantiates_repeated_sources_after_registry_changes(self):
+        with Store() as parser:
+            cached = parser.module_from_file(GUEST)
+        with open_vm(config=Config(count_instructions=True)) as vm:
+            for source in (GUEST, GUEST.read_bytes(), cached):
+                guest = vm.instantiate(source, name="math")
+                self.assertEqual(vm.registered_function("math", "fib")(10), 55)
+                self.assertEqual(guest.exports["increment"](), 1)
+                with self.assertRaises(KeyError):
+                    vm.registered_function("math", "counter")
+                vm.store.unregister("math")
+                self.assertEqual(guest.exports["increment"](), 2)
+            self.assertGreater(vm.statistics.instruction_count, 0)
+            self.assertEqual(vm.statistics, vm.store.statistics)
+            with self.assertRaises(ValueError):
+                vm.set_cost_table(())
+        with self.assertRaises(StoreClosedError):
+            vm.registered_function("math", "fib")
 
     def test_shared_vm_uses_its_parser_profile_and_preserves_failed_starts(self):
         cfg = Config(enable_proposals={Proposal.GC, Proposal.FUNCTION_REFERENCES})

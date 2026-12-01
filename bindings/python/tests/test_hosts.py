@@ -3,6 +3,7 @@
 
 import copy
 import gc
+import sys
 import traceback
 import unittest
 import weakref
@@ -120,6 +121,147 @@ class HostModuleTests(unittest.TestCase):
             _ = bias.value
         with self.assertRaises(StoreClosedError):
             _ = ops[0]
+
+    def test_live_imports_link_independent_registries_and_survive_either_close(self):
+        with Store() as origin, Store() as worker:
+            shared = origin.host_module("shared", data=[])
+            mem = shared.add_memory("bytes", MemoryType(Limits(1, 3)))
+            bias = shared.add_global("bias", GlobalType(ValType.I32, True), 0)
+            table = shared.add_table("ops", TableType(ValType.FUNCREF, Limits(1, 3)))
+            origin.register(shared)
+            worker.register(shared)
+            worker.register(worker.host_module("private"))
+            self.assertNotIn("private", origin.modules)
+            self.assertIs(worker["shared"].data, shared.data)
+            worker["shared"].data = "updated"
+            self.assertEqual(shared.data, "updated")
+
+            guest = worker.instantiate(
+                worker.module_from_file(FIXTURES / "host-externs.wasm")
+            )
+            guest.exports["install_double"]()
+            guest.exports["update"](0, 9)
+            self.assertEqual(mem.read(0, 1), b"\x09")
+            self.assertEqual(bias.value, 9)
+            with mem.view(0, 1), self.assertRaises(StoreBusyError):
+                guest.exports["grow"](1)
+            worker.unregister("shared")
+            self.assertEqual(guest.exports["apply"](0), 36)
+            worker.close()
+            self.assertEqual(table[0](7), 14)
+            with self.assertRaises(StoreClosedError):
+                guest.exports["apply"](0)
+
+        with Store() as first, Store() as second, Store() as third:
+            one, two = object(), object()
+            shared = first.host_module("shared")
+            shared.add_global("object", GlobalType(ValType.EXTERNREF, True), one)
+            other = third.host_module("third")
+            other.add_global("object", GlobalType(ValType.EXTERNREF, True), two)
+            second.register(shared)
+            third.register(second["shared"])
+            first.register(other)
+            self.assertIs(third["shared"].exports["object"].value, one)
+            self.assertIs(first["third"].exports["object"].value, two)
+            first.close()
+            second.close()
+            exported = third["shared"].exports["object"]
+            self.assertIs(exported.value, one)
+            exported.value = two
+            self.assertIs(exported.value, other.exports["object"].value)
+
+    def test_idle_store_can_close_while_a_peer_holds_a_memory_view(self):
+        owner, peer, worker = Store(), Store(), Store()
+        with worker:
+            shared = owner.host_module("shared")
+            shared.add_memory("bytes", MemoryType(Limits(1, 2)))
+            peer.register(shared)
+            worker.register(shared)
+            del shared
+            unraisable = []
+            with worker["shared"].exports["bytes"].view(0, 1) as view:
+                owner.close()
+                ref = weakref.ref(peer)
+                with patch.object(sys, "unraisablehook", unraisable.append):
+                    del peer
+                    gc.collect()
+                self.assertEqual(unraisable, [])
+                self.assertIsNone(ref())
+                view[0] = 66
+            self.assertEqual(worker["shared"].exports["bytes"].read(0, 1), b"B")
+
+    def test_shared_registry_collects_native_lifetimes_and_keeps_externref_identity(self):
+        class Payload:
+            pass
+
+        value = Payload()
+        retained = weakref.ref(value)
+        owner, consumer = Store(), Store()
+        shared = owner.host_module("env")
+        original = shared.add_global("value", GlobalType(ValType.EXTERNREF, True), value)
+        local = consumer.host_module("local")
+        second = local.add_global("value", GlobalType(ValType.EXTERNREF, True), value)
+        consumer.register(shared)
+        del value, shared, original, owner
+        gc.collect()
+        self.assertIs(consumer["env"].exports["value"].value, second.value)
+        self.assertIs(retained(), second.value)
+        del local, second
+        consumer.close()
+        gc.collect()
+        self.assertIsNone(retained())
+
+    def test_shared_callbacks_use_calling_store_including_async_and_start(self):
+        with Store() as origin, Store() as worker:
+            observed = []
+            problem = RuntimeError("shared callback failure")
+            host = origin.host_module("env")
+
+            @host.function("add", **SIGNATURE, with_caller=True)
+            def add(caller, left, right):
+                observed.append(caller.store)
+                if left == 1:
+                    raise problem
+                return left + right
+
+            worker.register(host)
+            origin.close()
+            guest = worker.instantiate(worker.module_from_file(BINARY))
+            double = guest.exports["double"]
+            self.assertEqual(double(9), 18)
+            self.assertEqual(double.call_async(21).result(5), 42)
+            self.assertEqual(worker.run_async(BINARY, "double", 20).result(5), 40)
+            with self.assertRaises(RuntimeError) as caught:
+                worker.instantiate(worker.module_from_file(FIXTURES / "host-start.wasm"))
+            self.assertIs(caught.exception, problem)
+            self.assertEqual(observed, [worker] * 4)
+
+    def test_foreign_registration_failure_preserves_owners_and_release(self):
+        origin, target = Store(), Store()
+        with origin, target:
+            shared = origin.host_module("env")
+            local = target.host_module("env")
+            target.register(local)
+            with self.assertRaises(WasmEdgeError):
+                target.register(shared)
+            self.assertIs(target["env"], local)
+            shared.function("noop")(lambda: None)
+            ref = weakref.ref(shared)
+            with self.assertRaises(ValueError):
+                guest = target.instantiate(
+                    target.module_from_file(FIXTURES / "embedding.wasm")
+                )
+                shared.add_global(
+                    "foreign", GlobalType(ValType.FUNCREF, True), guest.exports["fib"]
+                )
+            target.unregister("env")
+            target.register(shared)
+            with self.assertRaises(WasmEdgeError):
+                shared.function("late")(lambda: None)
+            origin.close()
+            del shared
+        gc.collect()
+        self.assertIsNone(ref())
 
     def test_host_extern_names_and_registration(self):
         with Store() as store:

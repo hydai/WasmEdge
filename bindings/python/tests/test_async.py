@@ -6,7 +6,7 @@ import gc
 import time
 import unittest
 import weakref
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event, Thread, get_ident
 from unittest.mock import patch
@@ -16,6 +16,7 @@ from wasmedge import (
     Config,
     GlobalType,
     Limits,
+    MemoryType,
     Store,
     StoreBusyError,
     StoreClosedError,
@@ -23,6 +24,8 @@ from wasmedge import (
     ValType,
     WasmEdgeError,
     instruction_costs,
+    open_module,
+    open_vm,
     run_wasi_async,
 )
 
@@ -114,6 +117,97 @@ class AsyncTests(unittest.TestCase):
             self.assertEqual(
                 echo.call_async(None, None, vector).result(5), (None, None, vector)
             )
+
+    def test_attached_vms_overlap_and_route_callback_errors(self):
+        with Store() as store, ThreadPoolExecutor(max_workers=2) as workers:
+            env = store.host_module("env")
+            memory = env.add_memory("buffer", MemoryType(Limits(1, 1)))
+
+            @env.function(
+                "gate", params=(ValType.I32,), results=(ValType.I32,), with_caller=True
+            )
+            def gate(caller, index):
+                self.assertIs(caller.store, store)
+                entered[index].set()
+                if not release.wait(5):
+                    raise TimeoutError("parallel guest never entered its callback")
+                raise problems[index]
+
+            store.register(env)
+            code = store.module_from_file(FIXTURES / "async.wasm")
+            with (
+                open_module(code, store=store) as first,
+                open_module(code, store=store) as second,
+            ):
+                for async_modes in ((False, False), (False, True), (True, True)):
+                    with self.subTest(async_modes=async_modes):
+                        entered, release = [Event(), Event()], Event()
+                        problems = [ValueError("first"), KeyError("second")]
+                        calls = []
+                        try:
+                            for index, (guest, use_async) in enumerate(
+                                zip((first, second), async_modes)
+                            ):
+                                function = guest.exports["call"]
+                                call = (
+                                    function.call_async(index)
+                                    if use_async
+                                    else workers.submit(function, index)
+                                )
+                                calls.append(call)
+                                self.assertTrue(entered[index].wait(5))
+                            self.assertIs(store["env"], env)
+                            with self.assertRaises(StoreBusyError):
+                                first.exports["call"].call_async(0)
+                            for operation in (
+                                store.close,
+                                lambda: store.unregister("env"),
+                                lambda: memory.view(0, 1),
+                            ):
+                                with self.assertRaises(StoreBusyError):
+                                    operation()
+                        finally:
+                            release.set()
+                        for call, error in zip(calls, problems):
+                            with self.assertRaises(type(error)) as caught:
+                                call.result(5)
+                            self.assertIs(caught.exception, error)
+
+    def test_cancelling_one_attached_vm_keeps_its_sibling_running(self):
+        entered, release = [Event(), Event()], [Event(), Event()]
+
+        def gate(index):
+            entered[index].set()
+            if not release[index].wait(5):
+                raise TimeoutError("guest callback timed out")
+            return 42
+
+        with Store() as store:
+            host = store.host_module("env")
+            host.function("gate", params=(ValType.I32,), results=(ValType.I32,))(gate)
+            store.register(host)
+            code = store.module_from_file(FIXTURES / "async.wasm")
+            with (
+                open_module(code, store=store) as first,
+                open_module(code, store=store) as second,
+            ):
+                spin = first.exports["spin"].call_async(0)
+                try:
+                    self.assertTrue(entered[0].wait(5))
+                    other = second.exports["call"].call_async(1)
+                    self.assertTrue(entered[1].wait(5))
+                    self.assertTrue(spin.cancel())
+                    release[0].set()
+                    with self.assertRaises(CancelledError):
+                        spin.result(5)
+                    self.assertFalse(other.done())
+                finally:
+                    spin.cancel()
+                    for event in release:
+                        event.set()
+                    spin.wait(5)
+                self.assertEqual(other.result(5), 42)
+                self.assertEqual(first.exports["call"](0), 42)
 
     def test_worker_start_failure_releases_store(self):
         start = Thread.start
@@ -348,6 +442,41 @@ class ModuleAsyncTests(unittest.TestCase):
             with self.assertRaises(ValueError) as raised:
                 store.run_async(FIXTURES / "async.wasm", "call", 0).result(5)
             self.assertIs(raised.exception, failure)
+
+    def test_vm_one_shot_uses_live_costs_profile_and_callback_owner(self):
+        source = FIXTURES / "host-call.wasm"
+        costs = instruction_costs({"local.get": 2}, default=0)
+        seen = []
+        with Store() as store:
+            host = store.host_module("env")
+
+            @host.function(
+                "add", params=(ValType.I32, ValType.I32), results=(ValType.I32,),
+                with_caller=True,
+            )
+            def add(caller, left, right):
+                seen.append(caller.store)
+                return left + right
+
+            store.register(host)
+            config = Config(measure_cost=True)
+            with open_vm(store=store, config=config) as vm:
+                vm.set_cost_table(costs)
+                vm.set_cost_limit(12)
+                instance = vm.instantiate(source, name="math")
+                double = vm.registered_function("math", "double")
+                self.assertEqual(double(1), 2)
+                self.assertEqual(vm.run_async(source.read_bytes(), "double", 3).result(5), 6)
+                module = store.module_from_file(source)
+                self.assertEqual(vm.run_async(module, "double", 4).result(5), 8)
+                self.assertEqual(vm.statistics.total_cost, 12)
+                with self.assertRaises(WasmEdgeError):
+                    vm.run_async(source, "double", 10).result(5)
+                vm.reset_statistics()
+                self.assertEqual(instance.exports["double"](5), 10)
+                self.assertEqual(vm.statistics.total_cost, 4)
+            self.assertEqual(seen, [store] * 4)
+            self.assertIsNone(store.statistics)
 
     def test_costs_share_the_store_budget_across_one_shot_vms(self):
         module = bytes.fromhex(

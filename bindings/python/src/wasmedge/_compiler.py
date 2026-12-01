@@ -5,21 +5,27 @@
 
 import ctypes as ct
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ._capi import TERMINATED, Result, String, WasmEdgeError, get_runtime, new_vm
+from . import _config
+from ._async import AsyncCall
+from ._capi import TERMINATED, Result, String, WasmEdgeError, get_runtime, new_vm, unsigned
 from ._config import Config, Proposal, RunMode, _config_api, set_cost_table
 from ._embedding import (
+    Function,
     Instance,
     Module,
     Store,
     WasmTerminationError,
+    _ModuleContext,
+    _NativeObject,
     _module_profile,
+    _name,
     _VMExecution,
 )
 from ._embedding_capi import Bytes
@@ -38,6 +44,7 @@ class _CompilerAPI:
         self.compile_bytes = declare(
             "CompilerCompileFromBytes", Result, ptr, Bytes, path
         )
+        self.find_module = declare("StoreFindModule", ptr, ptr, String)
         self.store_count = declare("StoreListModuleLength", ct.c_uint32, ptr)
         self.store_list = declare(
             "StoreListModule", ct.c_uint32, ptr, ct.POINTER(String), ct.c_uint32
@@ -143,7 +150,135 @@ def compile_bytes(
     return _compile(Bytes.wrap(data), destination, config, from_file=False)
 
 
-def _load_active(store, source, config, *, shared):
+class VM(_NativeObject):
+    """A native execution context with its own executor and registered-function access."""
+
+    def __init__(self) -> None:
+        raise TypeError("create a VM with open_vm() or open_module()")
+
+    @classmethod
+    def _create(cls, store, execution):
+        vm = object.__new__(cls)
+        vm._store = store
+        vm._execution = execution
+        return vm
+
+    @property
+    def store(self) -> Store:
+        return self._store
+
+    @property
+    def config(self) -> Config:
+        return self._execution.config if self._execution else self._store.config
+
+    @property
+    def statistics(self) -> _config.Statistics | None:
+        if self._execution is None:
+            return self._store.statistics
+        with self._store._execution_operation(self._execution):
+            return self._execution.snapshot(self._store)
+
+    def _bind(self, native):
+        function = Function._from_handle(self._store, native)
+        function._execution = self._execution
+        function._explicit_execution = True
+        return function
+
+    def bind_function(self, function: Function) -> Function:
+        """Bind an existing function to this VM's executor for future calls."""
+        with self._store._lookup():
+            self._store._check_owner(function, Function)
+            return self._bind(function._handle)
+
+    def registered_function(self, module: str, export: str) -> Function:
+        """Resolve a named function for synchronous or asynchronous calls on this VM."""
+        store = self._store
+        with store._lookup():
+            provider = _compiler_api(store._runtime).find_module(
+                store._handle, _name(module)
+            )
+            if not provider:
+                raise KeyError(module)
+            native = store._api.find_function(provider, _name(export))
+            if not native:
+                raise KeyError(export)
+            return self._bind(native)
+
+    def instantiate(
+        self,
+        source: PathLike | bytes | bytearray | memoryview | Module,
+        *,
+        name: str | None = None,
+    ) -> Instance:
+        """Instantiate a fresh module with this VM's executor and optional import name."""
+        store = self._store
+        with store._operation():
+            context = (
+                self._execution.module_context if self._execution else store._module_context
+            )
+            if isinstance(source, Module):
+                module = source
+            elif isinstance(source, (bytes, bytearray, memoryview)):
+                module = store._parse(store._api.parse_bytes, Bytes.wrap(source), context)
+            else:
+                module = store._parse(store._runtime.parse_file, _path(source), context)
+            return store._instantiate(module, name, self._execution)
+
+    def run_async(
+        self,
+        source: PathLike | bytes | bytearray | memoryview | Module,
+        export: str,
+        *args: object,
+    ) -> AsyncCall[object]:
+        """Prepare and execute a fresh guest under this VM's execution settings."""
+        return self._store._run_async(source, export, args, execution=self._execution)
+
+    def set_cost_limit(self, limit: int | None) -> None:
+        """Change this VM's cumulative budget between invocations."""
+        execution = self._execution
+        if execution is None:
+            self._store.set_cost_limit(limit)
+            return
+        with self._store._execution_operation(execution):
+            if not execution.config._measure_cost:
+                raise ValueError("enable cost measurement when creating the VM")
+            execution.cost_limit = None if limit is None else unsigned(limit, 64)
+            execution.restore_cost_limit(self._store)
+
+    def set_cost_table(self, costs: Sequence[int]) -> None:
+        """Change this VM's opcode costs while preserving accumulated measurements."""
+        execution = self._execution
+        if execution is None:
+            self._store.set_cost_table(costs)
+            return
+        with self._store._execution_operation(execution):
+            if not execution.config._measure_cost:
+                raise ValueError("enable cost measurement when creating the VM")
+            execution.cost_table = set_cost_table(
+                self._store._runtime, execution.statistics, costs
+            )
+
+    def reset_statistics(self) -> None:
+        """Start a new measurement interval with this VM's current cost settings."""
+        execution = self._execution
+        if execution is None:
+            self._store.reset_statistics()
+            return
+        with self._store._execution_operation(execution):
+            _config.clear(self._store._runtime, execution.statistics)
+            execution.run_totals = None
+            execution.restore_cost_limit(self._store)
+
+
+class VMInstance(Instance):
+    """A VM's active guest and its typed exports."""
+
+    @property
+    def vm(self) -> VM:
+        return self._vm
+
+
+def _start_vm(store, source, config, *, shared):
     runtime = store._runtime
     api = _compiler_api(runtime)
     with store._operation(), ExitStack() as resources:
@@ -171,7 +306,10 @@ def _load_active(store, source, config, *, shared):
         if shared:
             for name in api.registered_names(store._handle) - providers:
                 api.unregister(vm, String.wrap(name))
-            execution = _VMExecution(config, conf, executor, stats)
+            context = _ModuleContext(store, conf, config.run_mode)
+            execution = _VMExecution(
+                config, conf, executor, stats, context, config.cost_limit, config.cost_table
+            )
             config._apply_statistics(runtime, stats)
         else:
             store._run_totals = store._snapshot_statistics()
@@ -182,6 +320,10 @@ def _load_active(store, source, config, *, shared):
             store._restore_cost_limit()
             if store._cost_table is not None:
                 set_cost_table(runtime, stats, store._cost_table)
+        machine = VM._create(store, execution)
+        if source is None:
+            store._resources.callback(resources.pop_all().close)
+            return machine, None
         if isinstance(source, Module):
             loaded = runtime.load(vm, source._handle)
         elif isinstance(source, (bytes, bytearray, memoryview)):
@@ -193,43 +335,28 @@ def _load_active(store, source, config, *, shared):
         if isinstance(source, Module):
             store._modules.add(source)
         store._resources.callback(resources.pop_all().close)
-        result = runtime.instantiate(vm)
-        store._has_failed_instance = bool(result.code)
-        runtime.check("instantiate", result)
-        if result.code == TERMINATED:
-            raise WasmTerminationError(
-                "instantiate",
-                "Wasm start section terminated",
-                code=TERMINATED,
-                category=0,
-            )
+        with store._route_callbacks(executor, execution):
+            result = runtime.instantiate(vm)
+            store._has_failed_instance = bool(result.code)
+            runtime.check("instantiate", result)
+            if result.code == TERMINATED:
+                raise WasmTerminationError(
+                    "instantiate",
+                    "Wasm start section terminated",
+                    code=TERMINATED,
+                    category=0,
+                )
         native = api.active(vm)
         if not native:
             raise WasmEdgeError("instantiate", "VM has no active core module")
-        instance = Instance._from_handle(store, native)
+        instance = VMInstance._from_handle(store, native)
         instance._execution = execution
-        return instance
+        instance._vm = machine
+        return machine, instance
 
 
 @contextmanager
-def open_module(
-    source: PathLike | bytes | bytearray | memoryview | Module,
-    *,
-    store: Store | None = None,
-    config: Config | None = None,
-    configure_imports: Callable[[Store], None] | None = None,
-) -> Iterator[Instance]:
-    """Load a core module into a new VM and yield its active instance.
-
-    Accepts a filename, a bytes-like object or a compatible parsed Module.
-    When store is supplied, it provides the imports and owns the VM and its
-    exports until the store closes. The VM defaults to that store's config.
-    Otherwise a private store owns the VM for the duration of this block.
-
-    configure_imports receives the owning store before the VM loads the guest.
-    Dependencies instantiated there use the store's execution mode. A private
-    store uses the interpreter to link dependencies for an eager JIT guest.
-    """
+def _opened_vm(source, store, config, configure_imports):
     if store is not None and not isinstance(store, Store):
         raise TypeError("store must be a Store")
     if config is None:
@@ -241,7 +368,7 @@ def open_module(
             with store._operation():
                 pass
             configure_imports(store)
-        yield _load_active(store, source, config, shared=True)
+        yield _start_vm(store, source, config, shared=True)
         return
     linker_config = (
         replace(config, run_mode=RunMode.INTERPRETER)
@@ -251,4 +378,41 @@ def open_module(
     with Store(linker_config) as store:
         if configure_imports is not None:
             configure_imports(store)
-        yield _load_active(store, source, config, shared=False)
+        yield _start_vm(store, source, config, shared=False)
+
+
+@contextmanager
+def open_vm(
+    *,
+    store: Store | None = None,
+    config: Config | None = None,
+    configure_imports: Callable[[Store], None] | None = None,
+) -> Iterator[VM]:
+    """Create a VM for invoking registered functions and instantiating modules."""
+    with _opened_vm(None, store, config, configure_imports) as (vm, _):
+        yield vm
+
+
+@contextmanager
+def open_module(
+    source: PathLike | bytes | bytearray | memoryview | Module,
+    *,
+    store: Store | None = None,
+    config: Config | None = None,
+    configure_imports: Callable[[Store], None] | None = None,
+) -> Iterator[VMInstance]:
+    """Load a core module into a new VM and yield its active instance.
+
+    Accepts a filename, a bytes-like object or a compatible parsed Module.
+    When store is supplied, it provides the imports and owns the VM and its
+    exports until the store closes. The VM defaults to that store's config.
+    Otherwise a private store owns the VM for the duration of this block.
+
+    configure_imports receives the owning store before the VM loads the guest.
+    Dependencies instantiated there use the store's execution mode. A private
+    store uses the interpreter to link dependencies for an eager JIT guest.
+    """
+    if source is None:
+        raise TypeError("open_module requires a source module")
+    with _opened_vm(source, store, config, configure_imports) as (_, instance):
+        yield instance
