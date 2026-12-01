@@ -11,11 +11,13 @@ from pathlib import Path
 from wasmedge import (
     LogLevel,
     Preopen,
+    ResultCode,
     Store,
     StoreClosedError,
     ValType,
     WasmEdgeError,
     capture_logs,
+    get_log_level,
     runtime_version,
     set_log_level,
 )
@@ -136,6 +138,26 @@ class RuntimeServiceTests(unittest.TestCase):
                 self.assertEqual(status == 0, not readonly)
                 self.assertEqual((Path(root) / "entry").exists(), not readonly)
 
+    def test_result_codes_use_native_success_and_messages(self):
+        for code, ok, message in (
+            (0, True, "success"),
+            (1, True, "terminated"),
+            (0x040A, False, "unreachable"),
+        ):
+            with self.subTest(code=code):
+                status = ResultCode(code)
+                self.assertEqual(bool(status), ok)
+                self.assertEqual(status.message, message)
+                self.assertEqual(str(status), message)
+        user = ResultCode(0, category=1)
+        self.assertFalse(user)
+        self.assertEqual(user.message, "user defined error code")
+        self.assertIsNone(ResultCode(0xFFFFFF).message)
+        with self.assertRaises(OverflowError):
+            ResultCode(1 << 24)
+        with self.assertRaises(ValueError):
+            ResultCode(0, category=2)
+
     def test_native_log_capture_and_version(self):
         version = runtime_version()
         self.assertEqual((version.major, version.minor, version.patch), (0, 18, 1))
@@ -145,6 +167,7 @@ class RuntimeServiceTests(unittest.TestCase):
         self.addCleanup(set_log_level, LogLevel.INFO)
         with Store() as store, capture_logs() as outer:
             set_log_level(LogLevel.ERROR)
+            self.assertIs(get_log_level(), LogLevel.ERROR)
             with capture_logs() as inner, self.assertRaises(WasmEdgeError):
                 store.module_from_bytes(b"invalid")
             messages = inner.drain()

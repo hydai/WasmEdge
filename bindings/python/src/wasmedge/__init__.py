@@ -5,7 +5,7 @@
 
 from ._async import AsyncCall
 from ._bridge import ExternRef, FuncType, ValType
-from ._capi import HostError, HostTermination, WasmEdgeError
+from ._capi import HostError, HostTermination, ResultCode, WasmEdgeError
 from ._compiler import compile_bytes, compile_file, compiler_available, open_module
 from ._config import (
     Config,
@@ -42,7 +42,7 @@ from ._externs import (
     Tag,
     TagType,
 )
-from ._logging import LogCapture, LogLevel, LogRecord, capture_logs, set_log_level
+from ._logging import LogCapture, LogLevel, LogRecord, capture_logs, get_log_level, set_log_level
 from ._plugins import Plugin, RuntimeVersion, load_plugins, plugins, runtime_version
 from ._runner import RunResult, run_wasi, run_wasi_async
 from ._wasi import Preopen
@@ -76,6 +76,7 @@ __all__ = [
     "Plugin",
     "Preopen",
     "Proposal",
+    "ResultCode",
     "RunMode",
     "RunResult",
     "RuntimeVersion",
@@ -96,6 +97,7 @@ __all__ = [
     "compile_bytes",
     "compile_file",
     "compiler_available",
+    "get_log_level",
     "instruction_costs",
     "load_plugins",
     "open_module",

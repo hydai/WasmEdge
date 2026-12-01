@@ -9,6 +9,7 @@ import operator
 import platform
 import sys
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
@@ -97,6 +98,35 @@ class String(ct.Structure):
 
 class Result(ct.Structure):
     _fields_ = [("code", ct.c_uint32)]
+
+
+@dataclass(frozen=True, slots=True)
+class ResultCode:
+    """Inspect the status of a native result using the release's error catalog."""
+
+    code: int
+    category: int = field(default=0, kw_only=True)
+
+    def __post_init__(self):
+        object.__setattr__(self, "code", unsigned(self.code, 24))
+        category = operator.index(self.category)
+        if category not in (0, _USER_ERROR_CATEGORY):
+            raise ValueError("expected a WASM or user error category")
+        object.__setattr__(self, "category", category)
+
+    def __bool__(self) -> bool:
+        runtime = get_runtime()
+        return runtime.result_ok(runtime.result_gen(self.category, self.code))
+
+    @property
+    def message(self) -> str | None:
+        """Native message, or None for an unassigned WASM code."""
+        runtime = get_runtime()
+        message = runtime.describe(runtime.result_gen(self.category, self.code))
+        return message.decode("utf-8") if message is not None else None
+
+    def __str__(self) -> str:
+        return self.message or f"WasmEdge result {self.category}/{self.code:#x}"
 
 
 class Runtime:

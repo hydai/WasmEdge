@@ -101,6 +101,12 @@ def _apply_level(level):
         set_level(level.value)
 
 
+def get_log_level() -> LogLevel:
+    """Return the process log threshold selected through this SDK."""
+    with _lock:
+        return _level
+
+
 def set_log_level(level: LogLevel) -> None:
     """Set the native log threshold for this process."""
     if not isinstance(level, LogLevel):
