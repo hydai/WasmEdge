@@ -81,7 +81,7 @@ raises `WasmEdgeError` with the operation, category and native code.
 
 ## Embed a core Wasm module
 
-A store owns parsed modules and their instances. For a guest that exports
+A store owns its module instances. For a guest that exports
 `fib(i32) -> i32`, keep the function and call it as often as needed.
 
 ```python
@@ -108,6 +108,8 @@ with Store() as store, open("input.bin", "rb") as source:
 A module can also come from bytes. Use `module.imports` and `module.exports`
 to inspect its Wasm interface, and `module.serialize()` to get Wasm bytes.
 Each call to `store.instantiate(module)` creates independent guest state.
+The same parsed module can outlive its parsing store and be reused across
+stores and VMs with compatible Wasm proposals and loader settings.
 A named instance, created with `name="math"`, can satisfy imports in later
 modules and is available as `store["math"]`.
 
@@ -158,6 +160,11 @@ return leaves that status intact. Guest traps raise `WasmEdgeError`.
 `store["wasi_ephemeral_nn"]`. To give new guests a new environment, unregister
 the corresponding name and register a new module. Existing guests retain
 their original bindings and streams.
+
+To update every guest already linked to the same WASI instance, call
+`wasi.reinitialize(argv=..., env=..., preopens=..., stdout=...)`.
+It takes a complete configuration. Files the guest has already opened
+outside the reserved descriptor slots keep their rights.
 
 ## Build and test the wheels
 

@@ -54,6 +54,24 @@ Each instance has its own guest-defined state. `module.imports` and
 `module.exports` describe extern kinds and types. `instance.exports` is a
 name-to-handle mapping. Wasm names are length-aware UTF-8 strings.
 
+You can parse a module once and give it to several stores or VMs, even
+after closing the parsing store. Each destination uses its own imports
+and limits. Use the same effective Wasm proposals and loader mode in the
+destinations. Interpreter-parsed modules can also be opened with eager JIT.
+To change the parsing policy, load the original Wasm bytes with that policy.
+
+```python
+from wasmedge import Store, open_module
+
+with Store() as parser:
+    module = parser.module_from_file("fib.wasm")
+
+with Store() as worker:
+    assert worker.instantiate(module).exports["fib"](10) == 55
+with open_module(module) as guest:
+    assert guest.exports["fib"](8) == 21
+```
+
 `caller.store` identifies the owner. `caller.module_name` and
 `caller.export_names` describe the calling module, which can be the host
 module itself when Python calls a host function directly. Use
@@ -68,10 +86,18 @@ the executor of the active calling frame, including when an async invocation
 entered the callback. A Python exception from a nested host function reaches
 the Python caller with its original traceback and can be handled there.
 
+To report an application-specific native error, raise
+`HostError(code, message)` from a host function. For example, a storage
+callback can raise `HostError(17, "record is read-only")`. The native
+caller receives user-error category 1 and code 17, and a Python caller
+can catch the original `HostError` from a synchronous call, `await`, or
+`result()`. Codes range from 0 through `0xffffff`. The user-error category
+makes zero an error as well. Successful callbacks return their Wasm values.
+
 ## Registration and ownership
 
-A store retains modules, instances, callbacks, references and native
-resources until `close()` or context exit. Borrowed exports keep the store
+A store retains instances, their source modules, callbacks, references and
+native resources until `close()` or context exit. Borrowed exports keep the store
 reachable. A closed handle raises `StoreClosedError`. A store admits one
 active top-level operation, including an outstanding async call. Synchronous
 calls from a host callback run within that operation on the callback thread.
@@ -178,6 +204,34 @@ instantiated guests keep their original environment, exit status and open
 files. This allows separate configurations without changing a live guest's
 descriptor table. `register_wasi_nn(models=[...], accelerator=...)` supplies
 the packaged GGML module with its own aliases. See the [GGUF walkthrough](README.md).
+
+To update an existing guest between calls, reinitialize the WASI instance
+to which it is linked. Supply the complete new configuration on each call.
+Omitted arguments take the same defaults as `register_wasi`.
+
+```python
+with Store() as store:
+    wasi = store.register_wasi(argv=["worker", "first"])
+    guest = store.instantiate(store.module_from_file("worker.wasm"))
+    guest.exports["process"]()
+    wasi.reinitialize(argv=["worker", "second"], env={"BATCH": "2"})
+    guest.exports["process"]()
+```
+
+The arguments, environment, standard streams and preopens change together
+on success, and `exit_code` resets to zero. Descriptors outside the
+standard stream and preopen slots retain their rights. If adding a
+preopen would occupy another open descriptor, the update raises an error.
+Duplicates obtained from `duplicate_fd` remain owned by the caller.
+When the guest closes or moves a standard stream out of its reserved
+slot, the SDK may retain its host descriptor until the store closes.
+To grant a fresh set of capabilities, create a new WASI instance and
+link a new guest to it. Close the old store when retiring the old guest.
+
+Preflight checks run before the live environment changes. If a directory
+disappears during the subsequent native update, the SDK removes partial
+preopens and reports the error. The guest then has the new arguments,
+environment and streams with zero preopens. A subsequent call can retry.
 
 ```python
 from wasmedge import Store, load_plugins, plugins, runtime_version
@@ -311,7 +365,7 @@ assert asyncio.run(compute()) == 55
 ```
 
 Use `store.run_async(source, export, *args)` for a fresh instance. It accepts
-a path, a Wasm buffer, or a parsed `Module` belonging to that store.
+a path, a Wasm buffer, or a parsed `Module` with compatible loading settings.
 The worker resolves the export signature and links imports to the store's
 registered providers. The guest start section and the requested export run
 in one native async operation. The store retains the resulting VM until
