@@ -48,6 +48,9 @@ class EmbeddingAPI:
         self.store_delete = declare("StoreDelete", None, ptr)
         self.executor_create = declare("ExecutorCreate", ptr, ptr, ptr)
         self.executor_delete = declare("ExecutorDelete", None, ptr)
+        self.invoke_void = declare(
+            "ExecutorInvoke", Result, ptr, ptr, ptr, u32, ptr, u32
+        )
         self.validator_create = declare("ValidatorCreate", ptr, ptr)
         self.validator_delete = declare("ValidatorDelete", None, ptr)
         self.validate = declare("ValidatorValidate", Result, ptr, ptr)

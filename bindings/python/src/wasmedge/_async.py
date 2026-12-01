@@ -50,10 +50,12 @@ _async_api = cache(_AsyncAPI)
 
 
 class _Pending:
-    def __init__(self, api, store, executor):
+    def __init__(self, api, store, executor, exclusive_executor, cancel_cleanup):
         self.store = weakref.ref(store) if store is not None else None
         self.api = api
         self.executor = executor
+        self.exclusive_executor = exclusive_executor
+        self.cancel_cleanup = cancel_cleanup
         self.future = Future()
         self.future.set_running_or_notify_cancel()
         self.lock = Lock()
@@ -103,6 +105,8 @@ class _Pending:
                         self.native = None
                         self.finished = True
                     self.api.delete(native)
+                    if self.requested and self.cancel_cleanup is not None:
+                        self.cancel_cleanup(self.executor)
                 result = decode(status, outputs)
         except BaseException as exc:
             with self.lock:
@@ -118,8 +122,11 @@ class _Pending:
         store = self.store() if self.store is not None else None
         if store is None or not store._in_callback() or self.future.done():
             return
-        frame = store._callback_thread.frame
-        if self.executor is None or self.executor == store._api.frame_executor(frame):
+        frames = store._callback_thread.frames
+        if self.exclusive_executor in frames or any(
+            self.executor == store._api.frame_executor(frame)
+            for frame in frames.values()
+        ):
             from ._embedding import StoreBusyError
 
             raise StoreBusyError(
@@ -139,39 +146,40 @@ class AsyncCall(Generic[_T]):
         resources = ExitStack()
         try:
             execution = function._execution
-            resources.enter_context(store._execution_operation(execution))
+            executor = resources.enter_context(
+                store._function_executor(execution, asynchronous=True)
+            )
             signature = function._signature()
             params = store._bridge.encode_arguments(store, signature, args)
-            if execution is None:
-                conf, stats = store._native_config, store._statistics
-            else:
-                conf, stats = execution.native_config, execution.statistics
-            executor = store._api.executor_create(conf, stats)
-            if not executor:
-                raise WasmEdgeError("create async executor", "native allocation failed")
-            resources.callback(store._api.executor_delete, executor)
             resources.enter_context(store._route_callbacks(executor, execution))
-            if execution is None:
-                store._restore_cost_limit()
-            else:
-                execution.restore_cost_limit(store)
             api = _async_api(store._bridge)
             plan = (
                 partial(api.start, executor, function._handle, params, len(params)),
                 len(signature.results),
                 partial(store._bridge.decode_results, store),
             )
+            primary = execution.executor if execution else store._executor
+            stats = execution.statistics if execution else store._statistics
+            pooled = primary in store._vm_executors and stats is not None
             return cls._launch(
-                resources.pop_all(), api, store, lambda _: plan, executor=executor
+                resources.pop_all(),
+                api,
+                store,
+                lambda _: plan,
+                executor=executor,
+                cancel_cleanup=store._drain_interruption if pooled else None,
             )
         finally:
             resources.close()
 
     @classmethod
-    def _launch(cls, resources, api, store, prepare, *, executor=None):
+    def _launch(
+        cls, resources, api, store, prepare, *,
+        executor=None, exclusive_executor=None, cancel_cleanup=None,
+    ):
         state = None
         try:
-            state = _Pending(api, store, executor)
+            state = _Pending(api, store, executor, exclusive_executor, cancel_cleanup)
             call = cls.__new__(cls)
             call._state = state
             worker = Thread(

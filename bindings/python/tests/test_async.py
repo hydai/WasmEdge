@@ -157,8 +157,6 @@ class AsyncTests(unittest.TestCase):
                                 calls.append(call)
                                 self.assertTrue(entered[index].wait(5))
                             self.assertIs(store["env"], env)
-                            with self.assertRaises(StoreBusyError):
-                                first.exports["call"].call_async(0)
                             for operation in (
                                 store.close,
                                 lambda: store.unregister("env"),
@@ -208,6 +206,225 @@ class AsyncTests(unittest.TestCase):
                     spin.wait(5)
                 self.assertEqual(other.result(5), 42)
                 self.assertEqual(first.exports["call"](0), 42)
+
+    def test_one_vm_concurrent_calls_share_a_budget_and_isolate_cancellation(self):
+        entered = [Event() for _ in range(3)]
+        releases = [Event() for _ in range(3)]
+        problem = ValueError("third call")
+
+        def gate(index):
+            entered[index].set()
+            if not releases[index].wait(5):
+                raise TimeoutError("guest callback timed out")
+            if index == 2:
+                raise problem
+            return 42
+
+        def setup(store):
+            host = store.host_module("env")
+            host.function(
+                "gate", params=(ValType.I32,), results=(ValType.I32,), cost=7
+            )(gate)
+            store.register(host)
+
+        config = Config(cost_table=(), cost_limit=21)
+        with Store() as shared, ThreadPoolExecutor(max_workers=1) as workers:
+            for registry in (None, shared):
+                with self.subTest(shared=registry is not None), open_vm(
+                    store=registry, config=config, configure_imports=setup
+                ) as vm:
+                    for invalid, error in (
+                        (0, ValueError),
+                        (-1, OverflowError),
+                        (True, TypeError),
+                        (1.5, TypeError),
+                    ):
+                        with self.assertRaises(error):
+                            vm.reserve_concurrency(invalid)
+                    guest = vm.instantiate(FIXTURES / "async.wasm", name="guest")
+                    call = vm.registered_function("guest", "call")
+                    spin = guest.exports["spin"]
+                    direct_host = vm.registered_function("env", "gate")
+                    for event in (*entered, *releases):
+                        event.clear()
+                    vm.reserve_concurrency(3)
+                    first = spin.call_async(0)
+                    try:
+                        self.assertTrue(entered[0].wait(5))
+                        second = workers.submit(call, 1)
+                        self.assertTrue(entered[1].wait(5))
+                        third = direct_host.call_async(2)
+                        self.assertTrue(entered[2].wait(5))
+                        for operation in (
+                            lambda: direct_host(2),
+                            lambda: vm.reserve_concurrency(4),
+                            lambda: vm.set_cost_limit(30),
+                            lambda: vm.set_cost_table(()),
+                            lambda: vm.run_async(FIXTURES / "async.wasm", "spin", 0),
+                            vm.store.close,
+                        ):
+                            with self.assertRaises(StoreBusyError):
+                                operation()
+                        self.assertTrue(first.cancel())
+                        releases[0].set()
+                        with self.assertRaises(CancelledError):
+                            first.result(5)
+                        self.assertFalse(second.done())
+                        releases[2].set()
+                        with self.assertRaises(ValueError) as caught:
+                            third.result(5)
+                        self.assertIs(caught.exception, problem)
+                    finally:
+                        first.cancel()
+                        for event in releases:
+                            event.set()
+                        first.wait(5)
+                    self.assertEqual(second.result(5), 42)
+                    self.assertEqual(vm.statistics.total_cost, 21)
+                    with self.assertRaises(WasmEdgeError):
+                        call(1)
+                    vm.set_cost_limit(28)
+                    self.assertEqual(call(1), 42)
+                    self.assertEqual(vm.statistics.total_cost, 28)
+
+    def test_default_metered_lanes_enforce_one_cumulative_limit(self):
+        entered = [Event(), Event()]
+        release = Event()
+
+        def setup(store):
+            env = store.host_module("env")
+
+            @env.function(
+                "gate", params=(ValType.I32,), results=(ValType.I32,), cost=7
+            )
+            def gate(index):
+                if index < 2:
+                    entered[index].set()
+                    self.assertTrue(release.wait(5))
+                return index
+
+            store.register(env)
+
+        with open_module(
+            FIXTURES / "async.wasm",
+            config=Config(cost_limit=21, cost_table=()),
+            configure_imports=setup,
+        ) as guest:
+            twice = guest.exports["twice"]
+            calls = []
+            try:
+                for index in range(2):
+                    calls.append(twice.call_async(index))
+                    self.assertTrue(entered[index].wait(5))
+                with self.assertRaises(StoreBusyError):
+                    twice.call_async(3)
+            finally:
+                release.set()
+            outcomes = []
+            for call in calls:
+                try:
+                    outcomes.append(("return", call.result(5)))
+                except WasmEdgeError as error:
+                    outcomes.append(("error", error.code))
+            self.assertCountEqual(outcomes, [("return", 3), ("error", 0x03)])
+            self.assertEqual(guest.statistics.total_cost, 21)
+
+    def test_metered_vm_late_host_cancellation_does_not_stop_next_guest(self):
+        entered, release = Event(), Event()
+
+        def setup(store):
+            env = store.host_module("env")
+
+            @env.function("gate", results=(ValType.I32,), cost=1)
+            def gate():
+                entered.set()
+                self.assertTrue(release.wait(5))
+                return 42
+
+            store.register(env)
+
+        with open_vm(config=Config(cost_limit=2), configure_imports=setup) as vm:
+            gate = vm.registered_function("env", "gate")
+            call = gate.call_async()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(call.cancel())
+            finally:
+                release.set()
+            # 0.18.1 completes a directly invoked host function already in Python.
+            self.assertEqual(call.result(5), 42)
+            self.assertEqual(gate(), 42)
+            self.assertEqual(vm.statistics.total_cost, 2)
+
+    def test_nested_callback_waits_on_an_independent_one_shot_only(self):
+        started, entered, release = Event(), Event(), Event()
+        with (
+            Store() as store,
+            open_vm(store=store) as outer,
+            open_vm(store=store) as child,
+            open_vm(store=store) as sibling,
+        ):
+            host = store.host_module("env")
+
+            @host.function("gate", params=(ValType.I32,), results=(ValType.I32,))
+            def gate(index):
+                if index == 9:
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                    return index
+                self.assertTrue(started.wait(5))
+                return child.registered_function("env", "nested")()
+
+            @host.function("nested", results=(ValType.I32,))
+            def nested():
+                with self.assertRaises(StoreBusyError):
+                    ancestor.result(0)
+                self.assertFalse(independent.wait(0))
+                release.set()
+                return independent.result(5)
+
+            store.register(host)
+            module = FIXTURES / "async.wasm"
+            for submit in (
+                lambda: outer.registered_function("env", "gate").call_async(0),
+                lambda: outer.run_async(module, "call", 0),
+            ):
+                for event in (started, entered, release):
+                    event.clear()
+                independent = sibling.run_async(module, "call", 9)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    ancestor = submit()
+                    started.set()
+                    self.assertEqual(ancestor.result(5), 9)
+                finally:
+                    release.set()
+                    independent.wait(5)
+
+    def test_unmetered_vm_admits_calls_on_demand(self):
+        entered = [Event() for _ in range(4)]
+        release = Event()
+
+        def setup(store):
+            host = store.host_module("env")
+
+            @host.function("gate", params=(ValType.I32,), results=(ValType.I32,))
+            def gate(index):
+                entered[index].set()
+                self.assertTrue(release.wait(5))
+                return index
+
+            store.register(host)
+
+        with open_module(FIXTURES / "async.wasm", configure_imports=setup) as guest:
+            calls = []
+            try:
+                for index, event in enumerate(entered):
+                    calls.append(guest.exports["call"].call_async(index))
+                    self.assertTrue(event.wait(5))
+            finally:
+                release.set()
+            self.assertEqual([call.result(5) for call in calls], list(range(4)))
 
     def test_worker_start_failure_releases_store(self):
         start = Thread.start

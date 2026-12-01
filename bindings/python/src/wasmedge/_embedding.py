@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import os
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -162,6 +163,36 @@ class _Handle(_NativeObject):
         obj._store = store
         obj._handle = handle
         return obj
+
+
+class _ExecutorPool:
+    """Independently stoppable native executors sharing one VM's cost meter."""
+
+    def __init__(self, primary):
+        self.available = [primary]
+        self.prepared = False
+
+    def reserve(self, store, execution, count):
+        stats = execution.statistics if execution else store._statistics
+        if stats is None:
+            return
+        config = execution.native_config if execution else store._native_config
+        # 0.18.1 resets the shared, non-atomic cost limit on ExecutorCreate.
+        # Grow only before the first guest enters or under an exclusive VM lease.
+        try:
+            while len(self.available) < max(2, count):
+                executor = store._own(
+                    store._api.executor_create(config, stats),
+                    store._api.executor_delete,
+                    "VM executor",
+                )
+                self.available.append(executor)
+        finally:
+            if execution is None:
+                store._restore_cost_limit()
+            else:
+                execution.restore_cost_limit(store)
+        self.prepared = True
 
 
 @dataclass(eq=False, slots=True)
@@ -728,6 +759,9 @@ class Store(_NativeObject):
         self._busy = False
         self._memory_exported = False
         self._executing: set[int] = set()
+        self._calls: Counter[int] = Counter()
+        self._vm_executors = {}
+        self._cancel_probe = None
         self._readers = 0
         self._callback_thread = local()
         self._registered = {}
@@ -853,9 +887,9 @@ class Store(_NativeObject):
             else:
                 logical = thread.logical_executor
         if frame is None:
-            with self._execution_operation(execution, allow_callback=explicit):
-                with self._route_callbacks(logical, execution):
-                    yield logical
+            with self._function_executor(execution, allow_callback=explicit) as executor:
+                with self._route_callbacks(executor, execution):
+                    yield executor
             return
         if logical in thread.interruptions:
             raise thread.interruptions[logical]
@@ -945,7 +979,10 @@ class Store(_NativeObject):
 
     def _require_idle(self, operation):
         self._require_available(operation)
-        if any(store._executing or store._readers for store in self._group.stores):
+        if any(
+            store._executing or store._calls or store._readers
+            for store in self._group.stores
+        ):
             raise StoreBusyError(operation, "another execution is active")
 
     def _check_open(self):
@@ -965,6 +1002,96 @@ class Store(_NativeObject):
                 with self._lock:
                     self._readers -= 1
 
+    def _enable_vm_calls(self, execution):
+        primary = execution.executor if execution else self._executor
+        self._vm_executors[primary] = _ExecutorPool(primary)
+
+    def _reserve_vm_calls(self, execution, count):
+        if isinstance(count, bool):
+            raise TypeError("concurrency must be an integer")
+        count = unsigned(count, 32)
+        if count == 0:
+            raise ValueError("concurrency must be positive")
+        with self._execution_operation(execution):
+            primary = execution.executor if execution else self._executor
+            self._vm_executors[primary].reserve(self, execution, count)
+
+    def _prepare_cancel_probe(self):
+        if self._cancel_probe is None:
+            native, callback = self._bridge.host_function(
+                self, FuncType((), ()), lambda *_: None, 0
+            )
+            self._own(native, self._api.host_exports["Function"][2], "cancel probe")
+            self._callbacks[native] = callback
+            self._cancel_probe = native
+
+    def _drain_interruption(self, executor):
+        # Cancellation may arrive after the guest's final interrupt check.
+        # A zero-cost native function entry consumes a pending stop request.
+        self._api.invoke_void(executor, self._cancel_probe, None, 0, None, 0)
+
+    @contextmanager
+    def _function_executor(self, execution, *, asynchronous=False, allow_callback=False):
+        primary = execution.executor if execution else self._executor
+        stats = execution.statistics if execution else self._statistics
+        config = execution.native_config if execution else self._native_config
+        pool = self._vm_executors.get(primary)
+        if pool is None:
+            with (
+                self._execution_operation(execution, allow_callback=allow_callback),
+                ExitStack() as resources,
+            ):
+                executor = primary
+                if asynchronous:
+                    executor = self._api.executor_create(config, stats)
+                    if not executor:
+                        raise WasmEdgeError(
+                            "create async executor", "native allocation failed"
+                        )
+                    resources.callback(self._api.executor_delete, executor)
+                    self._restore_cost_limit()
+                yield executor
+            return
+
+        with native_activity(), ExitStack() as resources:
+            with self._lock:
+                self._check_open()
+                self._require_available("execute", allow_callback=allow_callback)
+                if primary in self._executing:
+                    raise StoreBusyError(
+                        "execute", "an exclusive VM operation is active"
+                    )
+                if stats is not None:
+                    if not pool.prepared:
+                        pool.reserve(self, execution, 2)
+                    if not pool.available:
+                        raise StoreBusyError(
+                            "execute",
+                            "reserve more concurrency on this metered VM while idle",
+                        )
+                    if asynchronous:
+                        self._prepare_cancel_probe()
+                    executor = pool.available.pop()
+                elif asynchronous or self._calls[primary]:
+                    executor = self._api.executor_create(config, None)
+                    if not executor:
+                        raise WasmEdgeError(
+                            "create VM executor", "native allocation failed"
+                        )
+                    resources.callback(self._api.executor_delete, executor)
+                else:
+                    executor = primary
+                self._calls[primary] += 1
+            try:
+                yield executor
+            finally:
+                with self._lock:
+                    if stats is not None:
+                        pool.available.append(executor)
+                    self._calls[primary] -= 1
+                    if not self._calls[primary]:
+                        del self._calls[primary]
+
     @contextmanager
     def _execution_operation(self, execution, *, allow_callback=False):
         with native_activity():
@@ -972,7 +1099,7 @@ class Store(_NativeObject):
                 self._check_open()
                 self._require_available("execute", allow_callback=allow_callback)
                 key = execution.executor if execution else self._executor
-                if key in self._executing:
+                if key in self._executing or key in self._calls:
                     raise StoreBusyError(
                         "execute", "another execution is active on this VM"
                     )
@@ -1001,7 +1128,7 @@ class Store(_NativeObject):
         with self._lock:
             if self._closed:
                 return
-            if self._busy or self._executing or self._readers:
+            if self._busy or self._executing or self._calls or self._readers:
                 raise StoreBusyError("close store", "another operation is active")
             if self._memory_exported:
                 raise StoreBusyError("close store", "a zero-copy memory view is still exported")
@@ -1244,7 +1371,13 @@ class Store(_NativeObject):
             resources.enter_context(self._execution_operation(execution))
             if isinstance(source, Module):
                 self._check_module(source, context.profile)
-            return AsyncCall._launch(resources.pop_all(), async_api, self, prepare)
+            return AsyncCall._launch(
+                resources.pop_all(),
+                async_api,
+                self,
+                prepare,
+                exclusive_executor=execution.executor if execution else self._executor,
+            )
 
     def host_module(self, name: str, *, data: object = None) -> HostModule:
         with self._operation():

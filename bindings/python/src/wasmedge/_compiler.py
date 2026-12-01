@@ -161,6 +161,7 @@ class VM(_NativeObject):
         vm = object.__new__(cls)
         vm._store = store
         vm._execution = execution
+        store._enable_vm_calls(execution)
         return vm
 
     @property
@@ -232,6 +233,14 @@ class VM(_NativeObject):
     ) -> AsyncCall[object]:
         """Prepare and execute a fresh guest under this VM's execution settings."""
         return self._store._run_async(source, export, args, execution=self._execution)
+
+    def reserve_concurrency(self, count: int) -> None:
+        """Reserve at least count concurrent function calls on this idle VM.
+
+        Metered VMs initially support two simultaneous calls. Unmetered VMs
+        allocate executors on demand. Each call can be cancelled independently.
+        """
+        self._store._reserve_vm_calls(self._execution, count)
 
     def set_cost_limit(self, limit: int | None) -> None:
         """Change this VM's cumulative budget between invocations."""
@@ -320,10 +329,9 @@ def _start_vm(store, source, config, *, shared):
             store._restore_cost_limit()
             if store._cost_table is not None:
                 set_cost_table(runtime, stats, store._cost_table)
-        machine = VM._create(store, execution)
         if source is None:
             store._resources.callback(resources.pop_all().close)
-            return machine, None
+            return VM._create(store, execution), None
         if isinstance(source, Module):
             loaded = runtime.load(vm, source._handle)
         elif isinstance(source, (bytes, bytearray, memoryview)):
@@ -349,6 +357,7 @@ def _start_vm(store, source, config, *, shared):
         native = api.active(vm)
         if not native:
             raise WasmEdgeError("instantiate", "VM has no active core module")
+        machine = VM._create(store, execution)
         instance = VMInstance._from_handle(store, native)
         instance._execution = execution
         instance._vm = machine
