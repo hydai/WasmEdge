@@ -401,6 +401,29 @@ class AsyncTests(unittest.TestCase):
                     release.set()
                     independent.wait(5)
 
+    def test_vm_owns_transient_executor_until_native_cleanup_finishes(self):
+        entered, release = Event(), Event()
+        with open_module(FIXTURES / "embedding.wasm") as guest:
+            store = guest.vm.store
+            delete = store._api.executor_delete
+
+            def gated_delete(executor):
+                try:
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                finally:
+                    delete(executor)
+
+            with patch.object(store._api, "executor_delete", gated_delete):
+                call = guest.exports["fib"].call_async(8)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    with self.assertRaises(StoreBusyError):
+                        store.close()
+                finally:
+                    release.set()
+                self.assertEqual(call.result(5), 21)
+
     def test_unmetered_vm_admits_calls_on_demand(self):
         entered = [Event() for _ in range(4)]
         release = Event()

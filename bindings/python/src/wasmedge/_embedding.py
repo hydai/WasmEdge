@@ -1030,6 +1030,14 @@ class Store(_NativeObject):
         # A zero-cost native function entry consumes a pending stop request.
         self._api.invoke_void(executor, self._cancel_probe, None, 0, None, 0)
 
+    def _release_function(self, primary, pool, executor):
+        with self._lock:
+            if pool is not None:
+                pool.available.append(executor)
+            self._calls[primary] -= 1
+            if not self._calls[primary]:
+                del self._calls[primary]
+
     @contextmanager
     def _function_executor(self, execution, *, asynchronous=False, allow_callback=False):
         primary = execution.executor if execution else self._executor
@@ -1078,19 +1086,18 @@ class Store(_NativeObject):
                         raise WasmEdgeError(
                             "create VM executor", "native allocation failed"
                         )
-                    resources.callback(self._api.executor_delete, executor)
                 else:
                     executor = primary
                 self._calls[primary] += 1
-            try:
-                yield executor
-            finally:
-                with self._lock:
-                    if stats is not None:
-                        pool.available.append(executor)
-                    self._calls[primary] -= 1
-                    if not self._calls[primary]:
-                        del self._calls[primary]
+                resources.callback(
+                    self._release_function,
+                    primary,
+                    pool if stats is not None else None,
+                    executor,
+                )
+                if stats is None and executor != primary:
+                    resources.callback(self._api.executor_delete, executor)
+            yield executor
 
     @contextmanager
     def _execution_operation(self, execution, *, allow_callback=False):
