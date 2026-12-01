@@ -42,6 +42,7 @@ class _AsyncAPI:
         declare = bridge.runtime.declare
         self.wait = declare("AsyncWait", None, ptr)
         self.wait_for = declare("AsyncWaitFor", ct.c_bool, ptr, ct.c_uint64)
+        self.return_count = declare("AsyncGetReturnsLength", u32, ptr)
         self.cancel = declare("AsyncCancel", None, ptr)
         self.delete = declare("AsyncDelete", None, ptr)
 
@@ -60,6 +61,7 @@ class _Pending:
         self.native = None
         self.requested = False
         self.finished = False
+        self.return_count = 0
 
     def cancel(self) -> bool:
         with self.lock:
@@ -94,6 +96,7 @@ class _Pending:
                     self.native = native
                 try:
                     status = Result(self.api.get(native, outputs, len(outputs)))
+                    return_count = self.api.return_count(native)
                 finally:
                     self.api.wait(native)
                     with self.lock:
@@ -108,6 +111,7 @@ class _Pending:
                 exc = CancelledError()
             self.future.set_exception(exc)
         else:
+            self.return_count = return_count
             self.future.set_result(result)
 
     def check_wait(self):
@@ -210,6 +214,12 @@ class AsyncCall(Generic[_T]):
         """Return the result or raise the execution error or TimeoutError."""
         self._state.check_wait()
         return self._state.future.result(timeout=timeout)
+
+    def return_count(self, timeout: float | None = None) -> int:
+        """Wait for completion. Return the number of Wasm values, or zero on failure."""
+        if not self.wait(timeout):
+            raise TimeoutError()
+        return self._state.return_count
 
     async def _await_result(self) -> _T:
         self._state.check_wait()

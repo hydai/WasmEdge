@@ -23,6 +23,7 @@ from wasmedge import (
     ValType,
     WasmEdgeError,
     instruction_costs,
+    run_wasi_async,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -49,12 +50,51 @@ class AsyncTests(unittest.TestCase):
             self.assertTrue(call.wait(5))
             self.assertTrue(call.done())
             self.assertFalse(call.cancel())
+            self.assertEqual(call.return_count(0), 4)
             self.assertEqual(call.result(0), (19.5, -1, 0.5, 2**60))
             self.assertEqual(call.result(), call.result(0))
-            self.assertIsNone(exports["noop\0茶"].call_async().result(5))
+            void = exports["noop\0茶"].call_async()
+            self.assertEqual(void.return_count(5), 0)
+            self.assertIsNone(void.result(0))
+            trap = exports["trap"].call_async()
+            self.assertEqual(trap.return_count(5), 0)
             with self.assertRaises(WasmEdgeError):
-                exports["trap"].call_async().result(5)
+                trap.result(0)
             self.assertEqual(exports["fib"](8), 21)
+
+    def test_return_count_tracks_native_arity_across_result_shapes(self):
+        with Store() as store:
+            host = store.host_module("env")
+            ref = (ValType.EXTERNREF,)
+            host.function("echo", params=ref, results=ref)(lambda value: value)
+            echo = host.exports["echo"]
+            for value in (None, ("a", "b")):
+                call = echo.call_async(value)
+                self.assertEqual(call.return_count(5), 1)
+                self.assertIs(call.result(0), value)
+            release = store._api.executor_delete
+
+            def fail_after_release(executor):
+                release(executor)
+                raise RuntimeError("failed cleanup")
+
+            with patch.object(store._api, "executor_delete", fail_after_release):
+                failed = echo.call_async(None)
+                self.assertEqual(failed.return_count(5), 0)
+                with self.assertRaisesRegex(RuntimeError, "failed cleanup"):
+                    failed.result(0)
+            module = FIXTURES / "embedding.wasm"
+            failed = store.run_async(module, "missing")
+            self.assertEqual(failed.return_count(5), 0)
+            with self.assertRaises(KeyError):
+                failed.result(0)
+            call = store.run_async(module, "mixed", 1, 2, 3, 4)
+            self.assertEqual(call.return_count(5), 4)
+        self.assertEqual(call.return_count(0), 4)
+        self.assertEqual(call.result(0), (4, 1, 3, 2))
+        command = run_wasi_async(FIXTURES / "terminating-start.wasm")
+        self.assertEqual(command.return_count(5), 0)
+        self.assertEqual(command.result(0).exit_code, 17)
 
     def test_reference_and_vector_results_keep_owners(self):
         with Store() as store:
@@ -114,6 +154,8 @@ class AsyncTests(unittest.TestCase):
                 self.assertFalse(call.wait(0))
                 with self.assertRaises(TimeoutError):
                     call.result(0.001)
+                with self.assertRaises(TimeoutError):
+                    call.return_count(0.001)
                 for operation in (lambda: spin.call_async(0), store.close):
                     with self.assertRaises(StoreBusyError):
                         operation()
@@ -124,6 +166,7 @@ class AsyncTests(unittest.TestCase):
                 release.set()
             with self.assertRaises(CancelledError):
                 call.result(5)
+            self.assertEqual(call.return_count(0), 0)
             self.assertEqual(exports["call"](24), 24)
             self.assertEqual(exports["call"].call_async(42).result(5), 42)
 
@@ -175,6 +218,8 @@ class AsyncTests(unittest.TestCase):
         def gate(value):
             if value:
                 self.assertTrue(ready.wait(5))
+                with self.assertRaises(StoreBusyError):
+                    call.return_count()
                 call.result(1)
             raise problem
 
