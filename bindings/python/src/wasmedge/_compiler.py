@@ -161,6 +161,7 @@ class VM(_NativeObject):
         vm = object.__new__(cls)
         vm._store = store
         vm._execution = execution
+        vm._active_instance = None
         store._enable_vm_calls(execution)
         return vm
 
@@ -178,6 +179,17 @@ class VM(_NativeObject):
             return self._store.statistics
         with self._store._execution_operation(self._execution):
             return self._execution.snapshot(self._store)
+
+    @property
+    def active_instance(self) -> Instance | None:
+        """The latest successfully instantiated anonymous guest on this VM."""
+        with self._store._lock:
+            self._store._check_open()
+            return self._active_instance
+
+    def _activate(self, instance):
+        with self._store._lock:
+            self._active_instance = instance
 
     def _bind(self, native):
         function = Function._from_handle(self._store, native)
@@ -239,7 +251,10 @@ class VM(_NativeObject):
         store = self._store
         with store._operation():
             module = self._load(source)
-            return store._instantiate(module, name, self._execution)
+            instance = store._instantiate(module, name, self._execution)
+            if name is None:
+                self._activate(instance)
+            return instance
 
     def run_async(
         self,
@@ -248,7 +263,9 @@ class VM(_NativeObject):
         *args: object,
     ) -> AsyncCall[object]:
         """Prepare and execute a fresh guest under this VM's execution settings."""
-        return self._store._run_async(source, export, args, execution=self._execution)
+        return self._store._run_async(
+            source, export, args, execution=self._execution, on_active=self._activate
+        )
 
     def reserve_concurrency(self, count: int) -> None:
         """Reserve at least count concurrent function calls on this idle VM.
@@ -377,6 +394,7 @@ def _start_vm(store, source, config, *, shared):
         instance = VMInstance._from_handle(store, native)
         instance._execution = execution
         instance._vm = machine
+        machine._activate(instance)
         return machine, instance
 
 

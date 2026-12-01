@@ -1279,7 +1279,7 @@ class Store(_NativeObject):
         """Load, instantiate and invoke an export under one cancelable native run."""
         return self._run_async(source, export, args, execution=None)
 
-    def _run_async(self, source, export, args, *, execution):
+    def _run_async(self, source, export, args, *, execution, on_active=None):
         from ._compiler import _compiler_api
 
         config = execution.config if execution else self.config
@@ -1309,10 +1309,15 @@ class Store(_NativeObject):
             self._validate(module, context.profile)
             descriptor = self._api.export_descriptors(module._handle).get(export)
             function_type = self._api.export_function_type(module._handle, descriptor)
-            if not function_type:
+            if function_type:
+                signature = self._bridge.signature(function_type)
+                params = self._bridge.encode_arguments(self, signature, args)
+                result_count = len(signature.results)
+            elif on_active is not None:
+                params = ()
+                result_count = 0
+            else:
                 raise KeyError(export)
-            signature = self._bridge.signature(function_type)
-            params = self._bridge.encode_arguments(self, signature, args)
             with ExitStack() as owned:
                 registry = self._api.store_create()
                 if not registry:
@@ -1364,14 +1369,28 @@ class Store(_NativeObject):
                         resources.callback(self._finish_run, stats)
                 self._resources.callback(owned.pop_all().close)
             self._modules.add(module)
+
+            if on_active is not None:
+                def publish_active():
+                    native = vm_api.active(vm)
+                    if native:
+                        instance = Instance._from_handle(self, native)
+                        instance._execution = execution
+                        on_active(instance)
+
+                resources.callback(publish_active)
+
+            def decode(status, outputs):
+                if not function_type and vm_api.active(vm):
+                    raise KeyError(export)
+                return self._bridge.decode_results(self, status, outputs)
+
             return (
                 lambda: async_api.run_module(
-                    vm, module._handle, key, params, len(params)
+                    vm, module._handle, key, params or None, len(params)
                 ),
-                len(signature.results),
-                lambda status, outputs: self._bridge.decode_results(
-                    self, status, outputs
-                ),
+                result_count,
+                decode,
             )
 
         with ExitStack() as resources:

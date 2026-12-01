@@ -433,6 +433,79 @@ with open_module(sys.argv[2], config=cfg, configure_imports=imports) as module:
         with self.assertRaises(StoreClosedError):
             caller.set_cost_limit(None)
 
+    def test_vm_tracks_only_successful_anonymous_instantiation(self):
+        with open_module(GUEST) as original:
+            vm = original.vm
+            self.assertIs(vm.active_instance, original)
+            old_increment = original.exports["increment"]
+            self.assertEqual(old_increment(), 1)
+            named = vm.instantiate(CONST, name="math")
+            self.assertEqual(named.exports["main"](), 42)
+            self.assertIs(vm.active_instance, original)
+            with self.assertRaises(WasmEdgeError):
+                vm.instantiate(GUEST.with_name("host-call.wasm"))
+            self.assertIs(vm.active_instance, original)
+            active = vm.instantiate(GUEST)
+            self.assertIs(vm.active_instance, active)
+            self.assertEqual(active.exports["increment"](), 1)
+            self.assertEqual(old_increment(), 2)
+        with self.assertRaises(StoreClosedError):
+            _ = vm.active_instance
+
+    def test_one_shot_keeps_active_guest_state_and_executor(self):
+        config = Config(cost_table=instruction_costs({"i32.const": 3}, default=0))
+        with Store(Config(count_instructions=True)) as registry:
+            for store in (None, registry):
+                with (
+                    self.subTest(private=store is None),
+                    open_vm(store=store, config=config) as vm,
+                ):
+                    self.assertIsNone(vm.active_instance)
+                    self.assertEqual(vm.run_async(GUEST, "increment").result(5), 1)
+                    previous = vm.active_instance
+                    self.assertIn("counter", previous.exports)
+                    inc = previous.exports["increment"]
+                    self.assertEqual(inc.type.results, (ValType.I32,))
+                    spent = vm.statistics.total_cost
+                    self.assertEqual(inc.call_async().result(5), 2)
+                    self.assertEqual(vm.statistics.total_cost, spent + 3)
+                    self.assertEqual(previous.exports["counter"].value, 2)
+                    for source in (b"bad", GUEST.with_name("host-call.wasm")):
+                        with self.assertRaises(WasmEdgeError):
+                            vm.run_async(source, "missing").result(5)
+                        self.assertIs(vm.active_instance, previous)
+                    with self.assertRaises(WasmEdgeError):
+                        vm.run_async(GUEST, "trap").result(5)
+                    self.assertEqual(vm.active_instance.exports["increment"](), 1)
+                    self.assertEqual(inc(), 3)
+                    with self.assertRaises(KeyError):
+                        vm.run_async(GUEST, "counter").result(5)
+                    self.assertEqual(vm.active_instance.exports["counter"].value, 0)
+            self.assertEqual(registry.statistics.instruction_count, 0)
+
+    def test_one_shot_missing_export_preserves_native_start_order(self):
+        with open_vm() as vm:
+            env = vm.store.host_module("env")
+            calls = []
+
+            @env.function("add", params=[ValType.I32, ValType.I32], results=[ValType.I32])
+            def add(left, right):
+                calls.append((left, right))
+                if len(calls) == 2:
+                    raise ValueError("start failed")
+                return left + right
+
+            vm.store.register(env)
+            start = GUEST.with_name("host-start.wasm")
+            with self.assertRaises(KeyError):
+                vm.run_async(start, "missing").result(5)
+            first = vm.active_instance
+            self.assertEqual(tuple(first.exports), ())
+            with self.assertRaisesRegex(ValueError, "start failed"):
+                vm.run_async(start, "missing").result(5)
+            self.assertIs(vm.active_instance, first)
+            self.assertEqual(calls, [(1, 2), (1, 2)])
+
     def test_vm_binds_anonymous_guest_function_without_registration(self):
         cost = instruction_costs({"i32.const": 5}, default=0)
         with Store() as store, Store() as other:
