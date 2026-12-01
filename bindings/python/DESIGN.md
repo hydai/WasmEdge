@@ -125,3 +125,46 @@ The public contract starts at Python 3.11 and is organized by embedding task.
 See the [original PR](https://github.com/WasmEdge/WasmEdge/pull/633),
 [VM examples](https://github.com/SAtacker/WasmEdge/blob/8cfc06538a970bd405b5e377c75b6ff19dffa082/bindings/python/tests/test_vm.py)
 and [host callback tests](https://github.com/SAtacker/WasmEdge/blob/8cfc06538a970bd405b5e377c75b6ff19dffa082/bindings/python/tests/test_host.py).
+
+### Reconfiguring a linked WASI instance
+
+`WasiInstance.reinitialize` takes the same keyword arguments and defaults as
+`Store.register_wasi`. It applies a complete environment to the existing
+instance between guest calls. A linked guest sees the new arguments,
+environment, standard streams and preopened directories on its next call.
+The exit code starts at zero again. Open guest descriptors outside the
+reserved slots and host-owned descriptors returned by `duplicate_fd`
+retain their capabilities. To isolate a new guest from those capabilities,
+link it to a fresh WASI instance.
+
+The 0.18.1 native initializer leaves occupied descriptor slots in place and
+reports no status. Stage and check the requested mappings before touching
+the live instance, then replace the reserved slots under the store's
+exclusive operation and verify the installed mappings. The SDK owns
+duplicates of the host streams throughout the transition.
+
+### Reporting a host error to the runtime
+
+A callback returns ordinary Python values on success. Raising
+`HostError(code, message)` sets the native user-error category and carries
+the specified unsigned 24-bit code across the C callback boundary. The
+Python invocation that initiated execution receives the original exception
+with its traceback. This also applies to nested calls and async workers.
+Ordinary Python exceptions retain their existing propagation behavior.
+
+### Reusing a parsed module
+
+The parsed `Module` owns the native AST and the resources needed for
+reflection and serialization. It can outlive the store that parsed it.
+`Store.validate`, `Store.instantiate`, `Store.run_async` and `open_module`
+accept the same object. Each destination supplies its own imports, mutable
+instances, resource limits and statistics. It keeps the AST alive for
+native objects derived from it, including references that escape a
+trapping start function.
+
+The 0.18.1 loader checks some proposals while parsing and can attach
+native code for AOT. The destination must have the same effective proposal
+set and a compatible loading mode. Eager JIT can use an interpreter-parsed
+module. The first validation writes instruction metadata, so concurrent
+access is synchronized during that step. Independent stores can execute
+the validated module concurrently.
