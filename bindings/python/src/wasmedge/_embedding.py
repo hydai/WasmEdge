@@ -1275,14 +1275,16 @@ class Store(_NativeObject):
             with source._operation() if independent else nullcontext():
                 if name is None:
                     name = _text(self._api.module_name(module._handle))
-                if source is not self:
-                    provider = type(module)._from_handle(self, module._handle)
-                    if isinstance(module, HostModule):
-                        provider._host_state = module._host_state
-                    elif isinstance(module, WasiInstance):
-                        provider._wasi_state = module._wasi_state
-                else:
+                if source is self:
                     provider = module
+                elif isinstance(module, HostModule):
+                    provider = HostModule._from_handle(self, module._handle)
+                    provider._host_state = module._host_state
+                elif isinstance(module, WasiInstance):
+                    provider = WasiInstance._from_handle(self, module._handle)
+                    provider._wasi_state = module._wasi_state
+                else:
+                    provider = Instance._from_handle(self, module._handle)
                 self._register_import(provider, name)
                 if independent:
                     with self._lock:

@@ -18,6 +18,7 @@ from wasmedge import (
     GlobalType,
     HostError,
     HostTermination,
+    Instance,
     Limits,
     MemoryType,
     Proposal,
@@ -169,6 +170,19 @@ class HostModuleTests(unittest.TestCase):
             self.assertIs(exported.value, one)
             exported.value = two
             self.assertIs(exported.value, other.exports["object"].value)
+
+    def test_foreign_vm_guest_is_a_destination_owned_registered_instance(self):
+        with Store() as source, Store() as destination:
+            with open_module(FIXTURES / "embedding.wasm", store=source) as guest:
+                destination.register(guest, name="math")
+                imported = destination["math"]
+                self.assertIs(type(imported), Instance)
+                self.assertEqual(imported.config, destination.config)
+                self.assertEqual(imported.exports["increment"](), 1)
+                self.assertEqual(guest.exports["increment"](), 2)
+            source.close()
+            self.assertEqual(imported.exports["increment"](), 3)
+            self.assertEqual(imported.exports["fib"](10), 55)
 
     def test_idle_store_can_close_while_a_peer_holds_a_memory_view(self):
         owner, peer, worker = Store(), Store(), Store()
