@@ -94,6 +94,37 @@ can catch the original `HostError` from a synchronous call, `await`, or
 `result()`. Codes range from 0 through `0xffffff`. The user-error category
 makes zero an error as well. Successful callbacks return their Wasm values.
 
+A callback can request a normal early stop with `raise HostTermination()`.
+This sends WasmEdge's native termination status (WASM category, code 1) and
+ends the current invocation without producing Wasm return values. Python
+embedding callers observe `WasmTerminationError` on a synchronous call,
+through `await` or `result()`, or when a start section terminates. The host
+signal does not assign a WASI process exit code.
+
+For example, a host function that recognizes the end of a work queue can
+stop guest execution even when the guest expects it to return an integer.
+
+```python
+from wasmedge import HostError, HostTermination, ValType
+
+def install_queue(host, items):
+    @host.function("next", results=(ValType.I32,))
+    def next_item():
+        if not items:
+            raise HostTermination()
+        return items.pop()
+
+    @host.function("unreachable")
+    def unreachable():
+        raise HostError.from_wasm(0x040A, "unreachable instruction")
+```
+
+Use `HostError.from_wasm(code, message)` when the host implements a
+documented 0.18.1 runtime failure. It sends WASM category 0 and preserves
+the Python exception. Success, normal termination and the executor's
+pending Wasm exception marker have separate semantics. Application-defined
+codes belong to `HostError(code, message)`.
+
 ## Registration and ownership
 
 A store retains instances, their source modules, callbacks, references and
@@ -351,6 +382,40 @@ or linking, WasmEdge 0.18.1 can log the failure and run its interpreter. Its
 stable ABI exposes the selected run mode but provides no per-function
 confirmation of the generated engine.
 
+### Several VMs sharing one store
+
+Pass `store=` to `open_module` when guests should link to the same live
+providers. A module can be parsed once and used by both VMs.
+
+```python
+from wasmedge import Config, Store, open_module
+
+with Store() as shared:
+    add_imports(shared)
+    source = shared.module_from_file("tests/fixtures/host-call.wasm")
+    with (open_module(source, store=shared) as first,
+          open_module(source, store=shared, config=Config(count_instructions=True)) as second):
+        assert first.exports["double"](20) == 40
+        assert second.exports["double"](21) == 42
+        assert shared["env"].data["calls"] == 2
+        print(second.statistics)
+```
+
+Each attached VM inherits `shared.config` unless a configuration is
+supplied explicitly. Direct calls to its exports run with that VM's
+configuration and statistics. A function reference read from a shared
+table uses the Store's executor when invoked directly from Python. Inside
+a host callback, nested calls use the executor of the current guest and
+`caller.store` identifies the shared Store. Starting a second top-level
+operation while the Store is busy raises `StoreBusyError`. Use separate
+stores for overlapping executions.
+
+The supplied Store owns the VM, its active instance and escaped function
+references until the Store closes. Exports can be used after leaving the
+`open_module` block while that Store is open. Removing an import name
+affects subsequent linking. Guests already linked to that provider retain
+their binding.
+
 ## Async execution
 
 ```python
@@ -386,8 +451,13 @@ For eager JIT use `open_module` followed by `function.call_async()`.
 
 `AsyncCall` retains its native resources until its worker
 finishes. `done()` reports completion, `wait(timeout)` returns a boolean and
-`result(timeout)` returns the value or raises. Timeouts are in seconds and
-leave the work running. `cancel()` requests cooperative cancellation.
+`result(timeout)` returns the value or raises. Use `return_count(timeout)`
+to inspect the number of Wasm results once the call finishes. A function
+with no results returns a count of zero. A function returning a single
+null reference has a count of one, even though both calls produce `None`
+in Python. Failed calls also have a count of zero. Use `result()` to obtain
+their exception. Both result methods raise `TimeoutError` when their wait
+expires. Timeouts are in seconds and leave the work running. `cancel()` requests cooperative cancellation.
 Cancelling a Python task awaiting a call also requests cancellation, and
 dropping the last call handle requests it on collection. A running Python
 host callback must return before the native engine can observe interruption.
