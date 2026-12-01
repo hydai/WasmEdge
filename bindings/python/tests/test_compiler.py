@@ -503,6 +503,27 @@ with open_module(sys.argv[2], config=cfg, configure_imports=imports) as module:
                 self.assertEqual(second.statistics.total_cost, 7)
                 self.assertEqual(invoke(6), 12)
 
+    def test_vm_stages_loading_and_validation_with_its_own_profile(self):
+        config = Config(disable_proposals={Proposal.SIMD})
+        with Store() as store, open_vm(store=store, config=config) as vm:
+            for source in (GUEST, GUEST.read_bytes()):
+                parsed = vm.load(source)
+                self.assertIn("increment", [export.name for export in parsed.exports])
+                self.assertIs(vm.load(parsed), parsed)
+                vm.validate(parsed)
+                with self.assertRaisesRegex(ValueError, "matching Wasm proposals"):
+                    store.validate(parsed)
+                self.assertEqual(vm.instantiate(parsed).exports["increment"](), 1)
+            with self.assertRaisesRegex(ValueError, "matching Wasm proposals"):
+                vm.load(store.module_from_file(GUEST))
+            # The function declares an i32 result but returns no value.
+            invalid = vm.load(bytes.fromhex(
+                "0061736d010000000105016000017f030201000a040102000b"
+            ))
+            with self.assertRaises(WasmEdgeError) as error:
+                vm.validate(invalid)
+            self.assertEqual(error.exception.operation, "validate module")
+
     def test_vm_instantiates_repeated_sources_after_registry_changes(self):
         with Store() as parser:
             cached = parser.module_from_file(GUEST)

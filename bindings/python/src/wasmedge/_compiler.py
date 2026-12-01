@@ -205,6 +205,30 @@ class VM(_NativeObject):
                 raise KeyError(export)
             return self._bind(native)
 
+    @property
+    def _module_context(self):
+        return self._execution.module_context if self._execution else self._store._module_context
+
+    def _load(self, source):
+        store = self._store
+        context = self._module_context
+        if isinstance(source, Module):
+            store._check_module(source, context.profile)
+            return source
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            return store._parse(store._api.parse_bytes, Bytes.wrap(source), context)
+        return store._parse(store._runtime.parse_file, _path(source), context)
+
+    def load(self, source: PathLike | bytes | bytearray | memoryview | Module) -> Module:
+        """Parse a module under this VM's loader settings for reflection and validation."""
+        with self._store._operation():
+            return self._load(source)
+
+    def validate(self, module: Module) -> None:
+        """Validate a parsed module under this VM's proposal and loading profile."""
+        with self._store._operation():
+            self._store._validate(module, self._module_context.profile)
+
     def instantiate(
         self,
         source: PathLike | bytes | bytearray | memoryview | Module,
@@ -214,15 +238,7 @@ class VM(_NativeObject):
         """Instantiate a fresh module with this VM's executor and optional import name."""
         store = self._store
         with store._operation():
-            context = (
-                self._execution.module_context if self._execution else store._module_context
-            )
-            if isinstance(source, Module):
-                module = source
-            elif isinstance(source, (bytes, bytearray, memoryview)):
-                module = store._parse(store._api.parse_bytes, Bytes.wrap(source), context)
-            else:
-                module = store._parse(store._runtime.parse_file, _path(source), context)
+            module = self._load(source)
             return store._instantiate(module, name, self._execution)
 
     def run_async(
