@@ -4,6 +4,7 @@
 """GGML model preload configuration for a WASI-NN host module."""
 
 import os
+import platform
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -30,8 +31,10 @@ def _preloads(models: Sequence[Model], accelerator: _Accelerator):
         raise ValueError(f"unknown accelerator: {accelerator}")
     if accelerator == "metal" and sys.platform != "darwin":
         raise ValueError("the Metal plugin requires macOS")
-    if accelerator == "cuda" and sys.platform != "linux":
-        raise ValueError("the CUDA plugin requires Linux")
+    if accelerator == "cuda" and (
+        sys.platform != "linux" or platform.machine() != "x86_64"
+    ):
+        raise ValueError("the packaged CUDA plugin requires Linux x86_64")
     device = b"cpu" if accelerator == "cpu" else b"gpu"
     aliases = set()
     values = []

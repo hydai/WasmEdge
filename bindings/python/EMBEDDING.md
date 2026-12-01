@@ -346,7 +346,8 @@ for overlapping native workloads.
 ## Release boundary
 
 The Python contract targets the stable 0.18.1 core embedding ABI on
-the Linux x86_64 and macOS Apple Silicon platform wheels. Linux CUDA needs
+the Linux aarch64, Linux x86_64 and macOS Apple Silicon platform wheels.
+Linux aarch64 includes the CPU GGML backend. Linux x86_64 CUDA needs
 a compatible host NVIDIA driver and GPU. Apple GPU offload requires access
 to a Metal device. Hardware-specific inference checks are described in
 the [wheel design](DESIGN.md). Free-threaded CPython and subinterpreters are

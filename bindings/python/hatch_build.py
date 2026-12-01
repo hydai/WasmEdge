@@ -25,17 +25,25 @@ MAC_PLUGIN = (
     f"WasmEdge-plugin-wasi_nn-ggml-{RELEASE}-darwin_arm64.tar.gz",
     "c7e7c908dd015f4f50b61938c953446f806594d9f295b175575711708c299291",
 )
-LINUX_CORE = (
+LINUX_X86_CORE = (
     f"WasmEdge-{RELEASE}-manylinux_2_28_x86_64.tar.gz",
     "ec97ccfc172a1fbb2116e9dd00ca12d41f9f9ad3d7b1c89a63b8477703fa67c9",
 )
-LINUX_PLUGIN = (
+LINUX_X86_PLUGIN = (
     f"WasmEdge-plugin-wasi_nn-ggml-noavx-{RELEASE}-ubuntu20.04_x86_64.tar.gz",
     "a8bc8a285a2b3cb5bffc10330fcf6498146e562a35c78f67c50804c5f2f79b6b",
 )
 CUDA_PLUGIN = (
     f"WasmEdge-plugin-wasi_nn-ggml-cuda-{RELEASE}-ubuntu20.04_x86_64.tar.gz",
     "d35bd0500703c006143536b334ecc34cfefa2f07e692a876525e19b83ba9bb9d",
+)
+LINUX_ARM_CORE = (
+    f"WasmEdge-{RELEASE}-manylinux_2_28_aarch64.tar.gz",
+    "06778876947a0ce3d3d747661ccbd5b3a65de82ef6f34e94cd8ac59dd272d430",
+)
+LINUX_ARM_PLUGIN = (
+    f"WasmEdge-plugin-wasi_nn-ggml-{RELEASE}-ubuntu20.04_aarch64.tar.gz",
+    "a51794774db61d6aa7abeaff33271535ad440ea0e68d455cdfa14335ff4eeebc",
 )
 
 
@@ -92,8 +100,9 @@ def extract(cache, asset, name, destination, *, include_dir=None):
         raise ValueError(f"{name} missing from verified archive {asset[0]}")
 
 
-def build_adapter(root, include_dir, core, darwin):
+def build_adapter(root, include_dir, core, march):
     compiler = shlex.split(os.environ.get("CC") or "cc")
+    darwin = march is None
     suffix = ".dylib" if darwin else ".so"
     adapter = core.with_name("libwasmedge_python_adapter" + suffix)
     if darwin:
@@ -102,7 +111,7 @@ def build_adapter(root, include_dir, core, darwin):
             f"-Wl,-install_name,@rpath/{adapter.name}", "-Wl,-rpath,@loader_path",
         ]
     else:
-        flags = ["-shared", "-march=x86-64", "-Wl,-z,defs", "-Wl,-rpath,$ORIGIN"]
+        flags = ["-shared", f"-march={march}", "-Wl,-z,defs", "-Wl,-rpath,$ORIGIN"]
     subprocess.run(
         [
             *compiler, "-std=c11", "-O2", "-fPIC", *flags, "-I", str(include_dir),
@@ -125,9 +134,14 @@ class NativeWheelHook(BuildHookInterface):
         cuda = self.metadata.core.name == "wasmedge-wasi-ggml-cuda"
         host = platform.system(), platform.machine()
         if host == ("Linux", "x86_64"):
-            tag = "manylinux_2_31_x86_64"
+            core_asset = LINUX_X86_CORE
+            plugin_asset = CUDA_PLUGIN if cuda else LINUX_X86_PLUGIN
+            march = "x86-64"
+        elif host == ("Linux", "aarch64") and not cuda:
+            core_asset, plugin_asset = LINUX_ARM_CORE, LINUX_ARM_PLUGIN
+            march = "armv8-a"
         elif host == ("Darwin", "arm64") and not cuda:
-            tag = "macosx_15_0_arm64"
+            march = None
         else:
             raise ValueError(f"No {self.metadata.core.name} wheel available for {host}")
 
@@ -137,6 +151,7 @@ class NativeWheelHook(BuildHookInterface):
         headers = native / "include"
         package = "wasmedge_ggml_cuda" if cuda else "wasmedge"
         if host[0] == "Darwin":
+            tag = "macosx_15_0_arm64"
             plugin_name = "libwasmedgePluginWasiNN.dylib"
             plugin = native / "plugin" / plugin_name
             core = native / "lib/libwasmedge.0.dylib"
@@ -154,14 +169,15 @@ class NativeWheelHook(BuildHookInterface):
             )
             subprocess.run(["codesign", "--force", "--sign", "-", str(plugin)], check=True)
         else:
+            tag = f"manylinux_2_31_{host[1]}"
             plugin_name = "libwasmedgePluginWasiNN.so"
             plugin = native / "plugin" / plugin_name
-            extract(cache, CUDA_PLUGIN if cuda else LINUX_PLUGIN, plugin_name, plugin)
+            extract(cache, plugin_asset, plugin_name, plugin)
             if cuda:
                 rpath = "$ORIGIN/../../../nvidia/cuda_runtime/lib:$ORIGIN/../../../nvidia/cublas/lib"
             else:
                 core = native / "lib/libwasmedge.so.0"
-                extract(cache, LINUX_CORE, "lib64/libwasmedge.so.0.1.1", core, include_dir=headers)
+                extract(cache, core_asset, "lib64/libwasmedge.so.0.1.1", core, include_dir=headers)
                 rpath = "$ORIGIN/../lib"
             subprocess.run(["patchelf", "--set-rpath", rpath, str(plugin)], check=True)
 
@@ -169,7 +185,7 @@ class NativeWheelHook(BuildHookInterface):
         include[str(plugin)] = f"{package}/_native/plugin/{plugin.name}"
         if not cuda:
             include[str(core)] = f"{package}/_native/lib/{core.name}"
-            adapter = build_adapter(Path(self.root), headers, core, host[0] == "Darwin")
+            adapter = build_adapter(Path(self.root), headers, core, march)
             include[str(adapter)] = f"{package}/_native/lib/{adapter.name}"
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{tag}"

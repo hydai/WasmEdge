@@ -82,11 +82,21 @@ class RuntimeTests(unittest.TestCase):
         runtime = Runtime.__new__(Runtime)
         runtime.plugin = None
         runtime.root = Path("unused")
-        with patch("sys.platform", "linux"), patch(
-            "builtins.open", mock_open(read_data="flags : fpu avx2\n")
+        with (
+            patch("sys.platform", "linux"),
+            patch("platform.machine", return_value="x86_64"),
+            patch("builtins.open", mock_open(read_data="flags : fpu avx2\n")),
         ):
             with self.assertRaisesRegex(WasmEdgeError, "BMI2"):
                 runtime.select_plugin(False)
+
+    def test_linux_aarch64_rejects_cuda(self):
+        with (
+            patch("sys.platform", "linux"),
+            patch("platform.machine", return_value="aarch64"),
+            self.assertRaisesRegex(ValueError, "Linux x86_64"),
+        ):
+            run_wasi("unused.wasm", accelerator="cuda")
 
     def test_model_aliases_are_unique_and_paths_are_readable(self):
         with tempfile.NamedTemporaryFile() as weights:

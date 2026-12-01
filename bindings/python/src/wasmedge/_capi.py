@@ -6,6 +6,7 @@
 import ctypes as ct
 import os
 import operator
+import platform
 import sys
 from contextlib import ExitStack, contextmanager
 from importlib.util import find_spec
@@ -174,7 +175,7 @@ class Runtime:
         path = root / "plugin" / f"libwasmedgePluginWasiNN{suffix}"
         if self.plugin == path:
             return
-        if sys.platform == "linux":
+        if sys.platform == "linux" and platform.machine() == "x86_64":
             try:
                 with open(
                     "/proc/cpuinfo", encoding="ascii", errors="replace"

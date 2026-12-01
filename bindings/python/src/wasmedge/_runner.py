@@ -62,7 +62,8 @@ def run_wasi(
     open file objects with fileno() or integer file descriptors. Native
     backend logging and streaming output use the host process streams.
 
-    On Linux, accelerator selects the CPU or CUDA plugin for this process.
+    On Linux x86_64, accelerator selects the CPU or CUDA plugin for this process.
+    Linux aarch64 uses the CPU plugin.
     On macOS, CPU and Metal share a plugin. The guest's GGML graph metadata
     controls actual layer offload. Guest traps raise WasmEdgeError.
     """

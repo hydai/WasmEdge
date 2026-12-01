@@ -7,9 +7,14 @@ the GGML backend. Applications supply their compiled guests and model files.
 
 ## Install from the wheelhouse
 
-Use CPython 3.11 or later. With the project's wheels in `./dist`, install
-the base distribution on macOS 15+ arm64 or Linux x86_64 with glibc 2.31+.
-The Linux GGML plugin requires BMI2.
+Use CPython 3.11 or later. Place the wheels in `./dist`. The install
+command below selects the wheel for your platform.
+
+| Platform | Requirements | Packaged GGML backend |
+| --- | --- | --- |
+| Linux aarch64 | glibc 2.31 or newer | CPU |
+| Linux x86_64 | glibc 2.31 or newer, BMI2 for GGML | CPU, optional CUDA add-on |
+| macOS arm64 | macOS 15 or newer | CPU and Metal |
 
 ```sh
 python -m pip install --no-index --only-binary=:all: --find-links ./dist wasmedge-wasi==0.18.1
@@ -52,7 +57,7 @@ use `await store.run_async(source, "export_name", *args)`.
 
 For hardware acceleration, pass `accelerator="metal"` or
 `accelerator="cuda"` and request GPU layers in the guest (for this example,
-`env={"n_gpu_layers": "99", "n_predict": "8"}`). Linux selects one GGML
+`env={"n_gpu_layers": "99", "n_predict": "8"}`). Linux x86_64 selects one GGML
 plugin per process. Start a fresh Python process to change from CPU to CUDA
 or vice versa. Apple Silicon uses the same plugin for both. For CPU inference
 in a headless macOS environment, set the **host** environment variable

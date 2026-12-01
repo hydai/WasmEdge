@@ -60,7 +60,7 @@ runtime. It has no dependency on `Python.h` or libpython.
 ## Wheel distribution
 
 The base wheel contains the Python interface, one runtime and the standard
-GGML plugin. The Linux CUDA extra installs a second platform wheel alongside
+GGML plugin. The Linux x86_64 CUDA extra installs a second platform wheel alongside
 the base distribution. Each plugin lives in a separate package directory.
 Linux selects the plugin by explicit path before the first WASI-NN VM.
 An application switching Linux backends must start a new process because
@@ -68,13 +68,16 @@ both plugins register under the same native name.
 
 | Host | Package | Inference check |
 | --- | --- | --- |
+| Linux aarch64 CPU | Base wheel for glibc 2.31 or newer | Install the aarch64 wheel in a clean environment and generate text on the CPU. |
 | Linux x86_64 CPU | Base wheel for glibc 2.31 or newer, GGML built without AVX, requires BMI2 | Install into a clean environment and generate output without a CUDA installation. |
 | Linux x86_64 CUDA | Base wheel, matching CUDA plugin wheel and NVIDIA userspace dependencies | Resolve the driver from the host. Check for a named CUDA device, positive layer offload and generated text. |
 | macOS 15 or newer, Apple Silicon CPU | Base arm64 wheel | Generate with zero model layers offloaded. Headless environments can disable Metal enumeration in the host before Python starts. |
 | macOS 15 or newer, Apple Silicon Metal | Same arm64 wheel | Run on physical hardware and check the Metal device, positive layer offload and generated text. |
 
 Wheel tags describe the platform and Python ABI. The CUDA extra selects the
-Linux GPU plugin. Both Linux plugins require BMI2. The macOS
+Linux x86_64 GPU plugin. Both x86_64 plugins require BMI2. On aarch64 the
+wheel pairs the manylinux core with the Ubuntu 20.04 GGML CPU plugin so
+inference works on Armv8-A CPUs without SVE. The macOS
 deployment floor follows the core library's Mach-O load command. The private
 FFI uses the standard library so the wheels use the `py3-none` Python/ABI
 tags, with `Requires-Python >=3.11` in their metadata.
