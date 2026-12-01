@@ -254,6 +254,9 @@ class Instance(_Handle):
 class WasiInstance(Instance):
     """The Preview 1 environment shared by guests in its store."""
 
+    _stream_fds: set[int]
+    _reserved_count: int
+
     @property
     def exit_code(self) -> int:
         """Most recent proc_exit status, initially zero."""
@@ -264,10 +267,90 @@ class WasiInstance(Instance):
         """Return a caller-owned POSIX descriptor for an open WASI guest descriptor."""
         with self._store._operation():
             number = unsigned(guest_fd, 32)
-            handle = ct.c_uint64()
-            if self._store._runtime.native_fd(self._handle, number, ct.byref(handle)):
+            handle = _wasi.native_fd(self._store._runtime, self._handle, number)
+            if handle is None:
                 raise KeyError(number)
-            return os.dup(handle.value)
+            return os.dup(handle)
+
+    def reinitialize(
+        self,
+        *,
+        argv: Sequence[str] = (),
+        env: Mapping[str, str] | None = None,
+        preopens: Mapping[str, _wasi.PathLike | _wasi.Preopen] | None = None,
+        stdin: _wasi.Stream = 0,
+        stdout: _wasi.Stream = 1,
+        stderr: _wasi.Stream = 2,
+    ) -> None:
+        """Replace this instance's environment for every guest linked to it.
+
+        Rebind standard streams and preopen slots and reset exit_code to zero.
+        Open guest descriptors outside those slots keep their previous rights.
+        """
+        store = self._store
+        runtime = store._runtime
+        with store._operation(), ExitStack() as scratch, ExitStack() as pending:
+            args, environ, dirs = _wasi.wasi_parameters(argv, env, preopens)
+            fds = _wasi.duplicate_streams(pending, stdin, stdout, stderr)
+            arguments = (args, len(args), environ, len(environ))
+            options = (*arguments, dirs, len(dirs), *fds)
+            probe = runtime.create_wasi(*options)
+            if not probe:
+                raise WasmEdgeError(
+                    "reinitialize WASI", "could not prepare environment"
+                )
+            try:
+                _wasi.check_fds(runtime, probe, dirs, fds)
+            finally:
+                store._api.module_delete(probe)
+
+            count = 3 + len(dirs)
+            for number in range(self._reserved_count, count):
+                if _wasi.native_fd(runtime, self._handle, number) is not None:
+                    raise WasmEdgeError(
+                        "reinitialize WASI",
+                        f"guest fd {number} occupies a new preopen slot",
+                    )
+
+            executor = store._api.executor_create(None, None)
+            if not executor:
+                raise WasmEdgeError("reinitialize WASI", "could not prepare executor")
+            scratch.callback(store._api.executor_delete, executor)
+            close_fd = store._api.find_function(self._handle, _name("fd_close"))
+            signature = FuncType((ValType.I32,), (ValType.I32,))
+
+            def clear_slots(end):
+                for number in range(end):
+                    handle = _wasi.native_fd(runtime, self._handle, number)
+                    if handle is None:
+                        continue
+                    errno = store._bridge.invoke(
+                        store, executor, close_fd, signature, (number,)
+                    )
+                    if errno:
+                        raise WasmEdgeError(
+                            "reinitialize WASI", f"fd_close({number}) returned {errno}"
+                        )
+                    if handle in self._stream_fds and handle not in fds:
+                        os.close(handle)
+                        self._stream_fds.remove(handle)
+
+            self._stream_fds.update(fds)
+            pending.pop_all()
+            try:
+                clear_slots(self._reserved_count)
+                runtime.init_wasi(self._handle, *options)
+                _wasi.check_fds(runtime, self._handle, dirs, fds)
+            except BaseException as error:
+                clear_slots(max(self._reserved_count, count))
+                runtime.init_wasi(self._handle, *arguments, None, 0, *fds)
+                self._reserved_count = 3
+                _wasi.check_fds(runtime, self._handle, (), fds)
+                error.add_note(
+                    "WASI adopted the new arguments, environment and streams with no preopens."
+                )
+                raise
+            self._reserved_count = count
 
 
 class Caller(_NativeObject):
@@ -925,15 +1008,20 @@ class Store(_NativeObject):
         stream descriptors for the WASI instance's lifetime.
         """
         name = "wasi_snapshot_preview1"
-        with self._new_import(name) as resources:
+        with self._new_import(name) as resources, ExitStack() as pending:
             args, environ, dirs = _wasi.wasi_parameters(argv, env, preopens)
-            fds = _wasi.duplicate_streams(resources, stdin, stdout, stderr)
+            fds = _wasi.duplicate_streams(pending, stdin, stdout, stderr)
+            owned = set(fds)
+            resources.callback(_wasi.close_streams, owned)
+            pending.pop_all()
             native = self._runtime.create_wasi(
                 args, len(args), environ, len(environ), dirs, len(dirs), *fds
             )
             resources.callback(self._api.module_delete, native)
             wasi = WasiInstance._from_handle(self, native)
             _wasi.check_fds(self._runtime, native, dirs, fds)
+            wasi._stream_fds = owned
+            wasi._reserved_count = 3 + len(dirs)
             self._register_import(wasi, name)
             return wasi
 

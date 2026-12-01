@@ -5,10 +5,13 @@ import select
 import tempfile
 import unittest
 from concurrent.futures import CancelledError
+from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import patch
 
 from wasmedge import (
     Store,
+    StoreBusyError,
     StoreClosedError,
     WasiInstance,
     WasmEdgeError,
@@ -108,6 +111,174 @@ class WasiCommandTests(unittest.TestCase):
             run_wasi(COMMAND, args=["!"])
         self.assertIsInstance(caught.exception.category, int)
         self.assertNotEqual(caught.exception.code, 0)
+
+    def test_reinitialize_updates_linked_guest_and_keeps_open_guest_files(self):
+        with Store() as store, ExitStack() as files:
+
+            def environment(label):
+                directory = Path(files.enter_context(tempfile.TemporaryDirectory()))
+                (directory / "sentinel").write_bytes(label.encode())
+                stdin, stdout, stderr = (
+                    files.enter_context(tempfile.TemporaryFile()) for _ in range(3)
+                )
+                stdin.write(label.encode())
+                stdin.seek(0)
+                return dict(
+                    argv=["guest", label],
+                    env={"LABEL": label},
+                    preopens={"data": directory},
+                    stdin=stdin,
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+
+            first, second = environment("one"), environment("two")
+            wasi = store.register_wasi(**first)
+            guest = store.instantiate(store.module_from_file(COMMAND))
+            start = guest.exports["_start"]
+            with self.assertRaises(WasmTerminationError):
+                start()
+            self.assertEqual(wasi.exit_code, 17)
+            opened = int.from_bytes(guest.exports["memory"].read(64, 4), "little")
+            wasi.reinitialize(**second)
+            self.assertEqual(wasi.exit_code, 0)
+            self.assertIs(store[WASI], wasi)
+            with os.fdopen(wasi.duplicate_fd(opened), "rb") as old:
+                old.seek(0)
+                self.assertEqual(old.read(), b"one")
+            with self.assertRaises(WasmTerminationError):
+                start()
+            for options, label in ((first, b"one"), (second, b"two")):
+                options["stdout"].seek(0)
+                options["stderr"].seek(0)
+                self.assertEqual(
+                    options["stdout"].read(), label + b"LABEL=" + label * 2
+                )
+                self.assertEqual(options["stderr"].read(), label)
+            wasi.reinitialize()
+            with self.assertRaises(KeyError):
+                wasi.duplicate_fd(3)
+            with guest.exports["memory"].view(0, 1):
+                with self.assertRaises(StoreBusyError):
+                    wasi.reinitialize()
+        with self.assertRaises(StoreClosedError):
+            wasi.reinitialize()
+
+    def test_reinitialize_releases_streams_and_preserves_renumbered_stream(self):
+        read_fd, write_fd = os.pipe()
+        with (
+            os.fdopen(read_fd, "rb", buffering=0) as reader,
+            os.fdopen(write_fd, "wb") as writer,
+            Store() as store,
+            tempfile.TemporaryDirectory() as tmp,
+            tempfile.TemporaryFile() as other,
+        ):
+            os.set_blocking(read_fd, False)
+            (Path(tmp) / "sentinel").write_bytes(b"first")
+            wasi = store.register_wasi(
+                argv=["guest", "one"],
+                env={"X": "x"},
+                preopens={"data": tmp},
+                stdin=other,
+                stdout=other,
+                stderr=writer,
+            )
+            guest = store.instantiate(store.module_from_file(COMMAND))
+            with self.assertRaises(WasmTerminationError):
+                guest.exports["_start"]()
+            opened = int.from_bytes(guest.exports["memory"].read(64, 4), "little")
+            self.assertEqual(wasi.exports["fd_renumber"](2, opened), 0)
+            writer.close()
+            with self.assertRaises(OSError):
+                wasi.reinitialize(stdout=other, stderr=-1)
+            self.assertEqual(wasi.exit_code, 17)
+            wasi.reinitialize()
+            with os.fdopen(wasi.duplicate_fd(opened), "wb") as original:
+                original.write(b"kept")
+            self.assertEqual(reader.read(), b"kept")
+            store.close()
+            self.assertEqual(reader.read(), b"")
+
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as reader, Store() as store:
+            os.set_blocking(read_fd, False)
+            with os.fdopen(write_fd, "wb") as writer:
+                wasi = store.register_wasi(stdout=writer)
+                for _ in range(3):
+                    wasi.reinitialize(stdout=writer)
+            self.assertIsNone(reader.read())
+            wasi.reinitialize()
+            self.assertEqual(reader.read(), b"")
+
+    def test_reinitialize_failure_after_preflight_clears_partial_preopens(self):
+        with Store() as store, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vanishing = root / "vanishing"
+            vanishing.mkdir()
+            wasi = store.register_wasi(preopens={"old": root})
+            native_init = store._runtime.init_wasi
+
+            def remove_directory_before_init(*args):
+                if vanishing.exists():
+                    vanishing.rmdir()
+                return native_init(*args)
+
+            with patch.object(
+                store._runtime, "init_wasi", side_effect=remove_directory_before_init
+            ):
+                with self.assertRaisesRegex(WasmEdgeError, "could not map guest fd"):
+                    wasi.reinitialize(preopens={"keep": root, "lost": vanishing})
+            with self.assertRaises(KeyError):
+                wasi.duplicate_fd(3)
+            wasi.reinitialize(preopens={"new": root})
+            fd = wasi.duplicate_fd(3)
+            try:
+                self.assertTrue(os.path.samefile(fd, root))
+            finally:
+                os.close(fd)
+
+    def test_reinitialize_preflight_failure_keeps_existing_mapping(self):
+        with Store() as store, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vanishing = root / "vanishing"
+            vanishing.mkdir()
+            wasi = store.register_wasi(preopens={"original": root})
+            create = store._runtime.create_wasi
+
+            def prepare_after_removal(*args):
+                vanishing.rmdir()
+                return create(*args)
+
+            with patch.object(
+                store._runtime, "create_wasi", side_effect=prepare_after_removal
+            ):
+                with self.assertRaisesRegex(WasmEdgeError, "could not map guest fd"):
+                    wasi.reinitialize(preopens={"new": vanishing})
+            fd = wasi.duplicate_fd(3)
+            try:
+                self.assertTrue(os.path.samefile(fd, root))
+            finally:
+                os.close(fd)
+
+    def test_new_preopen_cannot_overwrite_guest_opened_slot(self):
+        from wasmedge import _wasi
+
+        with Store() as store, tempfile.TemporaryDirectory() as tmp:
+            wasi = store.register_wasi()
+            lookup = _wasi.native_fd
+
+            def occupied(runtime, handle, number):
+                if handle == wasi._handle and number == 3:
+                    return 123
+                return lookup(runtime, handle, number)
+
+            with patch.object(_wasi, "native_fd", side_effect=occupied):
+                with self.assertRaisesRegex(
+                    WasmEdgeError, "occupies a new preopen slot"
+                ):
+                    wasi.reinitialize(preopens={"new": tmp})
+            with self.assertRaises(KeyError):
+                wasi.duplicate_fd(3)
 
     def test_store_trap_and_exit_status_isolation(self):
         with Store() as first, Store() as second:

@@ -116,13 +116,25 @@ def duplicate_streams(
     return fds
 
 
+def close_streams(owned: set[int]) -> None:
+    while owned:
+        os.close(owned.pop())
+
+
+def native_fd(runtime: Runtime, wasi: int, guest_fd: int) -> int | None:
+    handle = ct.c_uint64()
+    if runtime.native_fd(wasi, guest_fd, ct.byref(handle)):
+        return None
+    return handle.value
+
+
 def check_fds(runtime: Runtime, wasi: int, dirs, fds: Sequence[int]) -> None:
     for guest_fd in range(3 + len(dirs)):
-        handle = ct.c_uint64()
-        if runtime.native_fd(wasi, guest_fd, ct.byref(handle)) != 0:
+        handle = native_fd(runtime, wasi, guest_fd)
+        if handle is None:
             raise WasmEdgeError("initialize WASI", f"could not map guest fd {guest_fd}")
 
-        if guest_fd < len(fds) and handle.value != fds[guest_fd]:
+        if guest_fd < len(fds) and handle != fds[guest_fd]:
             raise WasmEdgeError(
                 "initialize WASI", f"unexpected mapping for guest fd {guest_fd}"
             )
