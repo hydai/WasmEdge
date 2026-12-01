@@ -67,6 +67,15 @@ def _text(value: String) -> str:
     return ct.string_at(value.buf, value.length).decode("utf-8")
 
 
+def _raise_callback_error(error: BaseException):
+    """Restore Python's original chain when unwinding a native call failure."""
+    context = error.__context__
+    try:
+        raise error
+    finally:
+        BaseException.__setattr__(error, "__context__", context)
+
+
 @dataclass(frozen=True, slots=True)
 class ImportType:
     module: str
@@ -586,7 +595,7 @@ class Store(_NativeObject):
         finally:
             thread.errors = previous
             if errors:
-                raise errors[0] from None
+                _raise_callback_error(errors[0])
 
     def reset_statistics(self) -> None:
         """Clear accumulated counters and time while preserving the cost schedule."""
@@ -647,7 +656,7 @@ class Store(_NativeObject):
                     self._callback_exception = None
                     self._busy = False
                 if error is not None:
-                    raise error from None
+                    _raise_callback_error(error)
 
     @native_activity()
     def close(self) -> None:

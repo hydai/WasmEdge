@@ -484,6 +484,45 @@ class HostModuleTests(unittest.TestCase):
                 self.assertEqual(double(2), 42)
                 self.assertEqual(statuses, [(1, problem.code)])
 
+    def test_callback_native_unwind_preserves_python_exception_chains(self):
+        with Store() as store:
+            host = store.host_module("env")
+            cause = KeyError("original cause")
+
+            @host.function("add", **SIGNATURE, with_caller=True)
+            def add(caller, left, right):
+                if left:
+                    return caller.exports["double"](0)
+                if chain == "bare":
+                    raise problem
+                try:
+                    raise cause
+                except KeyError:
+                    if chain == "explicit":
+                        raise problem from cause
+                    if chain == "suppressed":
+                        raise problem from None
+                    raise problem
+
+            store.register(host)
+            double = store.instantiate(store.module_from_file(BINARY)).exports["double"]
+            for invoke in (double, lambda n: double.call_async(n).result(5)):
+                for chain in ("bare", "explicit", "implicit", "suppressed"):
+                    for problem in (HostError(23), ValueError("host failure")):
+                        with self.assertRaises(type(problem)) as caught:
+                            invoke(1)
+                        self.assertIs(caught.exception, problem)
+                        self.assertIs(
+                            problem.__context__, None if chain == "bare" else cause
+                        )
+                        self.assertIs(
+                            problem.__cause__, cause if chain == "explicit" else None
+                        )
+                        self.assertIs(
+                            problem.__suppress_context__,
+                            chain in ("explicit", "suppressed"),
+                        )
+
     def test_guest_combines_python_callback_and_wasi(self):
         with Store() as store:
             wasi = store.register_wasi()
