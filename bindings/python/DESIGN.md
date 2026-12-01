@@ -192,3 +192,34 @@ name affects future linking. Existing guests retain their providers. The
 store's normal operation guard covers attached guests and shared memory.
 Opening a VM without an external store keeps the scoped lifetime described
 in the embedding guide.
+
+### Replacement contract for the 2021 Python binding
+
+The comparison target is the public pybind11 module at PR #633 head
+`8cfc06538a970bd405b5e377c75b6ff19dffa082` and the operations supported by
+the released 0.18.1 C API. The acceptance criterion is observable embedding
+behavior through Python 3.11+ interfaces. The original Python spellings and
+native ownership handles are implementation details.
+
+* Let the caller select a VM for a registered function, including when the
+  VM has no active anonymous guest. Function signatures, exceptions, async
+  cancellation and return counts follow the existing Function interface.
+  Loading successive guests and changing the live cost table or budget must
+  preserve the executor's counters and the state of existing instances.
+* Allow two VMs to execute concurrently against one store. Each invocation
+  routes callbacks, errors, interrupts and metering through its own executor.
+  Closing or mutating a registry and borrowing a live Python memory view
+  require exclusive access.
+* Allow two independent stores to register the same native host module.
+  Each keeps its own import names. The provider, its resources and references
+  published into it must remain valid for existing consumers after
+  unregistering an alias or closing the store that created the provider.
+* Check legacy operations by family against the installed wheel, including
+  status inspection, config, reflection, execution, host imports, values,
+  WASI and compilation. Exercise register/run from files, buffers and ASTs,
+  both with and without an active guest. Compare actual output, state and
+  error propagation in addition to checking the exported Python names.
+
+The historical integer function index migrates to a nullable function
+instance reference, as required by the 0.18.1 value API. The comparison
+covers the shipped host modules of that release.
