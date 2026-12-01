@@ -152,6 +152,14 @@ Python invocation that initiated execution receives the original exception
 with its traceback. This also applies to nested calls and async workers.
 Ordinary Python exceptions retain their existing propagation behavior.
 
+A callback can also request the runtime's normal early termination with
+`raise HostTermination()`. A typed invocation then ends with
+`WasmTerminationError` at the Python boundary because it has no return
+values. For a failure defined by the runtime, `HostError.from_wasm(code)`
+selects the native WASM category. The code must identify a failure in
+0.18.1. Both categories preserve their numeric identity through native
+execution.
+
 ### Reusing a parsed module
 
 The parsed `Module` owns the native AST and the resources needed for
@@ -168,3 +176,19 @@ set and a compatible loading mode. Eager JIT can use an interpreter-parsed
 module. The first validation writes instruction metadata, so concurrent
 access is synchronized during that step. Independent stores can execute
 the validated module concurrently.
+
+### Sharing an existing Store between VMs
+
+`open_module(source, store=shared, config=...)` attaches a new native VM
+to the caller's store. Its active guest has its own executor, configuration
+and statistics and links to the store's registered instances. By default
+the VM inherits the store's configuration. Each VM can use a different
+execution mode or resource budget. Calls from a host callback use the
+executor of its active calling frame.
+
+The store retains attached VMs and the references their guests publish,
+including after a start function traps. Registering or removing an import
+name affects future linking. Existing guests retain their providers. The
+store's normal operation guard covers attached guests and shared memory.
+Opening a VM without an external store keeps the scoped lifetime described
+in the embedding guide.
