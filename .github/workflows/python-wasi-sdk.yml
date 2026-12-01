@@ -1,0 +1,103 @@
+name: Python WASI SDK
+
+on:
+  pull_request:
+    paths:
+      - 'bindings/python/**'
+      - '.github/workflows/python-wasi-sdk.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'bindings/python/**'
+      - '.github/workflows/python-wasi-sdk.yml'
+  workflow_dispatch:
+    inputs:
+      accelerator:
+        description: Additional hardware acceptance test
+        type: choice
+        default: none
+        options: [none, metal, cuda]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}-${{ inputs.accelerator }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        python: ['3.11', '3.15']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build the platform wheel from the source distribution
+        run: |
+          python -m pip install build
+          python -m build --sdist --outdir "$RUNNER_TEMP/sdists" ./bindings/python
+          python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheels" "$RUNNER_TEMP"/sdists/*.tar.gz
+          python -m pip install --no-index --only-binary=:all: --find-links "$RUNNER_TEMP/wheels" wasmedge-wasi
+      - name: Exercise the installed embedding API, WASI runner and GGUF inference
+        env:
+          GGML_METAL_DEVICES: '0'
+        run: |
+          python -I -m unittest discover -s bindings/python/tests
+          python -I bindings/python/tests/acceptance.py --download --fixtures "$RUNNER_TEMP/gguf" --accelerator cpu
+          python -I bindings/python/tests/alias_isolation.py --fixtures "$RUNNER_TEMP/gguf"
+      - name: Check the aarch64 wheel on glibc 2.31
+        if: matrix.os == 'ubuntu-24.04-arm' && matrix.python == '3.15'
+        env:
+          PYTHON_IMAGE: python:3.11-slim-bullseye@sha256:9e25f400253a5fa3191813d6a67eb801ca1e6f012b3bd2588fa6920b59e3eba6
+        run: |
+          docker run --rm --network none \
+            -v "$RUNNER_TEMP/wheels:/wheels:ro" \
+            -v "$RUNNER_TEMP/gguf:/gguf:ro" \
+            -v "$GITHUB_WORKSPACE/bindings/python/tests:/tests:ro" \
+            "$PYTHON_IMAGE" sh -ec '
+              python -m pip install --no-index --only-binary=:all: --find-links /wheels wasmedge-wasi
+              python -I -B -m unittest discover -s /tests
+              python -I -B /tests/acceptance.py --fixtures /gguf --accelerator cpu
+            '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.python == '3.15'
+        with:
+          name: wasmedge-wasi-${{ matrix.os }}
+          path: ${{ runner.temp }}/wheels/*.whl
+          if-no-files-found: error
+
+  accelerator:
+    if: github.event_name == 'workflow_dispatch' && inputs.accelerator != 'none'
+    runs-on: ${{ vars[format('WASMEDGE_PYTHON_{0}_RUNNER', inputs.accelerator)] }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+      - name: Build wheels for the selected hardware
+        run: python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheels" ./bindings/python
+      - name: Build CUDA plugin wheel
+        if: inputs.accelerator == 'cuda'
+        run: python -m pip wheel --no-deps -w "$RUNNER_TEMP/wheels" ./bindings/python/cuda
+      - name: Test inference with GPU offload
+        env:
+          ACCELERATOR: ${{ inputs.accelerator }}
+        run: |
+          python -m venv "$RUNNER_TEMP/wasmedge-python-venv"
+          py="$RUNNER_TEMP/wasmedge-python-venv/bin/python"
+          "$py" -m pip install --only-binary=:all: "$RUNNER_TEMP"/wheels/*.whl
+          "$py" -I bindings/python/tests/acceptance.py --download --fixtures "$RUNNER_TEMP/gguf" --accelerator "$ACCELERATOR"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasmedge-wasi-${{ inputs.accelerator }}
+          path: ${{ runner.temp }}/wheels/*.whl
+          if-no-files-found: error
