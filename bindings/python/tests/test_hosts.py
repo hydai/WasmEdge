@@ -9,10 +9,12 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import patch
 
 from wasmedge import (
     Config,
     GlobalType,
+    HostError,
     Limits,
     MemoryType,
     Proposal,
@@ -400,6 +402,87 @@ class HostModuleTests(unittest.TestCase):
                     invoke(1)
                 self.assertIs(caught.exception, problem)
                 self.assertEqual(invoke(2), 10)
+
+    def test_host_error_code_range(self):
+        error = HostError(0, "bad input")
+        self.assertEqual(
+            (error.category, error.code, error.message), (1, 0, "bad input")
+        )
+        for value, exc_type in (
+            (-1, OverflowError),
+            (1 << 24, OverflowError),
+            (1.5, TypeError),
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(exc_type):
+                    HostError(value)
+                with self.assertRaises(exc_type):
+                    error.code = value
+                self.assertEqual(error.code, 0)
+
+    def test_host_error_reaches_native_executor_and_python_caller(self):
+        with Store() as store:
+            host = store.host_module("env")
+
+            @host.function("add", **SIGNATURE, with_caller=True)
+            def add(caller, left, right):
+                if left == 2:
+                    with self.assertRaises(HostError) as caught:
+                        caller.exports["double"](0)
+                    self.assertIs(caught.exception, problem)
+                    return 42
+                if left == 1:
+                    return caller.exports["double"](0)
+                raise problem
+
+            store.register(host)
+            module = store.module_from_file(BINARY)
+            double = store.instantiate(module).exports["double"]
+            runtime = store._runtime
+            check = runtime.check
+            statuses = []
+
+            def observe(operation, status):
+                if not runtime.result_ok(status):
+                    statuses.append((runtime.category(status), runtime.code(status)))
+                check(operation, status)
+
+            with patch.object(runtime, "check", observe):
+                for problem in (
+                    HostError(0),
+                    HostError(1),
+                    HostError(7),
+                    HostError(0xFFFFFF),
+                    LookupError("ordinary"),
+                ):
+                    code = problem.code if isinstance(problem, HostError) else 1
+                    for invoke in (
+                        lambda: double(1),
+                        lambda: double.call_async(1).result(5),
+                        lambda: store.run_async(module, "double", 1).result(5),
+                    ):
+                        with self.subTest(code=code):
+                            statuses.clear()
+                            try:
+                                invoke()
+                            except Exception as exc:
+                                self.assertIs(exc, problem)
+                                self.assertIn(
+                                    "add",
+                                    [
+                                        entry.name
+                                        for entry in traceback.extract_tb(
+                                            exc.__traceback__
+                                        )
+                                    ],
+                                )
+                            else:
+                                self.fail("the host callback should fail")
+                            self.assertEqual(statuses, [(1, code), (1, code)])
+                problem = HostError(0x123456)
+                statuses.clear()
+                self.assertEqual(double(2), 42)
+                self.assertEqual(statuses, [(1, problem.code)])
 
     def test_guest_combines_python_callback_and_wasi(self):
         with Store() as store:

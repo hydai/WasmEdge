@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import cache
 
-from ._capi import Result, WasmEdgeError
+from ._capi import HostError, Result, WasmEdgeError, _USER_ERROR_CATEGORY
 
 
 class ValType(Enum):
@@ -85,7 +85,7 @@ class _Slot(ct.Structure):
 _Slots = ct.POINTER(_Slot)
 _Kinds = ct.POINTER(ct.c_uint8)
 _Callback = ct.CFUNCTYPE(
-    None, ct.c_void_p, _Slots, ct.c_uint32, _Slots, ct.c_uint32, ct.POINTER(ct.c_uint8)
+    None, ct.c_void_p, _Slots, ct.c_uint32, _Slots, ct.c_uint32, ct.POINTER(Result)
 )
 
 
@@ -205,7 +205,7 @@ class Bridge:
         )
         self._host = declare(
             adapter,
-            "wepy_host_function",
+            "wepy_host_function_with_result",
             ptr,
             _Kinds,
             u32,
@@ -296,7 +296,7 @@ class Bridge:
     def host_function(self, store, signature, dispatch, cost):
         _check_signature(signature)
 
-        def callback(frame, params, param_len, outputs, output_len, success):
+        def callback(frame, params, param_len, outputs, output_len, status):
             try:
                 with store._callback_scope(frame):
                     if param_len != len(signature.params) or output_len != len(
@@ -329,9 +329,11 @@ class Bridge:
                     ]
                     for i, slot in enumerate(encoded):
                         outputs[i] = slot
-                success[0] = 1
+                status[0] = Result(0)
             except BaseException as exc:
                 store._save_exception(exc)
+                if isinstance(exc, HostError):
+                    status[0] = self.runtime.result_gen(_USER_ERROR_CATEGORY, exc.code)
 
         keepalive = ct.pointer(_Callback(callback))
         params = (ct.c_uint8 * len(signature.params))(

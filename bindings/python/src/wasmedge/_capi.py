@@ -17,6 +17,7 @@ from threading import Lock
 WASI_HOST_REGISTRATION = 0
 TERMINATED = 1
 _INTERRUPTED = 0x07
+_USER_ERROR_CATEGORY = 1
 
 
 class WasmEdgeError(RuntimeError):
@@ -46,6 +47,23 @@ def unsigned(value, bits: int) -> int:
     if not 0 <= number < 1 << bits:
         raise OverflowError(f"{number} is outside the unsigned {bits}-bit range")
     return number
+
+
+class HostError(WasmEdgeError):
+    """Raise from a host function to return a 24-bit user error to WasmEdge."""
+
+    def __init__(self, code: int, message: str = "host function failed") -> None:
+        super().__init__(
+            "host callback", message, category=_USER_ERROR_CATEGORY, code=code
+        )
+
+    @property
+    def code(self) -> int:
+        return self._user_code
+
+    @code.setter
+    def code(self, value: int) -> None:
+        self._user_code = unsigned(value, 24)
 
 
 class String(ct.Structure):
@@ -110,6 +128,7 @@ class Runtime:
         self.results = declare("FunctionTypeGetReturnsLength", u32, ptr)
         self.execute = declare("VMExecute", Result, ptr, String, ptr, u32, ptr, u32)
         self.result_ok = declare("ResultOK", ct.c_bool, Result)
+        self.result_gen = declare("ResultGen", Result, ct.c_int, u32)
         self.category = declare("ResultGetCategory", ct.c_int, Result)
         self.code = declare("ResultGetCode", u32, Result)
         self.describe = declare("ResultGetMessage", string, Result)

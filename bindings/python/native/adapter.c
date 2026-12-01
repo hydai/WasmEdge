@@ -37,7 +37,7 @@ typedef struct {
 typedef void (*PythonCallback)(const WasmEdge_CallingFrameContext *Frame,
                                const ValueSlot *Params, uint32_t ParamLen,
                                ValueSlot *Returns, uint32_t ReturnLen,
-                               uint8_t *Success);
+                               WasmEdge_Result *Status);
 
 const char *wepy_opcode_name(uint32_t Index) {
   static const char *const Names[] = {
@@ -240,25 +240,26 @@ static WasmEdge_Result hostCall(void *Binding, void *Data,
       return WasmEdge_Result_Fail;
     }
   }
-  uint8_t Success = 0;
-  (*(PythonCallback *)Data)(Frame, Slots, ParamLen, Out, ReturnLen, &Success);
-  if (Success) {
+  const WasmEdge_Result Error =
+      WasmEdge_ResultGen(WasmEdge_ErrCategory_UserLevelError, 1);
+  WasmEdge_Result Status = Error;
+  (*(PythonCallback *)Data)(Frame, Slots, ParamLen, Out, ReturnLen, &Status);
+  if (Status.Code == WasmEdge_Result_Success.Code) {
     for (uint32_t I = 0; I < ReturnLen; ++I) {
       if (!encodeValue(Results + I, Out + I)) {
-        Success = 0;
+        Status = Error;
         break;
       }
     }
   }
   free(Slots);
-  return Success ? WasmEdge_Result_Success
-                 : WasmEdge_ResultGen(WasmEdge_ErrCategory_UserLevelError, 1);
+  return Status;
 }
 
 WasmEdge_FunctionInstanceContext *
-wepy_host_function(const uint8_t *ParamKinds, uint32_t ParamLen,
-                   const uint8_t *ReturnKinds, uint32_t ReturnLen,
-                   PythonCallback *Callback, uint64_t Cost) {
+wepy_host_function_with_result(const uint8_t *ParamKinds, uint32_t ParamLen,
+                               const uint8_t *ReturnKinds, uint32_t ReturnLen,
+                               PythonCallback *Callback, uint64_t Cost) {
   size_t Length = (size_t)ParamLen + ReturnLen;
   WasmEdge_ValType *Types = calloc(Length ? Length : 1, sizeof(*Types));
   if (!Types) {
