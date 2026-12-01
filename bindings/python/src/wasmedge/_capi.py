@@ -12,11 +12,13 @@ from contextlib import ExitStack, contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 from threading import Lock
+from typing import Self
 
 
 WASI_HOST_REGISTRATION = 0
 TERMINATED = 1
 _INTERRUPTED = 0x07
+_PENDING_EXCEPTION = 0x041A
 _USER_ERROR_CATEGORY = 1
 
 
@@ -49,21 +51,40 @@ def unsigned(value, bits: int) -> int:
     return number
 
 
+class HostTermination(Exception):
+    """Raise from a host function to terminate the current guest execution normally."""
+
+
 class HostError(WasmEdgeError):
-    """Raise from a host function to return a 24-bit user error to WasmEdge."""
+    """Raise from a host function to report an error to the native caller."""
 
     def __init__(self, code: int, message: str = "host function failed") -> None:
-        super().__init__(
-            "host callback", message, category=_USER_ERROR_CATEGORY, code=code
-        )
+        self._initialize(code, message, _USER_ERROR_CATEGORY)
+
+    def _initialize(self, code: int, message: str, category: int) -> None:
+        self._native_category = category
+        super().__init__("host callback", message, category=category, code=code)
+
+    @classmethod
+    def from_wasm(cls, code: int, message: str = "host function failed") -> Self:
+        """Report a failure code defined by the bundled WasmEdge runtime."""
+        error = cls.__new__(cls)
+        error._initialize(code, message, 0)
+        return error
 
     @property
     def code(self) -> int:
-        return self._user_code
+        return self._error_code
 
     @code.setter
     def code(self, value: int) -> None:
-        self._user_code = unsigned(value, 24)
+        code = unsigned(value, 24)
+        if self._native_category == 0 and (
+            code in (0, TERMINATED, _PENDING_EXCEPTION)
+            or not get_runtime().describe(Result(code))
+        ):
+            raise ValueError(f"{code:#x} cannot be reported as a WasmEdge host failure")
+        self._error_code = code
 
 
 class String(ct.Structure):

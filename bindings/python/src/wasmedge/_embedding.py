@@ -714,7 +714,8 @@ class Store(_NativeObject):
         try:
             yield executor
         except _ExecutionInterrupted as interrupted:
-            thread.interruption = interrupted
+            if not errors:
+                thread.interruption = interrupted
             raise
         finally:
             thread.errors = previous

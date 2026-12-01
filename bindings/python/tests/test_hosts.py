@@ -8,6 +8,7 @@ import unittest
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest.mock import patch
 
@@ -15,9 +16,11 @@ from wasmedge import (
     Config,
     GlobalType,
     HostError,
+    HostTermination,
     Limits,
     MemoryType,
     Proposal,
+    RunMode,
     Store,
     StoreBusyError,
     StoreClosedError,
@@ -25,6 +28,9 @@ from wasmedge import (
     ValType,
     WasmEdgeError,
     WasmTerminationError,
+    compile_file,
+    compiler_available,
+    open_module,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -452,15 +458,18 @@ class HostModuleTests(unittest.TestCase):
                     HostError(1),
                     HostError(7),
                     HostError(0xFFFFFF),
+                    HostError.from_wasm(0x040A, "guest is unreachable"),
+                    HostError.from_wasm(7),
                     LookupError("ordinary"),
                 ):
                     code = problem.code if isinstance(problem, HostError) else 1
+                    category = problem.category if isinstance(problem, HostError) else 1
                     for invoke in (
                         lambda: double(1),
                         lambda: double.call_async(1).result(5),
                         lambda: store.run_async(module, "double", 1).result(5),
                     ):
-                        with self.subTest(code=code):
+                        with self.subTest(category=category, code=code):
                             statuses.clear()
                             try:
                                 invoke()
@@ -477,11 +486,109 @@ class HostModuleTests(unittest.TestCase):
                                 )
                             else:
                                 self.fail("the host callback should fail")
-                            self.assertEqual(statuses, [(1, code), (1, code)])
-                problem = HostError(0x123456)
-                statuses.clear()
-                self.assertEqual(double(2), 42)
-                self.assertEqual(statuses, [(1, problem.code)])
+                            self.assertEqual(statuses, [(category, code)] * 2)
+                for problem in (HostError(0x123456), HostError.from_wasm(7)):
+                    statuses.clear()
+                    self.assertEqual(double(2), 42)
+                    self.assertEqual(statuses, [(problem.category, problem.code)])
+
+    def test_wasm_host_errors_require_reportable_native_codes(self):
+        error = HostError.from_wasm(0x040A, "unreachable")
+        self.assertEqual(
+            (error.category, error.code, error.message), (0, 0x040A, "unreachable")
+        )
+        for invalid in (0, 1, 0x41A, 0xF0, 0xFFFFFF):
+            with self.subTest(code=invalid):
+                with self.assertRaises(ValueError):
+                    HostError.from_wasm(invalid)
+                with self.assertRaises(ValueError):
+                    error.code = invalid
+                self.assertEqual(error.code, 0x040A)
+        for invalid, exc_type in (
+            (1 << 24, OverflowError), (-1, OverflowError), (3.0, TypeError)
+        ):
+            with self.assertRaises(exc_type):
+                HostError.from_wasm(invalid)
+
+    def test_host_can_terminate_guest_and_start_section(self):
+        with Store() as store:
+            host = store.host_module("env")
+
+            @host.function("add", **SIGNATURE, with_caller=True)
+            def add(caller, left, right):
+                if left == 3:
+                    return left + right
+                if left == 2:
+                    with self.assertRaises(WasmTerminationError):
+                        caller.exports["double"](0)
+                    return 42
+                if left == 1 and right == 1:
+                    return caller.exports["double"](0)
+                raise HostTermination()
+
+            store.register(host)
+            module = store.module_from_file(BINARY)
+            double = store.instantiate(module).exports["double"]
+            for invoke in (
+                double,
+                lambda n: double.call_async(n).result(5),
+                lambda n: store.run_async(module, "double", n).result(5),
+            ):
+                for n in (0, 1):
+                    with self.assertRaises(WasmTerminationError) as caught:
+                        invoke(n)
+                    self.assertEqual(
+                        (caught.exception.category, caught.exception.code), (0, 1)
+                    )
+                self.assertEqual(invoke(2), 42)
+                self.assertEqual(invoke(3), 6)
+            with self.assertRaises(WasmTerminationError):
+                host.exports["add"](0, 0)
+            module = store.module_from_file(FIXTURES / "host-start.wasm")
+            with self.assertRaises(WasmTerminationError) as start:
+                store.instantiate(module, name="stopped")
+            self.assertEqual(start.exception.operation, "instantiate")
+            self.assertEqual((start.exception.category, start.exception.code), (0, 1))
+            self.assertNotIn("stopped", store.modules)
+
+    def test_vm_callbacks_stop_guest_before_the_next_instruction(self):
+        guest = FIXTURES / "async.wasm"
+        visits = []
+        fault = HostError.from_wasm(0x040A)
+
+        def imports(store):
+            host = store.host_module("env")
+
+            @host.function("gate", params=(ValType.I32,), results=(ValType.I32,))
+            def gate(value):
+                visits.append(value)
+                if value == 1:
+                    raise HostTermination()
+                if value == 2:
+                    raise fault
+                return value
+
+            store.register(host)
+
+        with TemporaryDirectory() as directory:
+            targets = [(RunMode.INTERPRETER, guest)]
+            if compiler_available():
+                artifact = compile_file(guest, Path(directory) / "compiled.wasm")
+                targets.extend([(RunMode.JIT, guest), (RunMode.AOT, artifact)])
+            for mode, source in targets:
+                with self.subTest(mode=mode), open_module(
+                    source, config=Config(run_mode=mode), configure_imports=imports
+                ) as instance:
+                    twice = instance.exports["twice"]
+                    for invoke in (twice, lambda n: twice.call_async(n).result(5)):
+                        visits.clear()
+                        with self.assertRaises(WasmTerminationError):
+                            invoke(1)
+                        with self.assertRaises(HostError) as caught:
+                            invoke(2)
+                        self.assertIs(caught.exception, fault)
+                        self.assertEqual(invoke(0), 3)
+                        self.assertEqual(visits, [1, 2, 0, 3])
 
     def test_callback_native_unwind_preserves_python_exception_chains(self):
         with Store() as store:

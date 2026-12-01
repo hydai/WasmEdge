@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import cache
 
-from ._capi import HostError, Result, WasmEdgeError, _USER_ERROR_CATEGORY
+from ._capi import TERMINATED, HostError, HostTermination, Result, WasmEdgeError
 
 
 class ValType(Enum):
@@ -277,13 +277,13 @@ class Bridge:
         return self.decode_results(store, status, outputs)
 
     def decode_results(self, store, status, outputs):
-        if status.code == 1:
+        if status.code == TERMINATED:
             from ._embedding import WasmTerminationError
 
             raise WasmTerminationError(
                 "invoke",
                 "guest terminated",
-                code=1,
+                code=TERMINATED,
                 category=self.runtime.category(status),
             )
         self.runtime.check("invoke", status)
@@ -294,6 +294,8 @@ class Bridge:
         return tuple(_decode(store, slot) for slot in outputs)
 
     def host_function(self, store, signature, dispatch, cost):
+        from ._embedding import WasmTerminationError
+
         _check_signature(signature)
 
         def callback(frame, params, param_len, outputs, output_len, status):
@@ -330,10 +332,12 @@ class Bridge:
                     for i, slot in enumerate(encoded):
                         outputs[i] = slot
                 status[0] = Result(0)
+            except (HostTermination, WasmTerminationError):
+                status[0] = Result(TERMINATED)
             except BaseException as exc:
                 store._save_exception(exc)
                 if isinstance(exc, HostError):
-                    status[0] = self.runtime.result_gen(_USER_ERROR_CATEGORY, exc.code)
+                    status[0] = self.runtime.result_gen(exc._native_category, exc.code)
 
         keepalive = ct.pointer(_Callback(callback))
         params = (ct.c_uint8 * len(signature.params))(

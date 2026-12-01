@@ -5,7 +5,7 @@
 
 from ._async import AsyncCall
 from ._bridge import ExternRef, FuncType, ValType
-from ._capi import HostError, WasmEdgeError
+from ._capi import HostError, HostTermination, WasmEdgeError
 from ._compiler import compile_bytes, compile_file, compiler_available, open_module
 from ._config import (
     Config,
@@ -60,6 +60,7 @@ __all__ = [
     "GlobalType",
     "HostError",
     "HostModule",
+    "HostTermination",
     "ImportType",
     "Instance",
     "Limits",
