@@ -310,6 +310,13 @@ private:
       bool IsNativeEntry = false,
       const Runtime::Instance::ModuleInstance *CallerModInst = nullptr);
 
+  /// Runs the host function Func with its cost check, hooks, and statistics.
+  /// Cleans Args in place. Rets must have one entry for each result.
+  Expect<void>
+  callHostFunction(const Runtime::Instance::FunctionInstance &Func,
+                   const Runtime::Instance::ModuleInstance *ModInst,
+                   Span<ValVariant> Args, Span<ValVariant> Rets);
+
   /// Live module instances whose compiled code may be on the native stack at
   /// fault time: the current frame-stack modules plus every instance in a store
   /// reachable through their linked-module back-links. Rebuilt on each fault.
