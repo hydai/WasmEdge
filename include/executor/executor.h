@@ -45,6 +45,8 @@
 namespace WasmEdge {
 namespace Executor {
 
+struct RegProgram;
+
 namespace {
 
 // Template return type aliasing
@@ -240,6 +242,13 @@ private:
   Expect<void> execute(Runtime::StackManager &StackMgr,
                        const AST::InstrView::iterator Start,
                        const AST::InstrView::iterator End);
+
+  class RegCompiler;
+
+  /// Translates a wasm function to register IR. Returns null if the compiler
+  /// does not support the function.
+  static std::shared_ptr<RegProgram>
+  compileRegProgram(const Runtime::Instance::FunctionInstance &Func) noexcept;
 
   /// \name Functions for instantiation.
   /// @{

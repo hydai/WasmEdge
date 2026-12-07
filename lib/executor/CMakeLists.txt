@@ -39,6 +39,7 @@ wasmedge_add_library(wasmedgeExecutor
   engine/memoryInstr.cpp
   engine/variableInstr.cpp
   engine/refInstr.cpp
+  engine/reg_compiler.cpp
   engine/engine.cpp
   helper.cpp
   executor.cpp
