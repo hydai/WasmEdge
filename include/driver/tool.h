@@ -75,6 +75,8 @@ struct DriverToolOptions : public DriverProposalOptions,
                                     "Default is interpreter."sv),
                     PO::MetaVar("MODE"sv), PO::DefaultValue(std::string())),
         ConfAFUNIX(PO::Description("Enable UNIX domain sockets"sv)),
+        ConfRegInterpreter(PO::Description(
+            "Enable the register interpreter for wasm functions"sv)),
         TimeLim(
             PO::Description(
                 "Limitation of maximum time(in milliseconds) for execution, "
@@ -123,6 +125,7 @@ struct DriverToolOptions : public DriverProposalOptions,
   PO::Option<PO::Toggle> ConfForceInterpreter;
   PO::Option<std::string> ConfRunMode;
   PO::Option<PO::Toggle> ConfAFUNIX;
+  PO::Option<PO::Toggle> ConfRegInterpreter;
   PO::Option<uint64_t> TimeLim;
   PO::List<uint64_t> GasLim;
   PO::List<uint64_t> MemLim;
@@ -179,6 +182,7 @@ public:
         .add_option("force-interpreter"sv, ConfForceInterpreter)
         .add_option("run-mode"sv, ConfRunMode)
         .add_option("allow-af-unix"sv, ConfAFUNIX)
+        .add_option("enable-register-interpreter"sv, ConfRegInterpreter)
         .add_option("time-limit"sv, TimeLim)
         .add_option("gas-limit"sv, GasLim)
         .add_option("stack-size-limit"sv, StackLim)

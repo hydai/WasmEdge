@@ -918,6 +918,14 @@ TEST(APICoreTest, Configure) {
   EXPECT_EQ(WasmEdge_ConfigureGetRunMode(Conf), WasmEdge_RunMode_Interpreter);
   // Reset to a deterministic mode for the rest of the test.
   WasmEdge_ConfigureSetRunMode(Conf, WasmEdge_RunMode_Interpreter);
+  // Tests for the register interpreter.
+  EXPECT_EQ(WasmEdge_ConfigureIsRegisterInterpreter(Conf), false);
+  WasmEdge_ConfigureSetRegisterInterpreter(ConfNull, true);
+  WasmEdge_ConfigureSetRegisterInterpreter(Conf, true);
+  EXPECT_NE(WasmEdge_ConfigureIsRegisterInterpreter(ConfNull), true);
+  EXPECT_EQ(WasmEdge_ConfigureIsRegisterInterpreter(Conf), true);
+  WasmEdge_ConfigureSetRegisterInterpreter(Conf, false);
+  EXPECT_EQ(WasmEdge_ConfigureIsRegisterInterpreter(Conf), false);
   // Tests for AOT compiler configurations.
   WasmEdge_ConfigureCompilerSetOptimizationLevel(
       ConfNull, WasmEdge_CompilerOptimizationLevel_Os);

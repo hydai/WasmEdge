@@ -1164,6 +1164,22 @@ WasmEdge_ConfigureIsAllowAFUNIX(const WasmEdge_ConfigureContext *Cxt) noexcept {
   return false;
 }
 
+WASMEDGE_CAPI_EXPORT void
+WasmEdge_ConfigureSetRegisterInterpreter(WasmEdge_ConfigureContext *Cxt,
+                                         const bool IsEnabled) noexcept {
+  if (Cxt) {
+    Cxt->Conf.getRuntimeConfigure().setRegisterInterpreter(IsEnabled);
+  }
+}
+
+WASMEDGE_CAPI_EXPORT bool WasmEdge_ConfigureIsRegisterInterpreter(
+    const WasmEdge_ConfigureContext *Cxt) noexcept {
+  if (Cxt) {
+    return Cxt->Conf.getRuntimeConfigure().isRegisterInterpreter();
+  }
+  return false;
+}
+
 WASMEDGE_CAPI_EXPORT bool WasmEdge_ConfigureIsForceInterpreter(
     const WasmEdge_ConfigureContext *Cxt) noexcept {
   if (Cxt) {
