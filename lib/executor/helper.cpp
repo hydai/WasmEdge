@@ -97,7 +97,8 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
   // RetIt: the return position when the entered function returns.
 
   // Check whether interruption occurred.
-  if (unlikely(StopToken.exchange(0, std::memory_order_relaxed))) {
+  if (unlikely(StopToken.load(std::memory_order_relaxed) != 0 &&
+               StopToken.exchange(0, std::memory_order_relaxed) != 0)) {
     spdlog::error(ErrCode::Value::Interrupted);
     return Unexpect(ErrCode::Value::Interrupted);
   }
@@ -402,7 +403,8 @@ Executor::branchToLabel(Runtime::StackManager &StackMgr,
                         const AST::Instruction::JumpDescriptor &JumpDesc,
                         AST::InstrView::iterator &PC) noexcept {
   // Check the stop token.
-  if (unlikely(StopToken.exchange(0, std::memory_order_relaxed))) {
+  if (unlikely(StopToken.load(std::memory_order_relaxed) != 0 &&
+               StopToken.exchange(0, std::memory_order_relaxed) != 0)) {
     spdlog::error(ErrCode::Value::Interrupted);
     return Unexpect(ErrCode::Value::Interrupted);
   }
