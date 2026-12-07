@@ -243,12 +243,34 @@ private:
                        const AST::InstrView::iterator Start,
                        const AST::InstrView::iterator End);
 
+  /// Returns true if the configuration lets the register interpreter run.
+  bool canUseRegFastPath() const noexcept;
+
+  /// Runs a register program. OutRets must have one entry for each result.
+  Expect<void> runRegFunction(const RegProgram &Prog,
+                              Span<const ValVariant> Params,
+                              Span<ValVariant> OutRets);
+
+  /// Calls a function that the register engine does not run. The results
+  /// replace the arguments. SubStackPtr can be null only for a host function.
+  Expect<void>
+  callExternalFromReg(const Runtime::Instance::FunctionInstance &Callee,
+                      const Runtime::Instance::ModuleInstance *CallerMod,
+                      ValVariant *ArgsAndRets,
+                      Runtime::StackManager *SubStackPtr);
+
   class RegCompiler;
+  class RegEngine;
 
   /// Translates a wasm function to register IR. Returns null if the compiler
   /// does not support the function.
   static std::shared_ptr<RegProgram>
   compileRegProgram(const Runtime::Instance::FunctionInstance &Func) noexcept;
+
+  /// Returns the register program of the function and compiles it at the first
+  /// call. Returns null if the function must run in the AST interpreter.
+  static const RegProgram *getOrCompileRegProgram(
+      const Runtime::Instance::FunctionInstance &Func) noexcept;
 
   /// \name Functions for instantiation.
   /// @{
