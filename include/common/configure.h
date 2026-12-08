@@ -128,7 +128,9 @@ public:
         Mode(RHS.Mode.load(std::memory_order_relaxed)),
         EnableCoredump(RHS.EnableCoredump.load(std::memory_order_relaxed)),
         CoredumpWasmgdb(RHS.CoredumpWasmgdb.load(std::memory_order_relaxed)),
-        AllowAFUNIX(RHS.AllowAFUNIX.load(std::memory_order_relaxed)) {}
+        AllowAFUNIX(RHS.AllowAFUNIX.load(std::memory_order_relaxed)),
+        RegisterInterpreter(
+            RHS.RegisterInterpreter.load(std::memory_order_relaxed)) {}
 
   void setMaxMemoryPage(const uint64_t Page) noexcept {
     MaxMemPage.store(Page, std::memory_order_relaxed);
@@ -186,6 +188,14 @@ public:
     return AllowAFUNIX.load(std::memory_order_relaxed);
   }
 
+  void setRegisterInterpreter(bool IsEnabled) noexcept {
+    RegisterInterpreter.store(IsEnabled, std::memory_order_relaxed);
+  }
+
+  bool isRegisterInterpreter() const noexcept {
+    return RegisterInterpreter.load(std::memory_order_relaxed);
+  }
+
 private:
   std::atomic<uint64_t> MaxMemPage = 65536;
   std::atomic<uint64_t> MaxTableSize = 10000000;
@@ -196,6 +206,8 @@ private:
   std::atomic<bool> EnableCoredump = false;
   std::atomic<bool> CoredumpWasmgdb = false;
   std::atomic<bool> AllowAFUNIX = false;
+  // Runs supported wasm functions in the register interpreter.
+  std::atomic<bool> RegisterInterpreter = false;
 };
 
 class StatisticsConfigure {

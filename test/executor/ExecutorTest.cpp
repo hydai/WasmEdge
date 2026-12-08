@@ -173,6 +173,13 @@ TEST_P(CoreTest, TestSuites) {
   T.run(Proposal, UnitName);
 }
 
+TEST_P(CoreTest, TestSuitesRegisterInterpreter) {
+  auto [Proposal, Config, UnitName] = T.resolve(GetParam());
+  Config.getRuntimeConfigure().setRegisterInterpreter(true);
+  setVMCallbacks(T, Config);
+  T.run(Proposal, UnitName);
+}
+
 // Initiate test suite.
 INSTANTIATE_TEST_SUITE_P(
     TestUnit, CoreTest,

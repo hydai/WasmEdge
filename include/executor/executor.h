@@ -45,6 +45,8 @@
 namespace WasmEdge {
 namespace Executor {
 
+struct RegProgram;
+
 namespace {
 
 // Template return type aliasing
@@ -241,6 +243,35 @@ private:
                        const AST::InstrView::iterator Start,
                        const AST::InstrView::iterator End);
 
+  /// Returns true if the configuration lets the register interpreter run.
+  bool canUseRegFastPath() const noexcept;
+
+  /// Runs a register program. OutRets must have one entry for each result.
+  Expect<void> runRegFunction(const RegProgram &Prog,
+                              Span<const ValVariant> Params,
+                              Span<ValVariant> OutRets);
+
+  /// Calls a function that the register engine does not run. The results
+  /// replace the arguments. SubStackPtr can be null only for a host function.
+  Expect<void>
+  callExternalFromReg(const Runtime::Instance::FunctionInstance &Callee,
+                      const Runtime::Instance::ModuleInstance *CallerMod,
+                      ValVariant *ArgsAndRets,
+                      Runtime::StackManager *SubStackPtr);
+
+  class RegCompiler;
+  class RegEngine;
+
+  /// Translates a wasm function to register IR. Returns null if the compiler
+  /// does not support the function.
+  static std::shared_ptr<RegProgram>
+  compileRegProgram(const Runtime::Instance::FunctionInstance &Func) noexcept;
+
+  /// Returns the register program of the function and compiles it at the first
+  /// call. Returns null if the function must run in the AST interpreter.
+  static const RegProgram *getOrCompileRegProgram(
+      const Runtime::Instance::FunctionInstance &Func) noexcept;
+
   /// \name Functions for instantiation.
   /// @{
   /// Instantiation of Module Instance.
@@ -309,6 +340,13 @@ private:
       const AST::InstrView::iterator RetIt, bool IsTailCall = false,
       bool IsNativeEntry = false,
       const Runtime::Instance::ModuleInstance *CallerModInst = nullptr);
+
+  /// Runs the host function Func with its cost check, hooks, and statistics.
+  /// Cleans Args in place. Rets must have one entry for each result.
+  Expect<void>
+  callHostFunction(const Runtime::Instance::FunctionInstance &Func,
+                   const Runtime::Instance::ModuleInstance *ModInst,
+                   Span<ValVariant> Args, Span<ValVariant> Rets);
 
   /// Live module instances whose compiled code may be on the native stack at
   /// fault time: the current frame-stack modules plus every instance in a store

@@ -304,6 +304,31 @@ WASMEDGE_CAPI_EXPORT extern void WasmEdge_ConfigureSetAllowAFUNIX(
 WASMEDGE_CAPI_EXPORT extern bool WasmEdge_ConfigureIsAllowAFUNIX(
     const WasmEdge_ConfigureContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
 
+/// Set the option of running supported wasm functions in the register
+/// interpreter.
+///
+/// The option is off by default.
+///
+/// This function is thread-safe.
+///
+/// \param Cxt the WasmEdge_ConfigureContext to set the boolean value.
+/// \param IsEnabled the boolean value to determine to run supported wasm
+/// functions in the register interpreter or not.
+WASMEDGE_CAPI_EXPORT extern void WasmEdge_ConfigureSetRegisterInterpreter(
+    WasmEdge_ConfigureContext *Cxt,
+    const bool IsEnabled) WASMEDGE_CAPI_NOEXCEPT;
+
+/// Get the register interpreter option.
+///
+/// This function is thread-safe.
+///
+/// \param Cxt the WasmEdge_ConfigureContext to get the boolean value.
+///
+/// \returns the boolean value to determine to run supported wasm functions in
+/// the register interpreter or not.
+WASMEDGE_CAPI_EXPORT extern bool WasmEdge_ConfigureIsRegisterInterpreter(
+    const WasmEdge_ConfigureContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
+
 /// Set the optimization level of the AOT compiler.
 ///
 /// This function is thread-safe.

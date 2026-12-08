@@ -39,12 +39,22 @@ wasmedge_add_library(wasmedgeExecutor
   engine/memoryInstr.cpp
   engine/variableInstr.cpp
   engine/refInstr.cpp
+  engine/reg_compiler.cpp
+  engine/reg_engine.cpp
   engine/engine.cpp
   helper.cpp
   executor.cpp
   coredump.cpp
   restore.cpp
 )
+
+# Wasm rounds a float multiply and an add separately, so a handler must not
+# contract them. GCC does not implement the FP_CONTRACT pragma of the file.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set_source_files_properties(engine/reg_engine.cpp
+    PROPERTIES COMPILE_OPTIONS -ffp-contract=off
+  )
+endif()
 
 target_link_libraries(wasmedgeExecutor
   PUBLIC

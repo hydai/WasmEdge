@@ -87,8 +87,9 @@ void upgradeToCompiled(
   assuming(GlobalFuncIdx < FuncInsts.size());
   // The function instances are owned mutable by the module instance; the
   // accessor only adds constness. Upgrading them to compiled mode is the
-  // purpose of this engine. Non-wasm functions are declined by
-  // unsafeUpgradeToCompiled itself.
+  // purpose of this engine. unsafeUpgradeToCompiled itself declines a
+  // non-wasm function and a function with a register-IR cache entry. The
+  // code of a declined function stays recorded and counted.
   auto *FuncInst = const_cast<Runtime::Instance::FunctionInstance *>(
       FuncInsts[GlobalFuncIdx]);
   FuncInst->unsafeUpgradeToCompiled(JITLib.createCodeSymbol(Address));

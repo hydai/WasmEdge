@@ -89,6 +89,67 @@ Executor::SavedThreadLocal::~SavedThreadLocal() noexcept {
   This = SavedThis;
 }
 
+Expect<void>
+Executor::callHostFunction(const Runtime::Instance::FunctionInstance &Func,
+                           const Runtime::Instance::ModuleInstance *ModInst,
+                           Span<ValVariant> Args, Span<ValVariant> Rets) {
+  auto &HostFunc = Func.getHostFunc();
+  const auto &FuncType = Func.getFuncType();
+  const uint32_t ArgsN = static_cast<uint32_t>(FuncType.getParamTypes().size());
+
+  // Finalize the host module on its first host-function invocation, after
+  // which adding host instances to it is rejected.
+  if (const auto *HostModInst = Func.getModule()) {
+    HostModInst->finalizeInstantiation();
+  }
+
+  // Generate CallingFrame from current frame.
+  Runtime::CallingFrame CallFrame(this, ModInst);
+
+  // Do the statistics if the statistics turned on.
+  if (Stat) {
+    // Check host function cost.
+    if (unlikely(!Stat->addCost(HostFunc.getCost()))) {
+      spdlog::error(ErrCode::Value::CostLimitExceeded);
+      return Unexpect(ErrCode::Value::CostLimitExceeded);
+    }
+    // Start recording time of running host function.
+    Stat->stopRecordWasm();
+    Stat->startRecordHost();
+  }
+
+  // Call pre-host-function
+  HostFuncHelper.invokePreHostFunc();
+
+  // Run host function.
+  for (uint32_t I = 0; I < ArgsN; I++) {
+    // For the number type cases of the arguments, the unused bits should be
+    // erased due to the security issue.
+    cleanNumericVal(Args[I], FuncType.getParamTypes()[I]);
+  }
+  auto Ret = HostFunc.run(CallFrame, Args, Rets);
+
+  // Call post-host-function
+  HostFuncHelper.invokePostHostFunc();
+
+  // Do the statistics if the statistics turned on.
+  if (Stat) {
+    // Stop recording time of running host function.
+    Stat->stopRecordHost();
+    Stat->startRecordWasm();
+  }
+
+  // Check the host function execution status.
+  if (!Ret) {
+    if (Ret.error() == ErrCode::Value::HostFuncError ||
+        Ret.error().getCategory() != ErrCategory::WASM) {
+      spdlog::error(Ret.error());
+    }
+    return Unexpect(Ret);
+  }
+  return {};
+}
+
 Expect<AST::InstrView::iterator> Executor::enterFunction(
     Runtime::StackManager &StackMgr,
     const Runtime::Instance::FunctionInstance &Func,
@@ -97,7 +158,8 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
   // RetIt: the return position when the entered function returns.
 
   // Check whether interruption occurred.
-  if (unlikely(StopToken.exchange(0, std::memory_order_relaxed))) {
+  if (unlikely(StopToken.load(std::memory_order_relaxed) != 0 &&
+               StopToken.exchange(0, std::memory_order_relaxed) != 0)) {
     spdlog::error(ErrCode::Value::Interrupted);
     return Unexpect(ErrCode::Value::Interrupted);
   }
@@ -139,15 +201,7 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
 
   if (Func.isHostFunction()) {
     // Host function case: Push args and call function.
-    auto &HostFunc = Func.getHostFunc();
 
-    // Finalize the host module on its first host-function invocation, after
-    // which adding host instances to it is rejected.
-    if (const auto *HostModInst = Func.getModule()) {
-      HostModInst->finalizeInstantiation();
-    }
-
-    // Generate CallingFrame from current frame.
     // The module instance will be nullptr if current frame is a dummy frame.
     // For this case, use the module instance of this host function.
     const auto *ModInst = CallerModInst;
@@ -157,7 +211,6 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     if (ModInst == nullptr) {
       ModInst = Func.getModule();
     }
-    Runtime::CallingFrame CallFrame(this, ModInst);
 
     // Push frame.
     StackMgr.pushFrame(Func.getModule(), // Module instance
@@ -168,49 +221,9 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
                        IsNativeEntry     // For native entry
     );
 
-    // Do the statistics if the statistics turned on.
-    if (Stat) {
-      // Check host function cost.
-      if (unlikely(!Stat->addCost(HostFunc.getCost()))) {
-        spdlog::error(ErrCode::Value::CostLimitExceeded);
-        return Unexpect(ErrCode::Value::CostLimitExceeded);
-      }
-      // Start recording time of running host function.
-      Stat->stopRecordWasm();
-      Stat->startRecordHost();
-    }
-
-    // Call pre-host-function
-    HostFuncHelper.invokePreHostFunc();
-
-    // Run host function.
-    Span<ValVariant> Args = StackMgr.getTopSpan(ArgsN);
-    for (uint32_t I = 0; I < ArgsN; I++) {
-      // For the number type cases of the arguments, the unused bits should be
-      // erased due to the security issue.
-      cleanNumericVal(Args[I], FuncType.getParamTypes()[I]);
-    }
     std::vector<ValVariant> Rets(RetsN);
-    auto Ret = HostFunc.run(CallFrame, std::move(Args), Rets);
-
-    // Call post-host-function
-    HostFuncHelper.invokePostHostFunc();
-
-    // Do the statistics if the statistics turned on.
-    if (Stat) {
-      // Stop recording time of running host function.
-      Stat->stopRecordHost();
-      Stat->startRecordWasm();
-    }
-
-    // Check the host function execution status.
-    if (!Ret) {
-      if (Ret.error() == ErrCode::Value::HostFuncError ||
-          Ret.error().getCategory() != ErrCategory::WASM) {
-        spdlog::error(Ret.error());
-      }
-      return Unexpect(Ret);
-    }
+    EXPECTED_TRY(
+        callHostFunction(Func, ModInst, StackMgr.getTopSpan(ArgsN), Rets));
 
     // Push returns back to the stack.
     for (auto &R : Rets) {
@@ -402,7 +415,8 @@ Executor::branchToLabel(Runtime::StackManager &StackMgr,
                         const AST::Instruction::JumpDescriptor &JumpDesc,
                         AST::InstrView::iterator &PC) noexcept {
   // Check the stop token.
-  if (unlikely(StopToken.exchange(0, std::memory_order_relaxed))) {
+  if (unlikely(StopToken.load(std::memory_order_relaxed) != 0 &&
+               StopToken.exchange(0, std::memory_order_relaxed) != 0)) {
     spdlog::error(ErrCode::Value::Interrupted);
     return Unexpect(ErrCode::Value::Interrupted);
   }

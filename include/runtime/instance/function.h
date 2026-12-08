@@ -18,6 +18,7 @@
 #include "runtime/hostfunc.h"
 #include "runtime/instance/composite.h"
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <numeric>
@@ -25,6 +26,11 @@
 #include <vector>
 
 namespace WasmEdge {
+
+namespace Executor {
+struct RegProgram;
+} // namespace Executor
+
 namespace Runtime {
 namespace Instance {
 
@@ -141,8 +147,12 @@ public:
   /// Upgrade from WasmFunction to CompiledFunction.
   /// Must be called under synchronization that
   /// prevents concurrent access to this function's body.
+  /// Returns false and changes nothing if the function has a register-IR
+  /// cache entry: a call site in another function can hold its program.
   bool unsafeUpgradeToCompiled(Symbol<CompiledFunction> Sym) noexcept {
-    if (!isWasmFunction()) {
+    const auto *WF = std::get_if<WasmFunction>(&Data);
+    if (WF == nullptr ||
+        WF->RegProgramPtr.load(std::memory_order_acquire) != nullptr) {
       return false;
     }
     CompiledCode = Sym.get();
@@ -150,11 +160,34 @@ public:
     return true;
   }
 
+  /// Lock-free getter for cached register-IR bytecode program.
+  /// A non-null entry is a program whose FuncInst is this function, or the
+  /// tag of a refused function (null FuncInst), which means no program.
+  const Executor::RegProgram *getRegProgramPtr() const noexcept {
+    if (const auto *WF = std::get_if<WasmFunction>(&Data)) {
+      return WF->RegProgramPtr.load(std::memory_order_acquire);
+    }
+    return nullptr;
+  }
+
+  /// Publish compiled register-IR bytecode program (caller holds compile lock).
+  /// Ptr is a program whose FuncInst is this function, with Owner its owner,
+  /// or the tag of a refused function, with a null FuncInst and a null Owner.
+  void setRegProgram(std::shared_ptr<const Executor::RegProgram> Owner,
+                     const Executor::RegProgram *Ptr) const noexcept {
+    if (const auto *WF = std::get_if<WasmFunction>(&Data)) {
+      WF->RegProgramOwner = std::move(Owner);
+      WF->RegProgramPtr.store(Ptr, std::memory_order_release);
+    }
+  }
+
 private:
   struct WasmFunction {
     const std::vector<std::pair<uint32_t, ValType>> Locals;
     const uint32_t LocalNum;
     AST::InstrVec Instrs;
+    mutable std::atomic<const Executor::RegProgram *> RegProgramPtr{nullptr};
+    mutable std::shared_ptr<const Executor::RegProgram> RegProgramOwner;
     WasmFunction(Span<const std::pair<uint32_t, ValType>> Locs,
                  AST::InstrView Expr) noexcept
         : Locals(Locs.begin(), Locs.end()),
@@ -167,6 +200,11 @@ private:
       Instrs.reserve(Expr.size() + 1);
       Instrs.assign(Expr.begin(), Expr.end());
     }
+    WasmFunction(WasmFunction &&Other) noexcept
+        : Locals(Other.Locals), LocalNum(Other.LocalNum),
+          Instrs(std::move(Other.Instrs)),
+          RegProgramPtr(Other.RegProgramPtr.load(std::memory_order_relaxed)),
+          RegProgramOwner(std::move(Other.RegProgramOwner)) {}
   };
 
   /// \name Data of function instance.

@@ -1343,6 +1343,9 @@ TEST(RunSubcommand, RunSpecificFlags) {
       EXIT_SUCCESS);
   EXPECT_EQ(callRun({"--reactor", "--allow-af-unix", Path, "add", "1", "2"}),
             EXIT_SUCCESS);
+  EXPECT_EQ(callRun({"--reactor", "--enable-register-interpreter", Path, "add",
+                     "1", "2"}),
+            EXIT_SUCCESS);
   EXPECT_EQ(
       callRun({"--reactor", "--time-limit", "5000", Path, "add", "1", "2"}),
       EXIT_SUCCESS);

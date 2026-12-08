@@ -4,6 +4,7 @@
 #include "common/configure.h"
 #include "common/errinfo.h"
 #include "common/filesystem.h"
+#include "executor/engine/reg_ir.h"
 #include "experimental/span.hpp"
 #include "loader/loader.h"
 #include "runtime/instance/module.h"
@@ -254,6 +255,99 @@ TEST(MixCallTest, Call__AOTCallInterp) {
   Ret = VM.execute("printF64", FuncArgs, FuncArgTypes);
   EXPECT_TRUE(Ret);
   EXPECT_EQ((*Ret).size(), 0);
+}
+
+// A callee module for the AOT compiler and a caller module that stays a
+// plain wasm.
+char LibPath[] = "mixcallTestData/reglib.wasm";
+char LibUniPath[] = "mixcallTestData/reglib-uni.wasm";
+char MainPath[] = "mixcallTestData/regmain.wasm";
+// (module
+//   (func (export "add") (param i32 i32) (result i32)
+//     (i32.add (local.get 0) (local.get 1)))
+//   (func (export "trap") (param i32) (result i32)
+//     (i32.div_u (i32.const 1) (local.get 0))))
+std::vector<uint8_t> LibWasm = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x02,
+    0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+    0x03, 0x03, 0x02, 0x00, 0x01, 0x07, 0x0e, 0x02, 0x03, 0x61, 0x64,
+    0x64, 0x00, 0x00, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x01, 0x0a,
+    0x11, 0x02, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b, 0x07,
+    0x00, 0x41, 0x01, 0x20, 0x00, 0x6e, 0x0b};
+// (module
+//   (import "lib" "add" (func $add (param i32 i32) (result i32)))
+//   (import "lib" "trap" (func $trap (param i32) (result i32)))
+//   (func $mid (param i32) (result i32)
+//     (i32.add (call $trap (local.get 0)) (i32.const 1)))
+//   (func (export "sum") (param i32) (result i32) (local i32 i32)
+//     (block (loop
+//       (br_if 1 (i32.ge_u (local.get 1) (local.get 0)))
+//       (local.set 2 (call $add (local.get 2) (local.get 1)))
+//       (local.set 1 (i32.add (local.get 1) (i32.const 1)))
+//       (br 0)))
+//     (local.get 2))
+//   (func (export "call_trap") (param i32) (result i32)
+//     (call $mid (local.get 0))))
+std::vector<uint8_t> MainWasm = {
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0c, 0x02, 0x60,
+    0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x02, 0x16,
+    0x02, 0x03, 0x6c, 0x69, 0x62, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x03,
+    0x6c, 0x69, 0x62, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x01, 0x03, 0x04,
+    0x03, 0x01, 0x01, 0x01, 0x07, 0x13, 0x02, 0x03, 0x73, 0x75, 0x6d, 0x00,
+    0x03, 0x09, 0x63, 0x61, 0x6c, 0x6c, 0x5f, 0x74, 0x72, 0x61, 0x70, 0x00,
+    0x04, 0x0a, 0x37, 0x03, 0x09, 0x00, 0x20, 0x00, 0x10, 0x01, 0x41, 0x01,
+    0x6a, 0x0b, 0x24, 0x01, 0x02, 0x7f, 0x02, 0x40, 0x03, 0x40, 0x20, 0x01,
+    0x20, 0x00, 0x4f, 0x0d, 0x01, 0x20, 0x02, 0x20, 0x01, 0x10, 0x00, 0x21,
+    0x02, 0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01, 0x0c, 0x00, 0x0b, 0x0b,
+    0x20, 0x02, 0x0b, 0x06, 0x00, 0x20, 0x00, 0x10, 0x02, 0x0b};
+
+TEST(MixCallTest, Call__RegEngineCallAOT) {
+  WasmEdge::Configure Conf;
+  // A module with an AOT section runs as compiled code only in this mode.
+  Conf.getRuntimeConfigure().setRunMode(WasmEdge::RunMode::AOT);
+  Conf.getRuntimeConfigure().setRegisterInterpreter(true);
+  WasmEdge::VM::VM VM(Conf);
+
+  HexToFile(LibWasm, LibPath);
+  ASSERT_TRUE(compileModule(WasmEdge::Configure(), LibPath, LibUniPath));
+  ASSERT_TRUE(VM.registerModule("lib", LibUniPath));
+  const auto *LibMod = VM.getStoreManager().findModule("lib");
+  ASSERT_NE(LibMod, nullptr);
+  const auto *AddFunc = LibMod->findFuncExports("add");
+  ASSERT_NE(AddFunc, nullptr);
+  // If this fails, the test does not call from one engine into the other.
+  ASSERT_TRUE(AddFunc->isCompiledFunction());
+
+  HexToFile(MainWasm, MainPath);
+  ASSERT_TRUE(VM.loadWasm(MainPath));
+  ASSERT_TRUE(VM.validate());
+  ASSERT_TRUE(VM.instantiate());
+
+  const std::vector<WasmEdge::ValType> I32T = {WasmEdge::TypeCode::I32};
+  // 0 + 1 + ... + 999, with one call into the compiled module for each add.
+  auto Sum = VM.execute(
+      "sum", std::vector<WasmEdge::ValVariant>{uint32_t(1000)}, I32T);
+  ASSERT_TRUE(Sum);
+  EXPECT_EQ((*Sum)[0].first.get<uint32_t>(), 499500U);
+  // If this fails, the caller did not run in the register interpreter.
+  const auto *SumFunc = VM.getActiveModule()->findFuncExports("sum");
+  ASSERT_NE(SumFunc, nullptr);
+  const auto *SumProg = SumFunc->getRegProgramPtr();
+  ASSERT_NE(SumProg, nullptr);
+  EXPECT_EQ(SumProg->FuncInst, SumFunc);
+
+  // The compiled callee divides by zero. The trace lists the two callers:
+  // call_trap (index 4) and mid (index 2).
+  auto Trap = VM.execute("call_trap",
+                         std::vector<WasmEdge::ValVariant>{uint32_t(0)}, I32T);
+  ASSERT_FALSE(Trap);
+  EXPECT_EQ(Trap.error(), WasmEdge::ErrCode::Value::DivideByZero);
+  std::vector<uint32_t> Trace;
+  for (const auto &Entry :
+       WasmEdge::Executor::Executor::getRecordedStackTrace()) {
+    Trace.push_back(Entry.FuncIndex);
+  }
+  EXPECT_EQ(Trace, (std::vector<uint32_t>{4U, 2U}));
 }
 
 } // namespace

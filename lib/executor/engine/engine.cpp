@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 using namespace std::literals;
 
@@ -24,6 +25,34 @@ Expect<void>
 Executor::runFunction(Runtime::StackManager &StackMgr,
                       const Runtime::Instance::FunctionInstance &Func,
                       Span<const ValVariant> Params) {
+  // A function without a register program runs in the AST interpreter.
+  // Calls from the AST interpreter do not enter the register interpreter.
+  if (Func.isWasmFunction() && canUseRegFastPath()) {
+    if (const RegProgram *Prog = getOrCompileRegProgram(Func)) {
+      const size_t RetsN = Func.getFuncType().getReturnTypes().size();
+      std::array<ValVariant, 8> SmallRets{};
+      std::vector<ValVariant> LargeRets;
+      Span<ValVariant> RetSpan;
+      if (likely(RetsN <= SmallRets.size())) {
+        RetSpan = Span<ValVariant>(SmallRets.data(), RetsN);
+      } else {
+        LargeRets.resize(RetsN);
+        RetSpan = Span<ValVariant>(LargeRets.data(), RetsN);
+      }
+      auto Res = runRegFunction(*Prog, Params, RetSpan);
+      if (unlikely(!Res)) {
+        if (Res.error() == ErrCode::Value::Terminated) {
+          StackMgr.reset();
+        }
+        return Res;
+      }
+      for (size_t I = 0; I < RetsN; ++I) {
+        StackMgr.push(RetSpan[I]);
+      }
+      return {};
+    }
+  }
+
   // Set start time.
   if (Stat && Conf.getStatisticsConfigure().isTimeMeasuring()) {
     Stat->startRecordWasm();

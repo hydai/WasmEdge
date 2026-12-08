@@ -13,51 +13,70 @@ namespace Executor {
 template <typename T> TypeU<T> Executor::runClzOp(ValVariant &Val) const {
   T I = Val.get<T>();
   // Return the count of leading zero bits in i.
-  if (I != 0U) {
-    T Cnt = 0;
-    T Mask = static_cast<T>(0x1U) << (sizeof(T) * 8 - 1);
-    while ((I & Mask) == 0U) {
-      Cnt++;
-      I <<= 1;
-    }
-    Val.get<T>() = Cnt;
-  } else {
+  if (I == 0U) {
     Val.get<T>() = static_cast<T>(sizeof(T) * 8);
+    return {};
   }
+#if defined(__GNUC__) || defined(__clang__)
+  if constexpr (sizeof(T) == 4) {
+    Val.get<T>() = static_cast<T>(__builtin_clz(I));
+  } else {
+    Val.get<T>() = static_cast<T>(__builtin_clzll(I));
+  }
+#else
+  T Cnt = 0;
+  T Mask = static_cast<T>(0x1U) << (sizeof(T) * 8 - 1);
+  while ((I & Mask) == 0U) {
+    Cnt++;
+    I <<= 1;
+  }
+  Val.get<T>() = Cnt;
+#endif
   return {};
 }
 
 template <typename T> TypeU<T> Executor::runCtzOp(ValVariant &Val) const {
   T I = Val.get<T>();
   // Return the count of trailing zero bits in i.
-  if (I != 0U) {
-    T Cnt = 0;
-    T Mask = static_cast<T>(0x1U);
-    while ((I & Mask) == 0U) {
-      Cnt++;
-      I >>= 1;
-    }
-    Val.get<T>() = Cnt;
-  } else {
+  if (I == 0U) {
     Val.get<T>() = static_cast<T>(sizeof(T) * 8);
+    return {};
   }
+#if defined(__GNUC__) || defined(__clang__)
+  if constexpr (sizeof(T) == 4) {
+    Val.get<T>() = static_cast<T>(__builtin_ctz(I));
+  } else {
+    Val.get<T>() = static_cast<T>(__builtin_ctzll(I));
+  }
+#else
+  T Cnt = 0;
+  T Mask = static_cast<T>(0x1U);
+  while ((I & Mask) == 0U) {
+    Cnt++;
+    I >>= 1;
+  }
+  Val.get<T>() = Cnt;
+#endif
   return {};
 }
 
 template <typename T> TypeU<T> Executor::runPopcntOp(ValVariant &Val) const {
   T I = Val.get<T>();
   // Return the count of non-zero bits in i.
-  if (I != 0U) {
-    T Cnt = 0;
-    T Mask = static_cast<T>(0x1U);
-    while (I != 0U) {
-      if (I & Mask) {
-        Cnt++;
-      }
-      I >>= 1;
-    }
-    Val.get<T>() = Cnt;
+#if defined(__GNUC__) || defined(__clang__)
+  if constexpr (sizeof(T) == 4) {
+    Val.get<T>() = static_cast<T>(__builtin_popcount(I));
+  } else {
+    Val.get<T>() = static_cast<T>(__builtin_popcountll(I));
   }
+#else
+  T Cnt = 0;
+  while (I != 0U) {
+    I &= (I - 1U);
+    Cnt++;
+  }
+  Val.get<T>() = Cnt;
+#endif
   return {};
 }
 
