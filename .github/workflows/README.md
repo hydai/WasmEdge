@@ -156,6 +156,11 @@ the WASI-NN RPC sources (the `wasi_nn_rpc` filter paths, including their
 The s390x (`build_for_s390x.yml`) and OpenWrt (`build_for_openwrt.yml`) workflows
 are manual-only (`workflow_dispatch`) and do not run on pushes or pull requests.
 
+The Core macOS build removes the runner's Homebrew `cmake` before installing
+the `WasmEdge/llvm` tap. On x86_64 it removes it with `--ignore-dependencies`,
+because Homebrew has no Intel bottles and the runner image keeps `cmake` as a
+build dependency of formulae it built from source.
+
 ### Plugins
 
 Triggered by changes under `plugins/` or `test/plugins/`.
