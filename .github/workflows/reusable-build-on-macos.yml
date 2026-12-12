@@ -79,7 +79,7 @@ jobs:
             brew install llvm ninja wabt
           fi
       - name: Install grpc
-        if: ${{ !inputs.release }}
+        if: ${{ !inputs.release && runner.arch != 'X64' }}
         run: |
           brew install grpc
       - name: Resolve matching lld formula
