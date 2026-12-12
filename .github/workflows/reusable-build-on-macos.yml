@@ -73,7 +73,11 @@ jobs:
           brew trust WasmEdge/llvm
       - name: Install Homebrew tools
         run: |
-          brew install llvm ninja wabt
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            brew install wabt
+          else
+            brew install llvm ninja wabt
+          fi
       - name: Install grpc
         if: ${{ !inputs.release }}
         run: |
