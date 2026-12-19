@@ -382,33 +382,42 @@ void Compiler::CompileContext::compileGasCharge(
 #endif
   Builder.createBr(Shared);
   Builder.positionAtEnd(Shared);
-  emitSharedCharge(Builder, Fn, Gas, Limit, Sum, Success, Retry, Retries,
+  auto Attempt = LLVM::BasicBlock::create(LLContext, Fn, "gas_attempt");
+  Builder.createBr(Attempt);
+
+  auto Zero = LLContext.getInt64(0);
+  auto One = LLContext.getInt64(1);
+  Builder.positionAtEnd(Attempt);
+  auto Cost = Builder.createPHI(Int128Ty);
+  auto Width = Builder.createPHI(Int64Ty);
+  auto Prefix = Builder.createPHI(Int64Ty);
+  Cost.addIncoming(Sum, Shared);
+  Width.addIncoming(Size, Shared);
+  Prefix.addIncoming(Zero, Shared);
+  emitSharedCharge(Builder, Fn, Gas, Limit, Cost, Next, Retry, Retries,
                    NativeCharge);
 
   Builder.positionAtEnd(Retry);
-  auto One = LLContext.getInt64(1);
-  Builder.createCondBr(Builder.createICmpEQ(Size, One), Fail, Loop);
+  Builder.createCondBr(Builder.createICmpEQ(Width, One), Fail, Loop);
+  Builder.positionAtEnd(Next);
+  auto Accepted = Builder.createAdd(Prefix, Width);
+  Builder.createCondBr(
+      Builder.createLikely(Builder.createICmpEQ(Accepted, Size)), Success,
+      Loop);
+
   Builder.positionAtEnd(Loop);
   auto Index = Builder.createPHI(Int64Ty);
-  Index.addIncoming(LLContext.getInt64(0), Retry);
-  auto Cost = LoadCost(Exec, Offset, Index);
-  auto Partial = LLVM::BasicBlock::create(LLContext, Fn, "partial");
-  emitSharedCharge(Builder, Fn, Gas, Limit, Cost, Next, Partial, Retries,
-                   NativeCharge);
-
-  Builder.positionAtEnd(Next);
-  auto Accepted = Builder.createAdd(Index, One);
+  Index.addIncoming(Zero, Retry);
   Index.addIncoming(Accepted, Next);
-  Builder.createCondBr(Builder.createICmpEQ(Accepted, Size), Success, Loop);
+  Cost.addIncoming(LoadCost(Exec, Offset, Index), Loop);
+  Width.addIncoming(One, Loop);
+  Prefix.addIncoming(Index, Loop);
+  Builder.createBr(Attempt);
+
   Builder.positionAtEnd(Success);
   Builder.createRetVoid();
-  Builder.positionAtEnd(Partial);
-  Builder.createBr(Fail);
   Builder.positionAtEnd(Fail);
   if (CountInstructions) {
-    auto Prefix = Builder.createPHI(Int64Ty);
-    Prefix.addIncoming(LLContext.getInt64(0), Retry);
-    Prefix.addIncoming(Index, Partial);
     auto Attempts = Builder.createAdd(Count, Builder.createAdd(Prefix, One));
     auto Updated [[maybe_unused]] = Builder.createAtomicRMW(
         LLVMAtomicRMWBinOpAdd, getInstrCount(Builder, Exec), Attempts,
