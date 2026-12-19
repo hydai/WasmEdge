@@ -780,8 +780,9 @@ Compiler::compileFunctions(Data &&LLData, const AST::Module &Module,
   if (Context->ChargeGas.Fn) {
     LLVM::Value NativeCharge;
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
+    using Budget = Statistics::ExecutionBudget;
     NativeCharge = LLContext.getInt64(reinterpret_cast<uintptr_t>(
-        &Statistics::ExecutionBudget::chargeCounter));
+        &Budget::chargeCounter<Budget::CompiledBackoff>));
 #endif
     Context->compileGasCharge(
         Conf.getStatisticsConfigure().isInstructionCounting(), NativeCharge);

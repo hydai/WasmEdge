@@ -136,6 +136,27 @@ TEST(StatisticsTest, Cost) {
   }
 }
 
+TEST(StatisticsTest, ChargeBackoff) {
+  // Test the delay after a contested charge.
+  //
+  //   1.  Use immediate retries before the shorter delay.
+  //   2.  Keep the maximum delay without wrapping the counter.
+
+  using Budget = WasmEdge::Statistics::ExecutionBudget;
+  constexpr Budget::Backoff Policy{2, 1, 32};
+  auto Remaining = Policy.retries();
+
+  // The first two collisions retry immediately and the third waits.
+  EXPECT_EQ(Policy.delay(Remaining), 0U);
+  EXPECT_EQ(Policy.delay(Remaining), 0U);
+  EXPECT_EQ(Policy.delay(Remaining), Policy.Yields);
+
+  // Further collisions keep the countdown at zero.
+  EXPECT_EQ(Policy.delay(Remaining), Budget::MaxYields);
+  EXPECT_EQ(Policy.delay(Remaining), Budget::MaxYields);
+  EXPECT_EQ(Remaining, 0U);
+}
+
 TEST(StatisticsTest, InstructionCounter) {
   Statistics S;
   EXPECT_EQ(S.getInstrCount(), UINT64_C(0));

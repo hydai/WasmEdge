@@ -875,7 +875,8 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //   7.  Check partial charges with a shared counter.
   //   8.  Retry weighted concurrent charges near the maximum total.
   //   9.  Mix short and long invocations on an exposed counter.
-  //  10.  Keep a wide batch cost intact before the shared charge.
+  //  10.  Repeat equal-length calls near the maximum total.
+  //  11.  Keep a wide batch cost intact before the shared charge.
 
   // (module
   //   (global (export "g") (mut i32) (i32.const 0))
@@ -998,12 +999,16 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     Check("spin", 20);
 
     // Concurrent invocations share the exact limit or fall one unit short.
-    constexpr uint32_t Iterations = 2048;
-    const auto CheckShared = [&](std::string_view Name, uint64_t Count,
-                                 uint64_t Weight = 1, uint32_t ShortCalls = 0) {
+    const auto CheckShared = [&](std::string_view Name, uint32_t Iterations,
+                                 uint64_t Weight = 1, uint32_t Calls = 1,
+                                 uint32_t ShortCalls = 0) {
       SCOPED_TRACE(Name);
+      SCOPED_TRACE(Iterations);
       SCOPED_TRACE(Weight);
+      SCOPED_TRACE(Calls);
       SCOPED_TRACE(ShortCalls);
+      const uint64_t Count = Calls * (Name == "spin" ? Iterations * 6ULL + 2
+                                                     : Iterations * 12ULL + 7);
       for (const uint64_t Shortfall : {0U, 1U}) {
         std::array<std::thread, 4> Workers;
         const uint64_t Total = (Workers.size() - 1) * Count +
@@ -1021,8 +1026,8 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
             while (Ready.load() < Workers.size()) {
               std::this_thread::yield();
             }
-            const uint32_t Calls = Short ? ShortCalls : 1U;
-            for (uint32_t I = 0; I < Calls; ++I) {
+            const uint32_t Repeats = Short ? ShortCalls : Calls;
+            for (uint32_t I = 0; I < Repeats; ++I) {
               auto Result = VM.execute(Short ? std::string_view("spin") : Name,
                                        {ValVariant(Short ? 1U : Iterations)},
                                        {ValType(TypeCode::I32)});
@@ -1041,8 +1046,8 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
         EXPECT_EQ(Stats.getInstrCount(), Total);
       }
     };
-    CheckShared("again", Iterations * 12U + 7U);
-    CheckShared("spin", Iterations * 6U + 2U);
+    CheckShared("again", 2048);
+    CheckShared("spin", 2048);
 
     // The first header fits. The next one overflows after the back edge.
     Stats.setCostTable({});
@@ -1071,11 +1076,14 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
 
     // One unit short rejects the final instruction without a partial charge.
     std::fill(Weights.begin(), Weights.end(), 3);
-    CheckShared("again", Iterations * 12U + 7U, 3);
-    CheckShared("spin", Iterations * 6U + 2U, 3);
+    CheckShared("again", 2048, 3);
+    CheckShared("spin", 2048, 3);
 
     // Each short call charges eight instructions alongside the nested calls.
-    CheckShared("again", Iterations * 12U + 7U, 3, 64);
+    CheckShared("again", 2048, 3, 1, 64);
+
+    // Each worker repeatedly starts a new loop on the same budget.
+    CheckShared("spin", 32, 3, 64);
 
     // The first batch exceeds 64 bits. Only the loop instruction fits.
     std::fill(Weights.begin(), Weights.end(), 1);

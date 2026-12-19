@@ -221,23 +221,28 @@ void Compiler::CompileContext::emitSharedCharge(
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
   auto First = Attempt(LoadTotal());
   auto Miss = LLVM::BasicBlock::create(LLContext, Fn, "gas_miss");
-  auto Quick = LLVM::BasicBlock::create(LLContext, Fn, "gas_retry_now");
   auto Wait = LLVM::BasicBlock::create(LLContext, Fn, "gas_backoff");
   auto Reload = LLVM::BasicBlock::create(LLContext, Fn, "gas_reload");
   Builder.createCondBr(
       Builder.createLikely(Builder.createExtractValue(First, 1)), Success,
       Miss);
   Builder.positionAtEnd(Miss);
+  using Budget = Statistics::ExecutionBudget;
+  constexpr auto Policy = Budget::CompiledBackoff;
   auto Remaining = Builder.createLoad(Int32Ty, Retries);
-  Builder.createCondBr(Builder.createIsNull(Remaining), Wait, Quick);
-  Builder.positionAtEnd(Quick);
-  Builder.createStore(Builder.createSub(Remaining, LLContext.getInt32(1)),
+  auto Exhausted = Builder.createIsNull(Remaining);
+  auto Delay =
+      Builder.createSelect(Exhausted, LLContext.getInt32(Budget::MaxYields),
+                           LLContext.getInt32(Policy.Yields));
+  auto Decreased = Builder.createSub(Remaining, LLContext.getInt32(1));
+  Builder.createStore(Builder.createSelect(Exhausted, Remaining, Decreased),
                       Retries);
-  Builder.createBr(Reload);
+  auto ShouldWait =
+      Builder.createICmpULE(Remaining, LLContext.getInt32(Policy.Delayed));
+  Builder.createCondBr(ShouldWait, Wait, Reload);
   Builder.positionAtEnd(Wait);
   auto Left = Builder.createPHI(Int32Ty);
-  Left.addIncoming(LLContext.getInt32(Statistics::ExecutionBudget::RetryYields),
-                   Miss);
+  Left.addIncoming(Delay, Miss);
   Builder.createIntrinsic(LLVM::Core::AArch64Hint, {}, {LLContext.getInt32(1)});
   auto Next = Builder.createSub(Left, LLContext.getInt32(1));
   Left.addIncoming(Next, Wait);
@@ -274,7 +279,10 @@ void Compiler::CompileContext::declareGasCharge() noexcept {
   };
   const std::array Params{ExecCtxPtrTy, Int128Ty, Int64Ty,
                           Int64Ty,      Int64Ty,  Int32PtrTy};
-  const auto Arity = Statistics::ExecutionBudget::CompiledRetries ? 6U : 5U;
+  auto Arity = Params.size();
+  if constexpr (Statistics::ExecutionBudget::CompiledBackoff.retries() == 0) {
+    --Arity;
+  }
   Declare(ChargeGas,
           LLVM::Type::getFunctionType(
               VoidTy, Span<const LLVM::Type>(Params).first(Arity)),

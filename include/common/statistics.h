@@ -50,13 +50,28 @@ class ExecutionBudget {
 public:
   static constexpr uint64_t Exclusive = UINT64_C(1) << 63;
   static constexpr uint64_t SoleWriter = Exclusive | 1;
+  struct Backoff {
+    uint32_t Immediate;
+    uint32_t Delayed;
+    uint32_t Yields;
+
+    constexpr uint32_t retries() const noexcept { return Immediate + Delayed; }
+
+    constexpr uint32_t delay(uint32_t &Remaining) const noexcept {
+      if (Remaining == 0) {
+        return MaxYields;
+      }
+      return --Remaining < Delayed ? Yields : 0;
+    }
+  };
+
+  static constexpr uint32_t MaxYields = 8192;
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
-  static constexpr uint32_t InterpreterRetries = 8;
-  static constexpr uint32_t CompiledRetries = 4;
-  static constexpr uint32_t RetryYields = 6144;
+  static constexpr Backoff InterpreterBackoff{4, 4, 4096};
+  static constexpr Backoff CompiledBackoff{2, 2, 2048};
 #else
-  static constexpr uint32_t InterpreterRetries = 0;
-  static constexpr uint32_t CompiledRetries = 0;
+  static constexpr Backoff InterpreterBackoff{};
+  static constexpr Backoff CompiledBackoff{};
 #endif
 
   explicit ExecutionBudget(uint64_t Limit) noexcept : CostLimit(Limit) {}
@@ -195,9 +210,11 @@ private:
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
   [[gnu::always_inline]] bool charge(uint64_t Cost,
                                      uint32_t *Retries = nullptr) noexcept {
-    return chargeCounter(&Gas.Total, CostLimit, Cost, Retries) != 0;
+    return chargeCounter<InterpreterBackoff>(&Gas.Total, CostLimit, Cost,
+                                             Retries) != 0;
   }
 
+  template <const Backoff &Policy>
   [[gnu::always_inline]] static uint32_t
   chargeCounter(std::atomic_uint64_t *Sum, uint64_t Limit, uint64_t Cost,
                 uint32_t *Retries) noexcept {
@@ -209,19 +226,16 @@ private:
                                             std::memory_order_relaxed))) {
       return 1;
     }
-    return retryCharge(*Sum, Limit, Cost, Retries);
+    return retryCharge<Policy>(*Sum, Limit, Cost, Retries);
   }
 
+  template <const Backoff &Policy>
   [[gnu::cold, gnu::noinline]] static bool
   retryCharge(std::atomic_uint64_t &Sum, uint64_t Limit, uint64_t Cost,
               uint32_t *Retries) noexcept {
-    if (Retries && *Retries) {
-      --*Retries;
-    } else {
-      const uint32_t Delay = Retries ? RetryYields : 4096;
-      for (uint32_t I = 0; I < Delay; ++I) {
-        __yield();
-      }
+    const uint32_t Delay = Retries ? Policy.delay(*Retries) : 4096;
+    for (uint32_t I = 0; I < Delay; ++I) {
+      __yield();
     }
     return chargeShared(Sum, Limit, Cost);
   }

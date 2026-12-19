@@ -2219,7 +2219,7 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
   };
 
   const auto LocalMeter = Meter;
-  uint32_t Retries = Statistics::ExecutionBudget::InterpreterRetries;
+  uint32_t Retries = Statistics::ExecutionBudget::InterpreterBackoff.retries();
   const bool Metered = LocalMeter.InstrCount || LocalMeter.Budget;
   Statistics::ExecutionBudget::Writer Access(PC != PCEnd ? LocalMeter.Budget
                                                          : nullptr);
