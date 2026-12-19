@@ -184,9 +184,28 @@ in 128 bits. After a successful limit check the writer publishes the
 table storage stable throughout execution. The next invocation reads
 the table again.
 
-On rejection, the helper retries individual charges in program order.
-It publishes the outstanding instruction count, including the rejected
-attempt, before trapping. The helper reads 16-bit opcode indices from one
+With gas and instruction counting enabled, eager JIT and AOT specialize
+conditional exits from loops with a deferred tail. This optimization
+applies to a `br_if` targeting a label outside the current loop.
+The compiler accounts for any blocks opened earlier in the batch
+when resolving the branch depth.
+
+- Fallthrough uses the full cost. For a loop of up to 64 instructions
+  the compiler can compute costs for batches directly inside that loop
+  before entering it. This moves only reads and sums of stable weights.
+- The taken path sums the actual prefix from the opcode array. If the
+  header exits after a tail branch, the range starts at the deferred
+  tail and ends at the header's `br_if`. A skipped write costs nothing.
+  Both paths debit the budget and count the selected operations at
+  the original point in the loop.
+
+The shared helper uses one retry loop for both the full charge and
+individual charges. It starts with the batch width and an
+empty accepted prefix. When a multi-instruction charge fails, the helper
+starts again at the first opcode with width one. Each successful debit
+advances the prefix. A rejected single opcode ends the retry and publishes
+the outstanding instruction count, including the rejected attempt,
+before trapping. The helper reads 16-bit opcode indices from one
 constant array per compiled module. Call sites pass integer offsets. This
 also keeps branch tables in universal AOT files independent of the load
 address. In an earlier experiment the optimizer emitted a table of absolute
@@ -199,13 +218,14 @@ would lose the function's pending count. A memory32 access that needs
 neither counting nor an intermediate gas check keeps the guard-page path.
 Memory64 retains explicit bounds checks.
 
-When counting instructions without compiled gas checks, a short,
-non-interruptible loop can reuse the page count from its entry. This
-requires unshared memory32 at index zero and a flat body with scalar
-accesses and no operation that can change the page count. The compiler
-limits the scan to 64 instructions.
+When counting instructions, a short, non-interruptible loop can reuse
+the page count from its entry. This requires unshared memory32 at index
+zero and a flat body with scalar accesses and no operation that can
+change the page count. The compiler limits the scan to 64 instructions.
+With gas enabled, eager JIT and AOT can reuse this count while retaining
+the bounds checks. LazyJIT keeps the per-access page count in this mode.
 
-For a descending scan the compiler can also select a second loop at entry.
+Without gas the compiler can also select a second loop for a descending scan.
 The loop must test its index for zero before any access. Its only back
 edge subtracts a fixed power of two. No other instruction may change the
 index. Each address must use the index directly or subtract at most one
@@ -1713,6 +1733,212 @@ delay hints in the other outputs. We compiled the affected runtime
 sources with the Apple-specific branches disabled for a syntax check.
 The native measurements cover macOS arm64.
 
+#### LLVM loop exits and shared charge size
+
+We compared `a2a26190e` with the previous build at `87d594ae2`
+and the original runtime at `eaa304d3f` on macOS arm64. We used
+Apple Clang 21, LLVM 23.1.7 and Release builds without LTO. The
+benchmark sources at `c70464092` and the input Wasm were the same
+for each pair. We checked the source and library hashes and compiled
+the AOT files separately for each build.
+
+The insertion sort in [workloads.wat](../utils/statistics/workloads.wat)
+tests for an empty range and then compares the previous element with
+the value to insert. Both branches can exit the inner loop. Previously
+the common path selected between two costs at each test. AOT also
+reloaded four weights in each shift. The new path charges a full batch
+on fallthrough and computes the shorter charge only on exit. Compiling
+the exit separately with gas alone slowed sorting by about 20% in short
+trials, so that mode keeps the original selection.
+
+We tried specializing the whole loop after an entry bounds check.
+It took about 28 microseconds to sort the 256 values but added over
+900 bytes to the six-export module. Disabling LLVM loop unrolling
+reduced the module size but increased gas-only sort time by about 47%.
+We kept the bounds checks and left the LLVM pass settings unchanged.
+
+##### Instructions on the repeated path
+
+We disassembled the native AOT library and the object emitted by ORC
+for eager JIT. With both features enabled, we followed the successful
+single-writer path from a store that shifts an element to the next such
+store. This path stays in bounds and makes no helper calls. The static
+counts below exclude the next store. Stack references use `sp` or
+`x29` as the base. We counted instructions in the disassembly
+without sampling hardware performance counters.
+
+| Engine | Instructions per shift | Loads | Stack references | Conditional selects (`csel`) | Whole sort function |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JIT | 49 → 34 | 7 → 5 | 0 → 0 | 6 → 0 | 545 → 523 |
+| AOT | 77 → 34 | 16 → 5 | 3 → 0 | 9 → 0 | 454 → 522 |
+
+AOT now peels the first iteration as JIT already did. The AOT sort
+function grew by 68 instructions even as its repeated path shortened.
+The branch function shrank from 294 to 278 instructions on both
+engines. Stack references across that function fell from 51 to 40
+on AOT and from 50 to 40 on JIT.
+
+##### Module size and repeated loops
+
+In `796c2176e` the module helper started using a single shared charge
+loop for the whole batch and for replay. We checked the countdown
+module at optimization levels 0, 1, 2, 3, s and z with all four
+combinations of gas and instruction counting. The twelve gas-enabled
+IR dumps contained 24 backoff sites in total, down from 46. Each kept
+the writer mask, three delay choices and counter reload. The other
+twelve contained no delay hints.
+
+| Universal AOT bytes for the six exports | Original | Previous | New |
+| --- | ---: | ---: | ---: |
+| Gas | 9,145 | 12,573 | 12,381 |
+| Gas and statistics | 9,593 | 13,045 | 12,981 |
+
+The unmetered and statistics-only modules were byte-identical to
+the previous build at 6,571 and 7,231 bytes respectively.
+
+The aggregate hides the cost of repeated loop bodies. We generated
+modules with one, four and sixteen copies of the function in
+[sort.wat](../utils/statistics/sort.wat), varying the export name and
+the odd multiplier used for the result hash. We checked the result and
+counters of every copy. With both features enabled, default universal
+AOT size rose from 7,033 to 7,281 bytes for one copy, from 12,796 to
+14,108 for four and from 35,928 to 41,370 for sixteen. With gas alone,
+the new module was 192 bytes smaller at all three sizes.
+
+For sixteen copies we also compiled with the size optimization levels.
+We measured the first export on 256 random values with an exact budget
+in twelve randomized rounds of seven samples. The times below are
+steady-state medians in microseconds for AOT with both features enabled.
+
+| Compiler option | Previous bytes | New bytes | Previous time | New time |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 35,928 | 41,370 | 46.40 | 23.92 |
+| `--optimize=s` | 36,112 | 36,860 | 46.30 | 28.99 |
+| `--optimize=z` | 27,538 | 26,622 | 46.61 | 30.92 |
+
+Forcing size optimization only on functions with a split exit or
+disabling unrolling only for selected loops brought the default file
+down to 36,952 or 36,824 bytes. Both versions took about 19% longer
+than the new default. We kept the default settings so callers can
+choose a smaller module when that trade-off suits their workload.
+
+##### Steady-state and startup time
+
+We measured single-worker steady-state time in 12 rounds of seven
+samples against the original runtime and ten rounds of seven against
+the previous build. A control compared the new build with itself in
+six rounds of five. The table gives median paired time ratios across
+the six exports against the original runtime. Lower is faster.
+
+| Engine | Neither | Statistics | Gas | Gas and statistics |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 0.99 | 0.97 | 0.70 | 0.78 |
+| JIT | 0.99 | 1.00 | 0.76 | 0.85 |
+| AOT | 1.00 | 1.00 | 0.80 | 0.86 |
+| LazyJIT | 0.99 | 0.99 | 0.54 | 0.77 |
+
+With gas and statistics enabled, the following times are for one sort
+of 256 pseudorandom values. Each time column reports an independent
+median in microseconds. The ratios use paired rounds.
+
+| Engine | Previous | New | Sort vs previous | Sort vs original | Branch vs previous |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JIT | 33.51 | 23.72 | 0.705 | 0.808 | 0.855 |
+| AOT | 46.33 | 23.05 | 0.497 | 0.808 | 0.857 |
+
+None of the 96 steady-state comparisons against either baseline had
+a lower quartile above 1.10. One same-build control crossed that
+threshold, the AOT host call with statistics alone at 1.13. The 72
+additional cases with instruction counts, timing or custom weights
+and the 96 cases with a longer loop parameter stayed below the
+threshold against the previous build.
+
+JIT setup includes loading, validation and instantiation. It took
+0.98 times as long with gas and 0.96 with both features relative to
+the previous build. Against the original runtime the ratios were 1.43
+and 1.39. LazyJIT first calls still took 1.76 and 1.72 times as
+long as the original runtime across the six exports.
+
+For AOT we used one runner with all four combinations of the previous
+and new compilers and runtimes. We used each of the 24 possible orders,
+taking seven samples per combination with gas and statistics enabled.
+We tested the full export sequence and each target on its own. In the
+full sequence, changing only the compiler nearly halved the sort time.
+Changing only the runtime moved it by less than 1%.
+
+| Change from previous to new | Sort | Branch |
+| --- | ---: | ---: |
+| Compiler with previous runtime | 0.505 | 0.853 |
+| Compiler with new runtime | 0.507 | 0.824 |
+| Runtime with previous module | 0.993 | 1.004 |
+| Runtime with new module | 1.007 | 1.003 |
+| Both in the full sequence | 0.512 | 0.856 |
+| Both with the target alone | 0.511 | 0.851 |
+
+We tested ascending, reverse, random and duplicate-heavy inputs with
+64, 256, 1,024 and 4,096 elements. All 320 cases passed the result
+and counter checks, including an independent calculation for custom
+weights. For gas and statistics together, the table shows median ratios
+over the four lengths relative to the previous build. Ascending inputs
+do no shifts. With gas alone all eight JIT and AOT medians were
+between 0.98 and 1.03.
+
+| Engine | Ascending | Reverse | Random | Duplicates |
+| --- | ---: | ---: | ---: | ---: |
+| JIT | 1.01 | 0.67 | 0.67 | 0.69 |
+| AOT | 1.00 | 0.47 | 0.48 | 0.48 |
+
+##### Concurrency and correctness
+
+The four-worker runs used a loop parameter of 4,096 with either one
+shared budget or four private budgets. The shared runs covered 8,640
+steady-state samples and the private runs covered 3,840. We compared
+the previous and new builds across 120 cases per layout. Five had a
+lower quartile above 1.10. We repeated each in isolation for 18
+rounds of nine samples with one runner, rotating through the six
+orders of one previous build and two runs on the new build.
+
+| Layout | Engine and workload | Profile | Full run | Isolated | Same build |
+| --- | --- | --- | ---: | ---: | ---: |
+| Shared | AOT SIMD | Gas | 1.21 | 1.04 | 0.97 |
+| Shared | LazyJIT memory | Statistics | 1.25 | 0.97 | 0.95 |
+| Private | AOT host | Statistics | 1.25 | 0.98 | 0.98 |
+| Private | AOT sort | Statistics | 1.16 | 1.00 | 1.00 |
+| Private | JIT host | Statistics | 1.26 | 1.03 | 1.05 |
+
+For shared AOT SIMD the isolated interquartile range was 0.94–1.28.
+The gas-only native function contained 143 instructions in each build.
+The disassembly differed in a helper call target and two literal
+addresses. In the 24-order AOT crossover, changing compiler and
+runtime together gave 0.97 in the full sequence and 0.99 on SIMD
+alone. The 1.21 ratio did not repeat consistently.
+
+We measured the countdown with two and four workers at four equal
+and three mixed call lengths. Each worker made 1,024 calls. All
+1,536 groups exhausted their exact budgets across 4,718,592 calls.
+None of the 168 comparisons of the first worker's p99, highest
+worker p99 and group time had a lower quartile above 1.10.
+
+For two workers running 1,024 iterations the highest p99 ratios were
+1.15 on LazyJIT and 1.01 on AOT. A separate 18-round run with one
+runner and a repeated candidate measured 0.98 and 1.13 respectively.
+The same-build controls measured 0.99 and 0.94. The two-worker tail
+latencies varied between runs.
+
+The final build passed 14 affected CTest targets with LLVM, seven
+without LLVM and 480 selected spec cases across six modes. Four
+metering and concurrency tests each passed 50 repetitions.
+We added a loop with two exits to `LoopTailMetering`. It checks each
+budget cutoff, the last visible write and the returned value on both
+paths, including after a back edge. A separate case changes weights
+between calls and reaches the maximum total while skipping a write.
+
+Additional local checks covered 59,064 weighted comparisons across
+144 AOT compiler configurations, 3,168 version and flag combinations,
+1,000 mixed execution groups and 400 cross-thread callbacks. We also
+ran a syntax check with the Apple-specific branches disabled. Native
+performance measurements here cover macOS arm64.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -1721,7 +1947,7 @@ The native measurements cover macOS arm64.
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
-| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, concurrent single-batch loops, shared limits, mixed and repeated equal-length calls, partial charges and wide weighted batches near overflow across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, header and body exits with results, leaf calls, write boundaries, concurrent single-batch loops, shared limits, mixed and repeated equal-length calls, partial charges and wide weighted batches near overflow across all four engines |
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
@@ -1834,11 +2060,12 @@ counts matched the reference.
 ### Further evaluation
 
 - Preserve the disabled interpreter path from
-  [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400). Investigate the
-  remaining gas costs in loops that branch on a loaded value before a
-  store. Preserve the exact debit and fault order. Measure JIT setup and
-  short scans on ascending inputs. Repeat on native Linux x86-64 before
-  generalizing the arm64 results.
+  [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400). Measure JIT setup
+  and LazyJIT first calls separately from steady-state execution. Check
+  how the number of metered loops affects generated code size and LLVM
+  pass time. Keep ascending inputs and exact debit and fault order in
+  the tests. Repeat on native Linux x86-64 before generalizing the
+  arm64 results.
 - Compare mixed calls with equal-length calls on other Apple silicon
   machines. Count failed exchanges separately for short and long
   calls. Investigate the throughput of concurrent medium-length loops
