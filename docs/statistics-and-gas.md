@@ -263,6 +263,21 @@ concurrent changes to the table, timer or configuration. Rebuild C++
 callers that embed an execution budget or statistics object because the
 additional word changes their size. C callers use opaque handles.
 
+On macOS arm64 the shared path starts with a strong compare-and-exchange.
+If a competing write changes the expected value, the runtime and newly
+compiled code each issue 4,096 Arm `YIELD` hints once for that charge.
+They reload the total and check the limit again before trying the update.
+Later attempts use the value returned by the failed exchange without
+another delay. A charge that already exceeds the limit skips the delay.
+A rejected batch can still lead to several individual charge attempts.
+
+The hints do not ask the scheduler to switch threads. The count bounds
+the added work per charge. It gives no guarantee about elapsed time,
+fairness or how many retries are needed. The exclusive path and other
+platforms retain their existing policies. The counter layout, C API and
+AOT version stay unchanged. Recompile existing AOT modules to apply this
+policy to their generated instructions.
+
 ### Ownership and output
 
 The executor binds an instruction counter, an execution budget and a timer
@@ -522,6 +537,35 @@ separate runs. For a local regression check, `--max-ratio 1.10` fails
 after writing the CSV files if the lower quartile of any steady-state time
 ratio exceeds 1.10. This optional tolerance is an example. Run the same
 build on both sides to estimate local noise.
+
+Use `--workers N` to measure concurrent calls. Each worker owns a VM,
+module, host import and executor. By default each executor has its own
+statistics context. Adding `--shared-budget` gives every executor the
+same context, including any enabled instruction counter and timer.
+For example, to isolate gas contention between two local builds, run
+
+```sh
+for workers in 1 4; do
+  python3 utils/statistics/compare.py build/statistics-before-round5 build \
+    --workers "$workers" --profiles gas weighted --tight-limit \
+    --output "build/private-$workers"
+done
+python3 utils/statistics/compare.py build/statistics-before-round5 build \
+  --workers 4 --shared-budget --profiles gas weighted --tight-limit \
+  --output build/shared-4
+```
+
+The runner measures creation, setup and the first call on the first VM.
+It warms each executor on its own worker thread. Threads stay alive
+across samples of the same export. Each worker runs one timed call per
+sample. Group time runs from the coordinator releasing the workers until
+the last worker finishes. It includes scheduling after release.
+Thread creation and joins are outside the interval. The runner checks
+every return value and the accumulated counters for each context. An
+exact limit covers one call per private context or all calls in the
+shared context. The CSV files add `workers` and `contexts` in this mode.
+Counter columns still describe one invocation. The steady-state time
+describes the whole group.
 
 #### Local workload results before optimization
 
@@ -1122,15 +1166,188 @@ The shared countdown alone would miss this regression. Retain the
 multi-batch workloads when comparing shared paths. Separate budgets
 improve throughput here but do not provide the same aggregate limit.
 
+#### Retrying a contested charge on Apple silicon
+
+The baseline for this experiment was `c008f6f2b`. It retains the ownership
+protocol and inlines the shared update on eligible loops. We also ran
+`f6f7e1f34` to measure the remaining difference from before ownership.
+The candidate was `81d3d7960`. All three builds ran on macOS arm64 with
+Apple Clang 21, LLVM 23.1.7, release optimization and LTO disabled.
+Both recent builds reported `0.19.0-19-g22a41d15c`, so we checked the
+saved libraries and source files against their recorded hashes.
+
+We tried several policies after an unsuccessful compare-and-exchange.
+A fresh load alone took 1.02 times the previous JIT time across the five
+shared workloads. Polling 32 times took 1.60 times as long. Issuing 4,096
+hints after every collision improved throughput, but caused long waits
+when one worker made short calls alongside three long-running workers.
+In the initial trial the short worker's p99 rose from 3 to 351 microseconds
+on the interpreter and from 5 to 40 microseconds on JIT.
+
+Limiting the delay to the first collision kept most of the throughput
+gain. We tried 2,048, 4,096 and 8,192 hints on the interpreter. Their
+shared time ratios were 0.42, 0.25 and 0.18. The larger count increased
+the short worker's p99 from 3.77 to 6.19 microseconds relative to 4,096.
+We chose 4,096 and kept the interpreter's first attempt inline. A separate
+retry function keeps the delay off the common instruction path.
+
+We repeated the six-block comparison above with independent modules
+and executors, an exact unit-cost limit and all six build orders. All
+8,640 timed samples matched the reference results and charges. Values
+in the table are median paired group time ratios for four workers
+sharing a single context. Values below 1.00 mean less elapsed time.
+
+| Engine | Compared with | Branch | Indirect call | Memory | SIMD | Sort |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | `c008f6f2b` | 0.22 | 0.23 | 0.22 | 0.23 | 0.22 |
+| JIT | `c008f6f2b` | 0.23 | 0.22 | 0.21 | 0.28 | 0.21 |
+| AOT | `c008f6f2b` | 0.23 | 0.23 | 0.21 | 0.23 | 0.20 |
+| LazyJIT | `c008f6f2b` | 0.95 | 1.03 | 0.87 | 1.05 | 0.98 |
+| Interpreter | `f6f7e1f34` | 0.27 | 0.27 | 0.27 | 0.27 | 0.27 |
+| JIT | `f6f7e1f34` | 0.33 | 0.34 | 0.34 | 0.28 | 0.32 |
+| AOT | `f6f7e1f34` | 0.33 | 0.34 | 0.34 | 0.24 | 0.30 |
+| LazyJIT | `f6f7e1f34` | 1.05 | 1.13 | 1.05 | 1.41 | 1.30 |
+
+Against `c008f6f2b`, no layout crossed the 1.10 lower-quartile threshold
+in any of the 60 comparisons. Against `f6f7e1f34`, the shared layout
+had three exceptions out of 20, down from 15. All three involve LazyJIT.
+One worker and four workers with private budgets had no exceptions.
+
+We measured a countdown with one, two, four and eight workers. With
+1,024 iterations per call, four workers and an exact shared limit, the
+paired group time ratios against `c008f6f2b` were 0.25 on the interpreter,
+0.28 on JIT, 0.32 on AOT and 0.93 on LazyJIT. At one iteration the ratios
+ranged from 0.97 to 1.04. The four-block trial also showed variable tail
+latency when short calls competed with long ones.
+
+We repeated the mixed workload in 16 paired blocks, alternating build
+order. One worker called the one-iteration export while each other
+worker ran 1,024 iterations per call. Each worker made 1,024 calls.
+The following values are the median of the short worker's per-block
+99th percentiles in microseconds. All calls shared one exact budget.
+
+| Engine | Two workers before | Two workers after | Four workers before | Four workers after |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 1.46 | 1.94 | 3.04 | 4.13 |
+| JIT | 1.83 | 2.31 | 3.33 | 6.65 |
+| AOT | 1.67 | 3.29 | 3.46 | 6.06 |
+| LazyJIT | 19.94 | 24.71 | 87.33 | 95.54 |
+
+Short calls paid more at the tail on all four engines. In the four-worker
+test, the short worker finished its calls in about half the previous time
+on the interpreter, but took 21% longer on JIT, 19% longer on AOT and
+21% longer on LazyJIT. Group time alone hides this cost.
+
+As a sensitivity check we ran 12 more blocks of the mixed JIT workload
+with four workers. Median group time and the short worker's p99 moved
+in opposite directions.
+
+| Policy | Group time (ms) | Short worker p99 (µs) |
+| --- | ---: | ---: |
+| `c008f6f2b` | 97.73 | 4.27 |
+| 2,048 hints on the first collision | 33.74 | 4.71 |
+| 4,096 hints after two collisions | 38.28 | 5.65 |
+| 4,096 hints on the first collision | 27.82 | 5.92 |
+
+The selected count favors total elapsed time for sustained contention.
+The 2,048-hint variant kept short calls closer to their previous latency.
+No experiment here establishes an optimal wait for other hardware.
+
+For single-threaded calls, we compared the same six exports and four
+profiles on each engine. We used 12 rounds of seven samples against
+the original `eaa304d3f`, eight rounds of five samples against
+`c008f6f2b` and six rounds of five samples for a same-build control.
+The following table shows the median of the six steady-state ratios
+per engine relative to the original runtime. This run used a separate
+snapshot preflight so both timed programs had the same compiler flags.
+
+| Engine | Neither | Statistics | Gas | Gas and statistics |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 0.98 | 0.98 | 0.72 | 0.80 |
+| JIT | 1.00 | 1.00 | 0.77 | 0.89 |
+| AOT | 1.00 | 1.00 | 0.78 | 0.88 |
+| LazyJIT | 1.00 | 0.98 | 0.56 | 0.75 |
+
+Sorting with gas and statistics still took 1.62 times the original
+time on AOT. The JIT ratio was 1.10, with a lower quartile of 1.04.
+Earlier runs using the original comparison tool found ratios of 1.65
+and 1.20 for AOT and JIT. They also exceeded the threshold in the
+65,536-iteration run. The separate count, time and weighted profiles
+showed no exceptions. No case in the 96-cell matrix crossed the
+threshold against `c008f6f2b` or in the same-build control. Relative
+to `c008f6f2b`, JIT setup took 4% longer with gas alone and 3% longer
+with all channels active. Universal AOT grew by 172 bytes in both
+profiles, to 12,005 and 12,433 bytes respectively.
+
+Before separating preflight, the gas-only LazyJIT memory test had a
+median ratio of 1.20 against `c008f6f2b` in eight rounds. A repeat with
+24 rounds and nine samples per round gave 1.03 with an interquartile
+range of 0.95 to 1.17. The same-build control measured 1.02 with a
+range of 0.83 to 1.08.
+The larger slowdown did not repeat. The final comparison measured 0.97.
+
+All 320 sort cases passed the result and counter checks with exact
+budgets, including independent weighted totals. Relative to the original
+runtime, 60 cases crossed the threshold, including 35 on ascending data.
+None of the 240 compiled cases crossed it against `c008f6f2b`.
+
+We repeated the comparison using the worker mode from `085145bdb`,
+four executors, 4,096 iterations, the host import, all four flag
+combinations and a custom table. Each build used its own exact limit
+with gas enabled. All 8,640 samples in six shared rounds and 3,840
+samples in four private rounds passed the result and counter checks.
+The table gives the median over all six exports with a shared context
+relative to `c008f6f2b`. To repeat this comparison, use
+`--workers 4 --iterations 4096 --profiles off stats gas all weighted --tight-limit`
+with `--shared-budget --rounds 6 --samples 6` for the shared context
+and `--rounds 4 --samples 4` for private contexts.
+
+| Engine | Neither | Statistics | Gas | Gas and statistics | Weighted gas |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 1.01 | 1.00 | 0.23 | 0.21 | 0.23 |
+| JIT | 1.02 | 0.99 | 0.23 | 0.23 | 0.23 |
+| AOT | 0.98 | 1.01 | 0.23 | 0.24 | 0.23 |
+| LazyJIT | 1.01 | 1.01 | 0.96 | 0.90 | 0.96 |
+
+The host export was sensitive to how we measured it. Swapping the
+benchmark binaries changed timings even with a fixed runtime. We moved
+snapshot validation to a separate executable. We also repeated the
+comparison using a single timed binary, changing only the loaded library
+and using byte-identical unmetered AOT input. Each of 12 blocks compared
+the previous runtime and two runs of the candidate in balanced order.
+
+With four private contexts, gas and statistics disabled, a new thread
+per sample and 512 host calls per worker, group time rose by 16% on JIT
+and 20% on AOT. With a warm invocation on each worker and thread reuse
+across samples, the ratios were 0.98 and 0.96. At 2,048 host calls per
+worker the corresponding ratios were 1.12 and 1.12 on fresh threads,
+0.97 and 1.01 with reuse. The checked-in benchmark measures warmed
+workers. The cost of host calls on fresh threads needs more study.
+
+None of the 120 shared cases crossed the threshold. Four private cases
+did, all in the host export. We repeated those four cases for 18 paired
+blocks with nine samples and a same-build control. The JIT ratios were
+0.99 with gas alone and 0.92 with all channels. The AOT ratios were
+1.18 with statistics alone and 1.08 with all channels. All four lower
+quartiles were below 1.10 in the repeat. The AOT statistics-only range
+of 1.03 to 1.30 still warrants attention.
+
+For this change, 14 affected unit targets passed with LLVM and seven
+passed without it. The six spec targets passed the same 696 selected
+cases. We repeated `StatisticsTest.Cost`, `BudgetHandoff` and
+`LoopTailMetering` 50 times each. The local compatibility checks passed
+3,168 version and flag combinations, 1,000 concurrent mixed groups,
+400 callback cases and 48,264 gas checks across 120 AOT configurations.
+
 ### Regression coverage
 
 | Existing test | What to verify |
 | --- | --- |
-| [StatisticsTest](../test/common/StatisticsTest.cpp) | Limit copies, overflow, shared charges, table isolation and clear |
+| [StatisticsTest](../test/common/StatisticsTest.cpp) | Limit copies, overflow, shared charges, concurrent overflow checks, table isolation and clear |
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
-| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, concurrent single-batch loops, shared limits, partial charges and overflow across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, concurrent single-batch loops, shared limits, partial charges and concurrent weighted charges near overflow across all four engines |
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
@@ -1248,6 +1465,11 @@ counts matched the reference.
   store. Preserve the exact debit and fault order. Measure JIT setup and
   short scans on ascending inputs. Repeat on native Linux x86-64 before
   generalizing the arm64 results.
+- Measure mixed-call tail latency on other Apple silicon machines and
+  check how many times the generated shared path loses the exchange.
+  Investigate LazyJIT indirect calls, SIMD and sorting separately.
+  Include time to first host call on a new thread as well as steady-state
+  performance on reused threads.
 - Measure shared writer contention under different levels of CPU load
   and oversubscription. Check the time to hand off the budget when an
   owner is descheduled. Keep host re-entry and version 4 calls in the
