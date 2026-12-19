@@ -9,6 +9,7 @@
 #include "common/types.h"
 #include "common/version.h"
 #include "driver/tool.h"
+#include "experimental/scope.hpp"
 #include "host/wasi/wasimodule.h"
 #include "vm/component_vm.h"
 #include "vm/vm.h"
@@ -445,6 +446,7 @@ static int runComponent(
     struct DriverToolOptions &Opt,
     std::optional<std::chrono::system_clock::time_point> Timeout) noexcept {
   VM::ComponentVM CompVM(Conf);
+  cxx20::scope_exit Report([&] { CompVM.getStatistics().dumpToLog(Conf); });
 
   if (!registerLinkedModules(Opt, CompVM)) {
     return EXIT_FAILURE;
@@ -487,6 +489,7 @@ int Tool(struct DriverToolOptions &Opt) noexcept {
   std::ios::sync_with_stdio(false);
 
   Configure Conf = createConfigure(Opt);
+  Conf.getStatisticsConfigure().setAutomaticLogging(false);
 
   std::optional<std::chrono::system_clock::time_point> Timeout;
   if (Opt.TimeLim.value() > 0) {
@@ -570,6 +573,7 @@ int Tool(struct DriverToolOptions &Opt) noexcept {
     return runComponent(Conf, std::move(*CompAST), Opt, Timeout);
   }
   const auto &ModAST = std::get<std::unique_ptr<AST::Module>>(*Unit);
+  cxx20::scope_exit Report([&] { VM.getStatistics().dumpToLog(Conf); });
 
   // Get WASI module instance.
   Host::WasiModule *WasiMod = dynamic_cast<Host::WasiModule *>(

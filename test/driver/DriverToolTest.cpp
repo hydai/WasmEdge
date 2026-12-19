@@ -33,6 +33,7 @@
 #if !WASMEDGE_OS_WINDOWS
 #include <unistd.h>
 #endif
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1529,6 +1530,61 @@ TEST(DriverToolTest, Instantiate) {
             EXIT_SUCCESS);
 }
 
+TEST(DriverToolTest, Statistics) {
+  // Test the statistics report.
+  //
+  //   1.  Report the cumulative cost once after the reactor returns.
+  //   2.  Report once if initialization exhausts the budget.
+  //   3.  Omit the report when statistics are disabled.
+  //   4.  Report once when the start function fails.
+
+  // (module
+  //   (func $init nop)
+  //   (start $init)
+  //   (func (export "_initialize") nop)
+  //   (func (export "answer") (result i32) i32.const 42))
+  const std::array<uint8_t, 69> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+      0x00, 0x00, 0x60, 0x00, 0x01, 0x7f, 0x03, 0x04, 0x03, 0x00, 0x00, 0x01,
+      0x07, 0x18, 0x02, 0x0b, 0x5f, 0x69, 0x6e, 0x69, 0x74, 0x69, 0x61, 0x6c,
+      0x69, 0x7a, 0x65, 0x00, 0x01, 0x06, 0x61, 0x6e, 0x73, 0x77, 0x65, 0x72,
+      0x00, 0x02, 0x08, 0x01, 0x00, 0x0a, 0x0e, 0x03, 0x03, 0x00, 0x01, 0x0b,
+      0x03, 0x00, 0x01, 0x0b, 0x04, 0x00, 0x41, 0x2a, 0x0b};
+  const auto Path =
+      writeWasmToFile(Wasm.data(), Wasm.size(), "statistics.wasm");
+  std::vector<std::string> Costs;
+  WasmEdge::Log::setLoggingCallback([&](const spdlog::details::log_msg &Msg) {
+    std::string Line(Msg.payload.data(), Msg.payload.size());
+    if (Line.find("Gas costs:") != std::string::npos) {
+      Costs.push_back(std::move(Line));
+    }
+  });
+
+  // The start section, initializer and export cost two each.
+  EXPECT_EQ(
+      callRun({"--reactor", "--enable-gas-measuring", Path.c_str(), "answer"}),
+      EXIT_SUCCESS);
+  EXPECT_EQ(Costs, std::vector<std::string>{" Gas costs: 6"});
+
+  // Initialization fails after the third instruction.
+  Costs.clear();
+  EXPECT_NE(callRun({"--reactor", "--gas-limit=3", Path.c_str(), "answer"}),
+            EXIT_SUCCESS);
+  EXPECT_EQ(Costs, std::vector<std::string>{" Gas costs: 3"});
+
+  // No statistics requested.
+  Costs.clear();
+  EXPECT_EQ(callRun({"--reactor", Path.c_str(), "answer"}), EXIT_SUCCESS);
+  EXPECT_TRUE(Costs.empty());
+
+  // The start function fails before _initialize runs.
+  EXPECT_NE(callRun({"--reactor", "--gas-limit=1", Path.c_str(), "answer"}),
+            EXIT_SUCCESS);
+  EXPECT_EQ(Costs, std::vector<std::string>{" Gas costs: 1"});
+  WasmEdge::Log::setLoggingCallback(nullptr);
+  std::filesystem::remove(Path);
+}
+
 TEST(DriverToolTest, Run) {
   // Test the run subcommand.
   //
@@ -1862,6 +1918,14 @@ TEST(DriverToolTest, Run) {
         writeWasmToFile(NumericComponentWasm.data(),
                         NumericComponentWasm.size(), "numeric_component.wasm");
     const char *Path = PathStr.c_str();
+
+    // The component and its lifted core function share a budget.
+    EXPECT_EQ(callRun({"--enable-component", "--gas-limit=3", Path, "add-s32",
+                       "-3", "5"}),
+              128 + SIGABRT);
+    EXPECT_EQ(callRun({"--enable-component", "--gas-limit=4", Path, "add-s32",
+                       "-3", "5"}),
+              EXIT_SUCCESS);
 
     // A function takes its arguments in the types of its parameters.
     EXPECT_EQ(callRun({"--enable-component", Path, "add-s32", "-3", "5"}),
