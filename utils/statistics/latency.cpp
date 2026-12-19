@@ -95,22 +95,23 @@ int main(int Argc, char **Argv) {
     }
     auto Start = Clock::now();
     Go = true;
-    auto End = Start;
     for (unsigned I = 0; I < Size; ++I) {
       Workers[I].Thread.join();
-      End = std::max(End, Workers[I].End);
     }
     if (WasmEdge_StatisticsGetTotalCost(Stats) != Limit) {
       std::fprintf(stderr, "Unexpected shared gas total\n");
       return EXIT_FAILURE;
     }
-    auto &Times = Latency.front();
-    std::sort(Times.begin(), Times.end());
-    std::printf("%u %" PRIu64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64
-                " %" PRId64 " %" PRId64 "\n",
-                Size, Limit, Times[Calls / 2], Times[Calls * 95 / 100],
-                Times[Calls * 99 / 100], Times.back(),
-                nanos(Workers.front().End - Start), nanos(End - Start));
+    std::printf("%u %" PRIu64, Size, Limit);
+    for (unsigned I = 0; I < Size; ++I) {
+      auto &Times = Latency[I];
+      std::sort(Times.begin(), Times.end());
+      std::printf(" %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64,
+                  Times[Calls / 2], Times[Calls * 95 / 100],
+                  Times[Calls * 99 / 100], Times.back(),
+                  nanos(Workers[I].End - Start));
+    }
+    std::putchar('\n');
   }
 
   for (auto &W : Workers) {

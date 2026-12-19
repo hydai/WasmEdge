@@ -53,26 +53,28 @@ def main():
         )
         compile_aot(build, env[label], wasm, output / f"{label}.wasm", "g")
 
-    p99 = defaultdict(list)
-    with (output / "samples.csv").open("w", newline="") as stream:
+    first = defaultdict(list)
+    highest = defaultdict(list)
+    with (
+        (output / "samples.csv").open("w", newline="") as stream,
+        (output / "workers.csv").open("w", newline="") as details,
+    ):
         writer = csv.writer(stream)
-        writer.writerow(
-            [
-                "round",
-                "build",
-                "engine",
-                "short_iterations",
-                "long_iterations",
-                "workers",
-                "gas",
-                "p50_ns",
-                "p95_ns",
-                "p99_ns",
-                "max_ns",
-                "short_ns",
-                "group_ns",
-            ]
-        )
+        workers_writer = csv.writer(details)
+        columns = [
+            "round",
+            "build",
+            "engine",
+            "short_iterations",
+            "long_iterations",
+            "workers",
+            "gas",
+        ]
+        times = ["p50_ns", "p95_ns", "p99_ns", "max_ns"]
+        worker_times = [*times, "finish_ns"]
+        width = len(worker_times)
+        writer.writerow([*columns, *times, "short_ns", "group_ns"])
+        workers_writer.writerow([*columns, "worker", *worker_times])
         for block in range(args.rounds):
             for engine in ENGINES:
                 for label in labels[::-1] if block % 2 else labels:
@@ -91,43 +93,56 @@ def main():
                     if len(rows) != 2:
                         raise ValueError(f"Invalid output for {engine} {label}")
                     for workers, row in zip((2, 4), rows):
-                        values = [int(value) for value in row.split()]
-                        size, gas, *times = values
+                        size, gas, *values = map(int, row.split())
                         expected = 1024 * (
                             6 * args.short_iterations
                             + 2
                             + (workers - 1) * (6 * args.long_iterations + 2)
                         )
+                        samples = [
+                            values[i : i + width] for i in range(0, len(values), width)
+                        ]
                         if (
                             size != workers
                             or gas != expected
-                            or len(times) != 6
-                            or times != sorted(times)
+                            or len(values) != workers * width
+                            or any(t[0] < 0 or t != sorted(t) for t in samples)
                         ):
                             raise ValueError(
                                 f"Invalid sample for {engine} {label} {row}"
                             )
-                        writer.writerow(
-                            [
-                                block,
-                                label,
-                                engine,
-                                args.short_iterations,
-                                args.long_iterations,
-                                *values,
-                            ]
+                        group = [
+                            block,
+                            label,
+                            engine,
+                            args.short_iterations,
+                            args.long_iterations,
+                            size,
+                            gas,
+                        ]
+                        for index, sample in enumerate(samples):
+                            workers_writer.writerow([*group, index, *sample])
+                        end = max(t[-1] for t in samples)
+                        writer.writerow([*group, *samples[0], end])
+                        first[engine, workers, label].append(samples[0][2])
+                        highest[engine, workers, label].append(
+                            max(t[2] for t in samples)
                         )
-                        p99[engine, workers, label].append(times[2])
             stream.flush()
+            details.flush()
 
-    print("Median p99 for the first worker in microseconds")
-    print("Engine  Workers  Baseline  Candidate")
-    for engine in ENGINES:
-        for workers in (2, 4):
-            before, after = (
-                median(p99[engine, workers, label]) / 1000 for label in labels
-            )
-            print(f"{engine:7} {workers:7} {before:9.2f} {after:10.2f}")
+    for title, series in [
+        ("Median p99 for the first worker", first),
+        ("Median of the highest worker p99 per round", highest),
+    ]:
+        print(f"{title} in microseconds")
+        print("Engine  Workers  Baseline  Candidate")
+        for engine in ENGINES:
+            for workers in (2, 4):
+                before, after = (
+                    median(series[engine, workers, label]) / 1000 for label in labels
+                )
+                print(f"{engine:7} {workers:7} {before:9.2f} {after:10.2f}")
 
 
 if __name__ == "__main__":
