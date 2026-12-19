@@ -870,13 +870,15 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //   2.  Check a call, its callee's final end and an unconditional back edge.
   //   3.  Join two paths at the end of a block before the back edge.
   //   4.  Charge a loop in one batch per iteration.
-  //   5.  Share a budget across concurrent loop invocations.
-  //   6.  Reject overflow in the total or in the combined cost.
-  //   7.  Check partial charges with a shared counter.
-  //   8.  Retry weighted concurrent charges near the maximum total.
-  //   9.  Mix short and long invocations on an exposed counter.
-  //  10.  Repeat equal-length calls near the maximum total.
-  //  11.  Keep a wide batch cost intact before the shared charge.
+  //   5.  Exit through the header or body with a value on the stack.
+  //   6.  Share a budget across concurrent loop invocations.
+  //   7.  Reject overflow in the total or in the combined cost.
+  //   8.  Check partial charges with a shared counter.
+  //   9.  Retry weighted concurrent charges near the maximum total.
+  //  10.  Mix short and long invocations on an exposed counter.
+  //  11.  Repeat equal-length calls near the maximum total.
+  //  12.  Keep a wide batch cost intact before the shared charge.
+  //  13.  Change the cost of a skipped write between calls.
 
   // (module
   //   (global (export "g") (mut i32) (i32.const 0))
@@ -907,24 +909,40 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //   (func (export "spin") (param i32)
   //     loop
   //       local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+  //     end)
+  //   (func (export "exit") (param i32) (result i32)
+  //     block (result i32)
+  //       loop
+  //         local.get 0 local.get 0 i32.eqz br_if 1
+  //         drop local.get 0 global.set 0
+  //         local.get 0 local.get 0 i32.const 2 i32.eq br_if 1
+  //         drop i32.const 7 global.set 0
+  //         local.get 0 i32.const 1 i32.sub local.set 0 br 0
+  //       end
+  //       unreachable
   //     end))
-  const std::array<Byte, 188> Wasm{
+  const std::array<Byte, 242> Wasm{
       0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60,
-      0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x06, 0x05, 0x00,
-      0x01, 0x01, 0x01, 0x01, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b,
-      0x07, 0x28, 0x06, 0x01, 0x67, 0x03, 0x00, 0x03, 0x64, 0x65, 0x63, 0x00,
-      0x00, 0x04, 0x6e, 0x65, 0x78, 0x74, 0x00, 0x01, 0x05, 0x61, 0x67, 0x61,
-      0x69, 0x6e, 0x00, 0x02, 0x04, 0x6a, 0x6f, 0x69, 0x6e, 0x00, 0x03, 0x04,
-      0x73, 0x70, 0x69, 0x6e, 0x00, 0x04, 0x0a, 0x6c, 0x05, 0x07, 0x00, 0x20,
-      0x00, 0x41, 0x01, 0x6b, 0x0b, 0x20, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41,
-      0x03, 0x46, 0x04, 0x40, 0x41, 0x02, 0x21, 0x00, 0x0c, 0x01, 0x0b, 0x20,
-      0x00, 0x24, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00,
-      0x0b, 0x0b, 0x15, 0x00, 0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x45, 0x0d,
-      0x01, 0x20, 0x00, 0x10, 0x00, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x0b,
-      0x1c, 0x00, 0x03, 0x40, 0x02, 0x40, 0x20, 0x00, 0x41, 0x02, 0x46, 0x0d,
-      0x00, 0x41, 0x01, 0x24, 0x00, 0x0b, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22,
-      0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x0e, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41,
-      0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b};
+      0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x07, 0x06, 0x00,
+      0x01, 0x01, 0x01, 0x01, 0x00, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00,
+      0x0b, 0x07, 0x2f, 0x07, 0x01, 0x67, 0x03, 0x00, 0x03, 0x64, 0x65, 0x63,
+      0x00, 0x00, 0x04, 0x6e, 0x65, 0x78, 0x74, 0x00, 0x01, 0x05, 0x61, 0x67,
+      0x61, 0x69, 0x6e, 0x00, 0x02, 0x04, 0x6a, 0x6f, 0x69, 0x6e, 0x00, 0x03,
+      0x04, 0x73, 0x70, 0x69, 0x6e, 0x00, 0x04, 0x04, 0x65, 0x78, 0x69, 0x74,
+      0x00, 0x05, 0x0a, 0x99, 0x01, 0x06, 0x07, 0x00, 0x20, 0x00, 0x41, 0x01,
+      0x6b, 0x0b, 0x20, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41, 0x03, 0x46, 0x04,
+      0x40, 0x41, 0x02, 0x21, 0x00, 0x0c, 0x01, 0x0b, 0x20, 0x00, 0x24, 0x00,
+      0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x15,
+      0x00, 0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x45, 0x0d, 0x01, 0x20, 0x00,
+      0x10, 0x00, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x0b, 0x1c, 0x00, 0x03,
+      0x40, 0x02, 0x40, 0x20, 0x00, 0x41, 0x02, 0x46, 0x0d, 0x00, 0x41, 0x01,
+      0x24, 0x00, 0x0b, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00,
+      0x0b, 0x0b, 0x0e, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22,
+      0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x2c, 0x00, 0x02, 0x7f, 0x03, 0x40, 0x20,
+      0x00, 0x20, 0x00, 0x45, 0x0d, 0x01, 0x1a, 0x20, 0x00, 0x24, 0x00, 0x20,
+      0x00, 0x20, 0x00, 0x41, 0x02, 0x46, 0x0d, 0x01, 0x1a, 0x41, 0x07, 0x24,
+      0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x00,
+      0x0b, 0x0b};
 
   Configure Conf;
   Conf.getStatisticsConfigure().setInstructionCounting(true);
@@ -955,17 +973,20 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     auto &Stats = VM.getStatistics();
     auto *Global = VM.getActiveModule()->findGlobalExports("g");
     ASSERT_NE(Global, nullptr);
-    const auto Run = [&](std::string_view Name, uint64_t Limit) {
+    const auto Run = [&](std::string_view Name, uint64_t Limit,
+                         uint32_t Arg = 3) {
       Stats.clear();
       Stats.setCostLimit(Limit);
       Global->getValue().emplace<uint32_t>(0U);
-      return VM.execute(Name, {ValVariant(3U)}, {ValType(TypeCode::I32)});
+      return VM.execute(Name, {ValVariant(Arg)}, {ValType(TypeCode::I32)});
     };
-    const auto Check = [&](std::string_view Name, uint64_t Length) {
+    const auto Check = [&](std::string_view Name, uint64_t Length,
+                           uint32_t Arg = 3) {
       SCOPED_TRACE(Name);
+      SCOPED_TRACE(Arg);
       for (uint64_t Limit = 0; Limit <= Length; ++Limit) {
         SCOPED_TRACE(Limit);
-        auto Result = Run(Name, Limit);
+        auto Result = Run(Name, Limit, Arg);
         ASSERT_EQ(static_cast<bool>(Result), Limit == Length);
         if (!Result) {
           EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
@@ -974,6 +995,16 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
         EXPECT_EQ(Stats.getInstrCount(), Limit < Length ? Limit + 1 : Length);
         if (Name == "join") {
           EXPECT_EQ(Global->getValue().get<uint32_t>(), Limit < 8 ? 0U : 1U);
+        }
+        if (Name == "exit") {
+          EXPECT_EQ(Global->getValue().get<uint32_t>(), Limit < 9    ? 0U
+                                                        : Limit < 17 ? Arg
+                                                        : Limit < 30 ? 7U
+                                                                     : 2U);
+          if (Result) {
+            ASSERT_EQ(Result->size(), 1U);
+            EXPECT_EQ((*Result)[0].first.get<uint32_t>(), Arg < 2 ? 0U : 2U);
+          }
         }
         if (Name == "next") {
           EXPECT_EQ(Global->getValue().get<uint32_t>(), Limit < 16   ? 0U
@@ -997,6 +1028,12 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
 
     // Each batch includes the loop and its backward branch.
     Check("spin", 20);
+
+    // Charge both exits on entry and after the deferred back edge.
+    Check("exit", 8, 0);
+    Check("exit", 29, 1);
+    Check("exit", 16, 2);
+    Check("exit", 37, 3);
 
     // Concurrent invocations share the exact limit or fall one unit short.
     const auto CheckShared = [&](std::string_view Name, uint32_t Iterations,
@@ -1093,6 +1130,24 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     EXPECT_EQ(Overflow.error(), ErrCode::Value::CostLimitExceeded);
     EXPECT_EQ(Counter.load(), UINT64_MAX);
     EXPECT_EQ(Stats.getInstrCount(), 2U);
+
+    // Only the first write runs when the second branch is taken.
+    std::fill(Weights.begin(), Weights.end(), 0);
+    Weights[static_cast<uint16_t>(OpCode::Global__set)] = UINT64_MAX;
+    Weights[static_cast<uint16_t>(OpCode::Br_if)] = 1;
+    ASSERT_TRUE(Run("exit", 1, 0));
+    EXPECT_EQ(Stats.getTotalCost(), 1U);
+    auto Rejected = Run("exit", UINT64_MAX, 2);
+    ASSERT_FALSE(Rejected);
+    EXPECT_EQ(Rejected.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), 1U);
+    EXPECT_EQ(Stats.getInstrCount(), 9U);
+    EXPECT_EQ(Global->getValue().get<uint32_t>(), 0U);
+    Weights[static_cast<uint16_t>(OpCode::Global__set)] = UINT64_MAX - 2;
+    ASSERT_TRUE(Run("exit", UINT64_MAX, 2));
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX);
+    EXPECT_EQ(Stats.getInstrCount(), 16U);
+    EXPECT_EQ(Global->getValue().get<uint32_t>(), 2U);
   }
 }
 

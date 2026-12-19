@@ -152,6 +152,7 @@ Expect<void> FunctionCompiler::compile(
 }
 
 static constexpr size_t MaxBatchSize = 16;
+static constexpr size_t MaxLoopSize = 64;
 
 static bool isBranchTarget(OpCode Code) noexcept {
   return Code == OpCode::Loop || Code == OpCode::End;
@@ -223,7 +224,6 @@ static AST::InstrView findLoopTail(AST::InstrView Instrs,
 }
 
 LLVM::Value FunctionCompiler::loopMemoryPages(AST::InstrView Instrs) noexcept {
-  constexpr size_t MaxLoopSize = 64;
   const auto End = Instrs.front().getJumpEnd();
   if (!End || End > MaxLoopSize || End >= Instrs.size() ||
       Instrs[End].getOpCode() != OpCode::End || Context.MemoryShared.empty() ||
@@ -279,7 +279,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       auto Curr = Builder.getInsertBlock();
       auto Loop = LLVM::BasicBlock::create(LLContext, F.Fn, "loop");
       auto EndLoop = LLVM::BasicBlock::create(LLContext, F.Fn, "loop.end");
-      Builder.createBr(Loop);
+      auto Entry = Builder.createBr(Loop);
 
       Builder.positionAtEnd(Loop);
       auto Type = Context.resolveBlockType(Instr.getBlockType());
@@ -303,6 +303,10 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
         }
       }
       enterBlock(Loop, EndLoop, {}, std::move(Args), std::move(Type));
+      if (Context.ChargeGas.Fn && LocalInstrCount && !IsLazyJIT &&
+          Instr.getJumpEnd() <= MaxLoopSize) {
+        ControlStack.back().CostInsertionPoint = Entry;
+      }
       return {};
     }
     case OpCode::If: {
@@ -1226,10 +1230,10 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
   while (!Instrs.empty()) {
     const auto Code = Instrs.front().getOpCode();
     LLVM::Value Pages;
-    if (Code == OpCode::Loop && LocalInstrCount && !Context.ChargeGas.Fn &&
-        !Interruptible && !isUnreachable()) {
+    if (Code == OpCode::Loop && LocalInstrCount && !Interruptible &&
+        !isUnreachable() && (!Context.ChargeGas.Fn || !IsLazyJIT)) {
       Pages = loopMemoryPages(Instrs);
-      if (Pages) {
+      if (Pages && !Context.ChargeGas.Fn) {
         const auto Body = Instrs.first(Instrs.front().getJumpEnd());
         if (auto Guard = descendingLoopGuard(Body, Pages)) {
           auto Fast = LLVM::BasicBlock::create(LLContext, F.Fn, "loop.fast");
@@ -1353,10 +1357,34 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
   }
   Batch.Offset =
       Size > 1 || Batch.Tail.Cost ? recordGasOps(Group) : LLContext.getInt64(0);
-  Batch.Cost = CostOf(Group.subspan(Prefix), Batch.Offset, Prefix);
-  if (Prefix) {
-    Batch.PrefixCost = CostOf(Group.first(Prefix), Batch.Offset);
+  const bool InLoop = Code != OpCode::Loop && !ControlStack.empty() &&
+                      ControlStack.back().Tail.Cost;
+  if (Prefix && LocalInstrCount && !IsLazyJIT && (Batch.Tail.Cost || InLoop)) {
+    const auto &Branch = Group[Prefix - 1];
+    if (Branch.getOpCode() == OpCode::Br_if) {
+      const auto Depth = std::count_if(
+          Group.begin(), Group.begin() + Prefix - 1,
+          [](const auto &Instr) { return Instr.getOpCode() == OpCode::Block; });
+      Batch.SplitExit =
+          Branch.getJump().TargetIndex > static_cast<uint32_t>(Depth);
+    }
+  }
+
+  const auto Entry =
+      InLoop ? ControlStack.back().CostInsertionPoint : LLVM::Value{};
+  LLVM::BasicBlock Here;
+  if (Entry) {
+    Here = Builder.getInsertBlock();
+    Builder.positionBefore(Entry);
+  }
+  const auto Skip = Batch.SplitExit ? 0 : Prefix;
+  Batch.Cost = CostOf(Group.subspan(Skip), Batch.Offset, Skip);
+  if (Skip) {
+    Batch.PrefixCost = CostOf(Group.first(Skip), Batch.Offset);
     Batch.Cost = Builder.createAdd(Batch.PrefixCost, Batch.Cost);
+  }
+  if (Entry) {
+    Builder.positionAtEnd(Here);
   }
   return Batch;
 }
@@ -1394,26 +1422,47 @@ LLVM::Value FunctionCompiler::recordGasOps(AST::InstrView Instrs) noexcept {
 void FunctionCompiler::accountInstructions(const GasBatch &Batch,
                                            LLVM::Value UsePrefix) noexcept {
   auto Cost = Batch.Cost;
-  if (!Cost && !LocalInstrCount) {
+  if (!Cost) {
+    if (LocalInstrCount) {
+      emitMetering(LLContext.getInt64(Batch.Instrs.size()), {}, {});
+    }
     return;
   }
   auto Instrs = Batch.Instrs;
   auto Size = LLContext.getInt64(Instrs.size());
-  if (UsePrefix) {
+  auto Offset = Batch.Offset;
+  const auto &Tail = Batch.Tail;
+  if (Tail.Cost) {
+    Offset = Builder.createSelect(Tail.Backedge, Tail.Offset, Offset);
+  }
+  const auto IncludeTail = [&](LLVM::Value Value, LLVM::Value Extra) {
+    return Tail.Cost
+               ? Builder.createSelect(Tail.Backedge,
+                                      Builder.createAdd(Value, Extra), Value)
+               : Value;
+  };
+  auto TailSize = LLContext.getInt64(Tail.Instrs.size());
+  LLVM::BasicBlock Done;
+  if (Batch.SplitExit) {
+    auto Exit = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_exit");
+    auto Next = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_continue");
+    Done = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_join");
+    Builder.createCondBr(Builder.createLikely(Builder.createNot(UsePrefix)),
+                         Next, Exit);
+    Builder.positionAtEnd(Exit);
+    auto Length = IncludeTail(LLContext.getInt64(Batch.PrefixSize), TailSize);
+    auto Sum = Builder.createCall(
+        Context.SumGas, {F.Fn.getFirstParam().getNextParam(), Offset, Length});
+    emitMetering(Length, Sum, Offset);
+    Builder.createBr(Done);
+    Builder.positionAtEnd(Next);
+  } else if (UsePrefix) {
     Size = Builder.createSelect(UsePrefix, LLContext.getInt64(Batch.PrefixSize),
                                 Size);
     Cost = Builder.createSelect(UsePrefix, Batch.PrefixCost, Cost);
   }
-  auto Offset = Batch.Offset;
-  if (Batch.Tail.Cost) {
-    const auto &Tail = Batch.Tail;
-    auto Combined =
-        Builder.createAdd(Size, LLContext.getInt64(Tail.Instrs.size()));
-    Offset = Builder.createSelect(Tail.Backedge, Tail.Offset, Offset);
-    Size = Builder.createSelect(Tail.Backedge, Combined, Size);
-    Cost = Builder.createSelect(Tail.Backedge,
-                                Builder.createAdd(Cost, Tail.Cost), Cost);
-  }
+  Size = IncludeTail(Size, TailSize);
+  Cost = IncludeTail(Cost, Tail.Cost);
   auto Inline = GasInlining::None;
   if (Instrs.front().getOpCode() == OpCode::Loop) {
     const bool WholeLoop =
@@ -1428,6 +1477,10 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
     Inline = GasInlining::Exclusive;
   }
   emitMetering(Size, Cost, Offset, Inline);
+  if (Done) {
+    Builder.createBr(Done);
+    Builder.positionAtEnd(Done);
+  }
 }
 
 void FunctionCompiler::emitMetering(LLVM::Value Size, LLVM::Value Cost,

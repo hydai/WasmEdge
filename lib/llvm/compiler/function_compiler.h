@@ -27,6 +27,7 @@ class FunctionCompiler {
     LLVM::Value PrefixCost{};
     LLVM::Value Offset{};
     LoopTail Tail{};
+    bool SplitExit = false;
   };
 
 public:
@@ -304,6 +305,7 @@ private:
     LLVM::BasicBlock ElseBlock;
     LLVM::BasicBlock TryDispatchBB;
     LoopTail Tail{};
+    LLVM::Value CostInsertionPoint;
     LLVM::Value MemoryPages;
     bool MemoryChecked = false;
     std::vector<LLVM::Value> Args;
