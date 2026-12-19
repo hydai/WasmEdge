@@ -343,7 +343,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       Builder.positionAtEnd(Entry.ElseBlock);
       const AST::InstrView Else{&Instr, 1};
       emitMetering(LLContext.getInt64(1), batchCost(Else),
-                   LLContext.getInt64(0), false);
+                   LLContext.getInt64(0));
       enterBlock(Entry.JumpBlock, {}, {}, std::move(Entry.Args),
                  std::move(Entry.Type), std::move(Entry.ReturnPHI));
       return {};
@@ -1204,7 +1204,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
         return canDeferCharge(Instr.getOpCode());
       })) {
     emitMetering(LLContext.getInt64(Instrs.size()), batchCost(Instrs),
-                 recordGasOps(Instrs), false);
+                 recordGasOps(Instrs));
     for (const auto &Instr : Instrs) {
       EXPECTED_TRY(Dispatch(Instr));
     }
@@ -1231,7 +1231,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
             ++Count;
             const auto Op = Instr.getOpCode();
             if (Op == OpCode::Br_if || Op == OpCode::Br) {
-              emitMetering(LLContext.getInt64(Count), {}, {}, false);
+              emitMetering(LLContext.getInt64(Count), {}, {});
               Count = 0;
             }
             EXPECTED_TRY(Dispatch(Instr));
@@ -1254,7 +1254,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       }
       if (Tail.Instrs.back().getOpCode() == OpCode::Br_if) {
         emitMetering(LLContext.getInt64(Tail.Instrs.size()), Tail.Cost,
-                     Tail.Offset, false);
+                     Tail.Offset);
       }
       Instrs = Instrs.subspan(Tail.Instrs.size());
       continue;
@@ -1402,15 +1402,22 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
     Cost = Builder.createSelect(Tail.Backedge,
                                 Builder.createAdd(Cost, Tail.Cost), Cost);
   }
-  const bool InlineCharge = Instrs.front().getOpCode() == OpCode::Loop ||
-                            (Batch.PrefixSize && !ControlStack.empty() &&
-                             ControlStack.back().Tail.Cost);
-  emitMetering(Size, Cost, Offset, InlineCharge);
+  auto Inline = GasInlining::None;
+  if (Instrs.front().getOpCode() == OpCode::Loop) {
+    const bool WholeLoop =
+        !Batch.PrefixSize && Instrs.front().getJumpEnd() == Instrs.size();
+    Inline =
+        WholeLoop && !IsLazyJIT ? GasInlining::Both : GasInlining::Exclusive;
+  } else if (Batch.PrefixSize && !ControlStack.empty() &&
+             ControlStack.back().Tail.Cost) {
+    Inline = GasInlining::Exclusive;
+  }
+  emitMetering(Size, Cost, Offset, Inline);
 }
 
 void FunctionCompiler::emitMetering(LLVM::Value Size, LLVM::Value Cost,
                                     LLVM::Value Offset,
-                                    bool InlineCharge) noexcept {
+                                    GasInlining Inline) noexcept {
   auto Count = LLContext.getInt64(0);
   if (LocalInstrCount) {
     Count = Builder.createLoad(Context.Int64Ty, LocalInstrCount);
@@ -1420,12 +1427,12 @@ void FunctionCompiler::emitMetering(LLVM::Value Size, LLVM::Value Cost,
     return;
   }
   LLVM::BasicBlock Done;
-  if (InlineCharge) {
+  if (Inline != GasInlining::None) {
     Done = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_done");
     auto Retry = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_retry");
-    Context.emitExclusiveCharge(Builder, F.Fn, Context.getGas(Builder, ExecCtx),
-                                Context.getGasLimit(Builder, ExecCtx), Cost,
-                                Done, Retry);
+    Context.emitGasCharge(Builder, F.Fn, Context.getGas(Builder, ExecCtx),
+                          Context.getGasLimit(Builder, ExecCtx), Cost, Done,
+                          Retry, Inline == GasInlining::Both);
     Builder.positionAtEnd(Retry);
   }
   Builder.createCall(Context.ChargeGas, {F.Fn.getFirstParam().getNextParam(),

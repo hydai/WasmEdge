@@ -25,6 +25,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -868,8 +869,10 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //   1.  Distinguish an early back edge from the one following a write.
   //   2.  Check a call, its callee's final end and an unconditional back edge.
   //   3.  Join two paths at the end of a block before the back edge.
-  //   4.  Share a budget across concurrent loop invocations.
-  //   5.  Reject overflow in the total or in the combined cost.
+  //   4.  Charge a loop in one batch per iteration.
+  //   5.  Share a budget across concurrent loop invocations.
+  //   6.  Reject overflow in the total or in the combined cost.
+  //   7.  Check partial charges with a shared counter.
 
   // (module
   //   (global (export "g") (mut i32) (i32.const 0))
@@ -896,22 +899,28 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //         i32.const 1 global.set 0
   //       end
   //       local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+  //     end)
+  //   (func (export "spin") (param i32)
+  //     loop
+  //       local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
   //     end))
-  const std::array<Byte, 165> Wasm{
+  const std::array<Byte, 188> Wasm{
       0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60,
-      0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x05, 0x04, 0x00,
-      0x01, 0x01, 0x01, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07,
-      0x21, 0x05, 0x01, 0x67, 0x03, 0x00, 0x03, 0x64, 0x65, 0x63, 0x00, 0x00,
-      0x04, 0x6e, 0x65, 0x78, 0x74, 0x00, 0x01, 0x05, 0x61, 0x67, 0x61, 0x69,
-      0x6e, 0x00, 0x02, 0x04, 0x6a, 0x6f, 0x69, 0x6e, 0x00, 0x03, 0x0a, 0x5d,
-      0x04, 0x07, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x0b, 0x20, 0x00, 0x03,
-      0x40, 0x20, 0x00, 0x41, 0x03, 0x46, 0x04, 0x40, 0x41, 0x02, 0x21, 0x00,
-      0x0c, 0x01, 0x0b, 0x20, 0x00, 0x24, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b,
-      0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x15, 0x00, 0x02, 0x40, 0x03, 0x40,
-      0x20, 0x00, 0x45, 0x0d, 0x01, 0x20, 0x00, 0x10, 0x00, 0x21, 0x00, 0x0c,
-      0x00, 0x0b, 0x0b, 0x0b, 0x1c, 0x00, 0x03, 0x40, 0x02, 0x40, 0x20, 0x00,
-      0x41, 0x02, 0x46, 0x0d, 0x00, 0x41, 0x01, 0x24, 0x00, 0x0b, 0x20, 0x00,
-      0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b};
+      0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x06, 0x05, 0x00,
+      0x01, 0x01, 0x01, 0x01, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b,
+      0x07, 0x28, 0x06, 0x01, 0x67, 0x03, 0x00, 0x03, 0x64, 0x65, 0x63, 0x00,
+      0x00, 0x04, 0x6e, 0x65, 0x78, 0x74, 0x00, 0x01, 0x05, 0x61, 0x67, 0x61,
+      0x69, 0x6e, 0x00, 0x02, 0x04, 0x6a, 0x6f, 0x69, 0x6e, 0x00, 0x03, 0x04,
+      0x73, 0x70, 0x69, 0x6e, 0x00, 0x04, 0x0a, 0x6c, 0x05, 0x07, 0x00, 0x20,
+      0x00, 0x41, 0x01, 0x6b, 0x0b, 0x20, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41,
+      0x03, 0x46, 0x04, 0x40, 0x41, 0x02, 0x21, 0x00, 0x0c, 0x01, 0x0b, 0x20,
+      0x00, 0x24, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00,
+      0x0b, 0x0b, 0x15, 0x00, 0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x45, 0x0d,
+      0x01, 0x20, 0x00, 0x10, 0x00, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x0b,
+      0x1c, 0x00, 0x03, 0x40, 0x02, 0x40, 0x20, 0x00, 0x41, 0x02, 0x46, 0x0d,
+      0x00, 0x41, 0x01, 0x24, 0x00, 0x0b, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22,
+      0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x0e, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41,
+      0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b};
 
   Configure Conf;
   Conf.getStatisticsConfigure().setInstructionCounting(true);
@@ -982,36 +991,44 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     // One iteration branches to the end of the inner block.
     Check("join", 42);
 
+    // Each batch includes the loop and its backward branch.
+    Check("spin", 20);
+
     // Concurrent invocations share the exact limit or fall one unit short.
-    for (const uint64_t Shortfall : {0U, 1U}) {
-      constexpr uint32_t Iterations = 2048;
-      std::array<std::thread, 4> Workers;
-      const uint64_t Total = Workers.size() * (Iterations * 12U + 7U);
-      Stats.clear();
-      Stats.setCostLimit(Total - Shortfall);
-      std::atomic<size_t> Ready{0};
-      std::atomic<size_t> Failed{0};
-      for (auto &Worker : Workers) {
-        Worker = std::thread([&] {
-          ++Ready;
-          while (Ready.load() < Workers.size()) {
-            std::this_thread::yield();
-          }
-          auto Result = VM.execute("again", {ValVariant(Iterations)},
-                                   {ValType(TypeCode::I32)});
-          if (!Result) {
-            EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
-            ++Failed;
-          }
-        });
+    constexpr uint32_t Iterations = 2048;
+    const auto CheckShared = [&](std::string_view Name, uint64_t Cost) {
+      SCOPED_TRACE(Name);
+      for (const uint64_t Shortfall : {0U, 1U}) {
+        std::array<std::thread, 4> Workers;
+        const uint64_t Total = Workers.size() * Cost;
+        Stats.clear();
+        Stats.setCostLimit(Total - Shortfall);
+        std::atomic<size_t> Ready{0};
+        std::atomic<size_t> Failed{0};
+        for (auto &Worker : Workers) {
+          Worker = std::thread([&] {
+            ++Ready;
+            while (Ready.load() < Workers.size()) {
+              std::this_thread::yield();
+            }
+            auto Result = VM.execute(Name, {ValVariant(Iterations)},
+                                     {ValType(TypeCode::I32)});
+            if (!Result) {
+              EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+              ++Failed;
+            }
+          });
+        }
+        for (auto &Worker : Workers) {
+          Worker.join();
+        }
+        EXPECT_EQ(Failed.load(), Shortfall);
+        EXPECT_EQ(Stats.getTotalCost(), Total - Shortfall);
+        EXPECT_EQ(Stats.getInstrCount(), Total);
       }
-      for (auto &Worker : Workers) {
-        Worker.join();
-      }
-      EXPECT_EQ(Failed.load(), Shortfall);
-      EXPECT_EQ(Stats.getTotalCost(), Total - Shortfall);
-      EXPECT_EQ(Stats.getInstrCount(), Total);
-    }
+    };
+    CheckShared("again", Iterations * 12U + 7U);
+    CheckShared("spin", Iterations * 6U + 2U);
 
     // The first header fits. The next one overflows after the back edge.
     Stats.setCostTable({});
@@ -1031,6 +1048,12 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
     EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX - 1);
     EXPECT_EQ(Stats.getInstrCount(), 13U);
+
+    // A mutable reference keeps subsequent invocations on the shared path.
+    std::fill(Weights.begin(), Weights.end(), 1);
+    auto &Counter = Stats.getTotalCostRef();
+    Check("spin", 20);
+    EXPECT_EQ(Counter.load(), 20U);
   }
 }
 

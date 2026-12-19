@@ -138,15 +138,25 @@ Compiler::CompileContext::CompileContext(LLVM::Context C, LLVM::Module &M,
   compileTrap();
 }
 
-LLVM::Value Compiler::CompileContext::emitExclusiveCharge(
+LLVM::Value Compiler::CompileContext::emitGasCharge(
     LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
     LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
-    LLVM::BasicBlock Fail) noexcept {
+    LLVM::BasicBlock Fail, bool InlineShared) noexcept {
   using Budget = Statistics::ExecutionBudget;
   auto State = Builder.createLoad(
       Int64Ty, Builder.createConstInBoundsGEP1_64(Int64Ty, Total, 1));
   State.setAlignment(8);
   State.setOrdering(LLVMAtomicOrderingMonotonic);
+  if (InlineShared) {
+    auto Owned = LLVM::BasicBlock::create(LLContext, Fn, "gas_owner");
+    auto Shared = LLVM::BasicBlock::create(LLContext, Fn, "gas_shared");
+    auto HasOwner =
+        Builder.createICmpUGE(State, LLContext.getInt64(Budget::Exclusive));
+    Builder.createCondBr(Builder.createLikely(HasOwner), Owned, Shared);
+    Builder.positionAtEnd(Shared);
+    emitSharedCharge(Builder, Fn, Total, Limit, Cost, Success, Fail);
+    Builder.positionAtEnd(Owned);
+  }
   auto Alone =
       Builder.createICmpEQ(State, LLContext.getInt64(Budget::SoleWriter));
   auto Old = Builder.createLoad(Int64Ty, Total);
@@ -278,8 +288,7 @@ void Compiler::CompileContext::compileGasCharge(
   auto Limit = getGasLimit(Builder, Exec);
   using Budget = Statistics::ExecutionBudget;
   auto Check = LLVM::BasicBlock::create(LLContext, Fn, "gas_check_owner");
-  auto State =
-      emitExclusiveCharge(Builder, Fn, Gas, Limit, Sum, Success, Check);
+  auto State = emitGasCharge(Builder, Fn, Gas, Limit, Sum, Success, Check);
   Builder.positionAtEnd(Check);
   auto Pending =
       Builder.createICmpUGT(State, LLContext.getInt64(Budget::SoleWriter));

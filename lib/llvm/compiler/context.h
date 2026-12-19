@@ -119,10 +119,11 @@ struct Compiler::CompileContext {
   LLVM::FunctionCallee SumGas;
   std::vector<uint16_t> GasOps;
   void declareGasCharge() noexcept;
-  LLVM::Value emitExclusiveCharge(LLVM::Builder &Builder, LLVM::Value Fn,
-                                  LLVM::Value Total, LLVM::Value Limit,
-                                  LLVM::Value Cost, LLVM::BasicBlock Success,
-                                  LLVM::BasicBlock Fail) noexcept;
+  LLVM::Value emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn,
+                            LLVM::Value Total, LLVM::Value Limit,
+                            LLVM::Value Cost, LLVM::BasicBlock Success,
+                            LLVM::BasicBlock Fail,
+                            bool InlineShared = false) noexcept;
   void emitSharedCharge(LLVM::Builder &Builder, LLVM::Value Fn,
                         LLVM::Value Total, LLVM::Value Limit, LLVM::Value Cost,
                         LLVM::BasicBlock Success,
