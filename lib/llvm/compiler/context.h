@@ -116,6 +116,7 @@ struct Compiler::CompileContext {
   LLVM::Value IntrinsicsTable;
   LLVM::FunctionCallee Trap;
   LLVM::FunctionCallee ChargeGas;
+  LLVM::FunctionCallee SumGas;
   std::vector<uint16_t> GasOps;
   void declareGasCharge() noexcept;
   void emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,

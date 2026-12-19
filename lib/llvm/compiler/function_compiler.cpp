@@ -145,12 +145,8 @@ static bool isBranchTarget(OpCode Code) noexcept {
   return Code == OpCode::Loop || Code == OpCode::End;
 }
 
-static bool canContinueGasBatch(OpCode Code, bool Interruptible) noexcept {
+static bool canDeferCharge(OpCode Code) noexcept {
   switch (Code) {
-  case OpCode::Block:
-  case OpCode::Loop:
-    return !Interruptible;
-  case OpCode::End:
   case OpCode::Nop:
   case OpCode::Drop:
   case OpCode::Select:
@@ -176,8 +172,47 @@ static bool canContinueGasBatch(OpCode Code, bool Interruptible) noexcept {
   }
 }
 
+static bool canContinueGasBatch(OpCode Code, bool Interruptible) noexcept {
+  return Code == OpCode::End ||
+         (!Interruptible && (Code == OpCode::Block || Code == OpCode::Loop)) ||
+         canDeferCharge(Code);
+}
+
+static AST::InstrView findLoopTail(AST::InstrView Instrs,
+                                   size_t HeaderSize) noexcept {
+  const auto End = Instrs.front().getJumpEnd();
+  if (End <= HeaderSize || End >= Instrs.size() ||
+      Instrs[End].getOpCode() != OpCode::End) {
+    return {};
+  }
+  const auto &Branch = Instrs[End - 1];
+  if ((Branch.getOpCode() != OpCode::Br &&
+       Branch.getOpCode() != OpCode::Br_if) ||
+      Branch.getJump().TargetIndex != 0) {
+    return {};
+  }
+  for (size_t Start = End - 1;
+       Start >= HeaderSize && End - Start <= MaxBatchSize; --Start) {
+    const auto Code = Instrs[Start - 1].getOpCode();
+    if ((Code >= OpCode::I32__store && Code <= OpCode::I64__store32) ||
+        Code == OpCode::Call || Code == OpCode::Call_indirect ||
+        Code == OpCode::Call_ref || Code == OpCode::Global__set) {
+      return Instrs.subspan(Start, End - Start);
+    }
+    if (Code == OpCode::End && End - Start < MaxBatchSize &&
+        Start > HeaderSize) {
+      return Instrs.subspan(Start - 1, End - Start + 1);
+    }
+    if (!canDeferCharge(Code)) {
+      break;
+    }
+  }
+  return {};
+}
+
 Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
-  auto Dispatch = [this](const AST::Instruction &Instr) -> Expect<void> {
+  auto Dispatch = [this](const AST::Instruction &Instr,
+                         bool FromTail = false) -> Expect<void> {
     switch (Instr.getOpCode()) {
     // Control instructions (for blocks)
     case OpCode::Block: {
@@ -283,7 +318,8 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       auto Entry = leaveBlock();
       Builder.positionAtEnd(Entry.ElseBlock);
       const AST::InstrView Else{&Instr, 1};
-      accountInstructions({Else, batchCost(Else)});
+      emitMetering(LLContext.getInt64(1), batchCost(Else),
+                   LLContext.getInt64(0), false);
       enterBlock(Entry.JumpBlock, {}, {}, std::move(Entry.Args),
                  std::move(Entry.Type), std::move(Entry.ReturnPHI));
       return {};
@@ -316,7 +352,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       break;
     case OpCode::Br: {
       const auto Label = Instr.getJump().TargetIndex;
-      setLableJumpPHI(Label);
+      setLableJumpPHI(Label, FromTail);
       Builder.createBr(getLabel(Label));
       setUnreachable();
       Builder.positionAtEnd(
@@ -326,7 +362,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
     case OpCode::Br_if: {
       const auto Label = Instr.getJump().TargetIndex;
       auto Cond = Builder.createICmpNE(stackPop(), LLContext.getInt32(0));
-      setLableJumpPHI(Label);
+      setLableJumpPHI(Label, FromTail);
       auto Next = LLVM::BasicBlock::create(LLContext, F.Fn, "br_if.end");
       Builder.createCondBr(Cond, getLabel(Label), Next);
       Builder.positionAtEnd(Next);
@@ -1137,38 +1173,51 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
     return {};
   };
 
+  if (Context.ChargeGas.Fn && !Instrs.empty() &&
+      Instrs.size() <= MaxBatchSize &&
+      Instrs.back().getOpCode() == OpCode::End &&
+      std::all_of(Instrs.begin(), Instrs.end() - 1, [](const auto &Instr) {
+        return canDeferCharge(Instr.getOpCode());
+      })) {
+    emitMetering(LLContext.getInt64(Instrs.size()), batchCost(Instrs),
+                 recordGasOps(Instrs), false);
+    for (const auto &Instr : Instrs) {
+      EXPECTED_TRY(Dispatch(Instr));
+    }
+    return {};
+  }
+
   while (!Instrs.empty()) {
     const auto Code = Instrs.front().getOpCode();
     if (Code == OpCode::End) {
       EXPECTED_TRY(Dispatch(Instrs.front()));
     }
-    size_t Size = 1;
-    size_t Prefix = 0;
-    if (Context.ChargeGas.Fn) {
-      while (Size < Instrs.size() && Size < MaxBatchSize &&
-             !isBranchTarget(Instrs[Size].getOpCode())) {
-        const auto &Prev = Instrs[Size - 1];
-        const auto Op = Prev.getOpCode();
-        if (!canContinueGasBatch(Op, Interruptible)) {
-          const bool Load = Op >= OpCode::I32__load &&
-                            Op <= OpCode::I64__load32_u &&
-                            !Context.MemoryShared[Prev.getTargetIndex()];
-          if (Prefix || isUnreachable() || (Op != OpCode::Br_if && !Load)) {
-            break;
-          }
-          Prefix = Size;
-        }
-        ++Size;
+    if (Context.ChargeGas.Fn && !ControlStack.empty() &&
+        ControlStack.back().Tail.Instrs.data() == Instrs.data()) {
+      const auto Tail = ControlStack.back().Tail;
+      for (const auto &Instr :
+           Tail.Instrs.subspan(Code == OpCode::End ? 1 : 0)) {
+        EXPECTED_TRY(Dispatch(Instr, true));
       }
+      if (Tail.Instrs.back().getOpCode() == OpCode::Br_if) {
+        emitMetering(LLContext.getInt64(Tail.Instrs.size()), Tail.Cost,
+                     Tail.Offset, false);
+      }
+      Instrs = Instrs.subspan(Tail.Instrs.size());
+      continue;
     }
-    const auto Group = Instrs.first(Size);
-    GasBatch Batch{Group, batchCost(Group.subspan(Prefix)), Prefix};
-    if (Prefix) {
-      Batch.PrefixCost = batchCost(Group.first(Prefix));
-      Batch.Cost = Builder.createAdd(Batch.PrefixCost, Batch.Cost);
-    }
+    auto Batch = Context.ChargeGas.Fn ? makeGasBatch(Instrs)
+                                      : GasBatch{Instrs.first(1), {}};
+    const auto Size = Batch.Instrs.size();
+    const auto Prefix = Batch.PrefixSize;
     if (Code == OpCode::Loop) {
+      auto Preheader = Builder.getInsertBlock();
       EXPECTED_TRY(Dispatch(Instrs.front()));
+      if (Batch.Tail.Cost) {
+        Batch.Tail.Backedge = Builder.createPHI(LLContext.getInt1Ty());
+        Batch.Tail.Backedge.addIncoming(LLContext.getFalse(), Preheader);
+        ControlStack.back().Tail = Batch.Tail;
+      }
     }
     size_t I = isBranchTarget(Code) ? 1 : 0;
     if (!Prefix) {
@@ -1196,6 +1245,56 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
   return {};
 }
 
+FunctionCompiler::GasBatch
+FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
+  const auto Code = Instrs.front().getOpCode();
+  size_t Size = 1;
+  size_t Prefix = 0;
+  while (Size < Instrs.size() && Size < MaxBatchSize &&
+         !isBranchTarget(Instrs[Size].getOpCode())) {
+    const auto &Prev = Instrs[Size - 1];
+    const auto Op = Prev.getOpCode();
+    if (!canContinueGasBatch(Op, Interruptible)) {
+      const bool Load = Op >= OpCode::I32__load &&
+                        Op <= OpCode::I64__load32_u &&
+                        !Context.MemoryShared[Prev.getTargetIndex()];
+      if (Prefix || isUnreachable() || (Op != OpCode::Br_if && !Load)) {
+        break;
+      }
+      Prefix = Size;
+    }
+    ++Size;
+  }
+  const auto Group = Instrs.first(Size);
+  GasBatch Batch{Group, {}, Prefix};
+  const auto CostOf = [&](AST::InstrView Ops, LLVM::Value Offset,
+                          size_t Skip = 0) {
+    constexpr size_t MinOutlinedSize = 4;
+    if (Code == OpCode::Loop && Ops.size() >= MinOutlinedSize) {
+      return Builder.createCall(
+          Context.SumGas, {F.Fn.getFirstParam().getNextParam(),
+                           Builder.createAdd(Offset, LLContext.getInt64(Skip)),
+                           LLContext.getInt64(Ops.size())});
+    }
+    return batchCost(Ops);
+  };
+  if (Code == OpCode::Loop && !Interruptible && !isUnreachable()) {
+    Batch.Tail.Instrs = findLoopTail(Instrs, Size);
+    if (!Batch.Tail.Instrs.empty()) {
+      Batch.Tail.Offset = recordGasOps(Batch.Tail.Instrs);
+      Batch.Tail.Cost = CostOf(Batch.Tail.Instrs, Batch.Tail.Offset);
+    }
+  }
+  Batch.Offset =
+      Size > 1 || Batch.Tail.Cost ? recordGasOps(Group) : LLContext.getInt64(0);
+  Batch.Cost = CostOf(Group.subspan(Prefix), Batch.Offset, Prefix);
+  if (Prefix) {
+    Batch.PrefixCost = CostOf(Group.first(Prefix), Batch.Offset);
+    Batch.Cost = Builder.createAdd(Batch.PrefixCost, Batch.Cost);
+  }
+  return Batch;
+}
+
 LLVM::Value FunctionCompiler::instructionCost(OpCode Code) noexcept {
   auto Table = Context.getCostTable(Builder, ExecCtx);
   auto Ptr = Builder.createConstInBoundsGEP2_64(
@@ -1218,6 +1317,14 @@ LLVM::Value FunctionCompiler::batchCost(AST::InstrView Instrs) noexcept {
   return Sum;
 }
 
+LLVM::Value FunctionCompiler::recordGasOps(AST::InstrView Instrs) noexcept {
+  const auto Offset = LLContext.getInt64(Context.GasOps.size());
+  for (const auto &Instr : Instrs) {
+    Context.GasOps.push_back(static_cast<uint16_t>(Instr.getOpCode()));
+  }
+  return Offset;
+}
+
 void FunctionCompiler::accountInstructions(const GasBatch &Batch,
                                            LLVM::Value UsePrefix) noexcept {
   auto Cost = Batch.Cost;
@@ -1231,6 +1338,21 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
                                 Size);
     Cost = Builder.createSelect(UsePrefix, Batch.PrefixCost, Cost);
   }
+  auto Offset = Batch.Offset;
+  if (Batch.Tail.Cost) {
+    const auto &Tail = Batch.Tail;
+    auto Combined =
+        Builder.createAdd(Size, LLContext.getInt64(Tail.Instrs.size()));
+    Offset = Builder.createSelect(Tail.Backedge, Tail.Offset, Offset);
+    Size = Builder.createSelect(Tail.Backedge, Combined, Size);
+    Cost = Builder.createSelect(Tail.Backedge,
+                                Builder.createAdd(Cost, Tail.Cost), Cost);
+  }
+  emitMetering(Size, Cost, Offset, Instrs.front().getOpCode() == OpCode::Loop);
+}
+
+void FunctionCompiler::emitMetering(LLVM::Value Size, LLVM::Value Cost,
+                                    LLVM::Value Offset, bool Loop) noexcept {
   auto Count = LLContext.getInt64(0);
   if (LocalInstrCount) {
     Count = Builder.createLoad(Context.Int64Ty, LocalInstrCount);
@@ -1239,14 +1361,8 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
   if (!Cost) {
     return;
   }
-  auto Offset = LLContext.getInt64(Context.GasOps.size());
-  if (Instrs.size() > 1) {
-    for (const auto &Instr : Instrs) {
-      Context.GasOps.push_back(static_cast<uint16_t>(Instr.getOpCode()));
-    }
-  }
   LLVM::BasicBlock Done;
-  if (Instrs.front().getOpCode() == OpCode::Loop) {
+  if (Loop) {
     Done = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_done");
     auto Retry = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_retry");
     Context.emitGasCharge(Builder, F.Fn, Context.getGas(Builder, ExecCtx),
@@ -2344,10 +2460,16 @@ void FunctionCompiler::buildPHI(
   }
 }
 
-void FunctionCompiler::setLableJumpPHI(unsigned int Index) noexcept {
+void FunctionCompiler::setLableJumpPHI(unsigned int Index,
+                                       bool FromTail) noexcept {
   assuming(Index < ControlStack.size());
   auto &Entry = *(ControlStack.rbegin() + Index);
   if (Entry.NextBlock) { // is loop
+    if (Entry.Tail.Backedge) {
+      Entry.Tail.Backedge.addIncoming(FromTail ? LLContext.getTrue()
+                                               : LLContext.getFalse(),
+                                      Builder.getInsertBlock());
+    }
     std::vector<LLVM::Value> Args(Entry.Type.first.size());
     for (size_t I = 0; I < Args.size(); ++I) {
       const size_t J = Args.size() - 1 - I;

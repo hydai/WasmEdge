@@ -853,6 +853,146 @@ TEST(LLVMRegressionTest, GasBatchMetering) {
   }
 }
 
+TEST(LLVMRegressionTest, LoopTailMetering) {
+  // Test charges on entry, backward branches and fallthrough.
+  //
+  //   1.  Distinguish an early back edge from the one following a write.
+  //   2.  Check a call, its callee's final end and an unconditional back edge.
+  //   3.  Join two paths at the end of a block before the back edge.
+  //   4.  Reject overflow in the total or in the combined cost.
+
+  // (module
+  //   (global (export "g") (mut i32) (i32.const 0))
+  //   (func $dec (export "dec") (param i32) (result i32)
+  //     local.get 0 i32.const 1 i32.sub)
+  //   (func (export "next") (param i32)
+  //     loop
+  //       local.get 0 i32.const 3 i32.eq
+  //       if i32.const 2 local.set 0 br 1 end
+  //       local.get 0 global.set 0
+  //       local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+  //     end)
+  //   (func (export "again") (param i32)
+  //     block
+  //       loop
+  //         local.get 0 i32.eqz br_if 1
+  //         local.get 0 call $dec local.set 0 br 0
+  //       end
+  //     end)
+  //   (func (export "join") (param i32)
+  //     loop
+  //       block
+  //         local.get 0 i32.const 2 i32.eq br_if 0
+  //         i32.const 1 global.set 0
+  //       end
+  //       local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+  //     end))
+  const std::array<Byte, 165> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0a, 0x02, 0x60,
+      0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x05, 0x04, 0x00,
+      0x01, 0x01, 0x01, 0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07,
+      0x21, 0x05, 0x01, 0x67, 0x03, 0x00, 0x03, 0x64, 0x65, 0x63, 0x00, 0x00,
+      0x04, 0x6e, 0x65, 0x78, 0x74, 0x00, 0x01, 0x05, 0x61, 0x67, 0x61, 0x69,
+      0x6e, 0x00, 0x02, 0x04, 0x6a, 0x6f, 0x69, 0x6e, 0x00, 0x03, 0x0a, 0x5d,
+      0x04, 0x07, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x0b, 0x20, 0x00, 0x03,
+      0x40, 0x20, 0x00, 0x41, 0x03, 0x46, 0x04, 0x40, 0x41, 0x02, 0x21, 0x00,
+      0x0c, 0x01, 0x0b, 0x20, 0x00, 0x24, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b,
+      0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x15, 0x00, 0x02, 0x40, 0x03, 0x40,
+      0x20, 0x00, 0x45, 0x0d, 0x01, 0x20, 0x00, 0x10, 0x00, 0x21, 0x00, 0x0c,
+      0x00, 0x0b, 0x0b, 0x0b, 0x1c, 0x00, 0x03, 0x40, 0x02, 0x40, 0x20, 0x00,
+      0x41, 0x02, 0x46, 0x0d, 0x00, 0x41, 0x01, 0x24, 0x00, 0x0b, 0x20, 0x00,
+      0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b};
+
+  Configure Conf;
+  Conf.getStatisticsConfigure().setInstructionCounting(true);
+  Conf.getStatisticsConfigure().setCostMeasuring(true);
+  Conf.getCompilerConfigure().setOutputFormat(
+      CompilerConfigure::OutputFormat::Wasm);
+  const ScopedTempFile Artifact("LoopTailMetering", ".wasm");
+  auto Mod = Loader::Loader(Conf).parseModule(Wasm);
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+  auto Data = LLVM::Compiler(Conf).compile(**Mod);
+  ASSERT_TRUE(Data);
+  ASSERT_TRUE(
+      LLVM::CodeGen(Conf).codegen(Wasm, std::move(*Data), Artifact.get()));
+
+  for (const auto Mode :
+       {RunMode::Interpreter, RunMode::JIT, RunMode::LazyJIT, RunMode::AOT}) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    VM::VM VM(Conf);
+    if (Mode == RunMode::AOT) {
+      ASSERT_TRUE(VM.loadWasm(Artifact.get()));
+    } else {
+      ASSERT_TRUE(VM.loadWasm(Wasm));
+    }
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    auto *Global = VM.getActiveModule()->findGlobalExports("g");
+    ASSERT_NE(Global, nullptr);
+    const auto Run = [&](std::string_view Name, uint64_t Limit) {
+      Stats.clear();
+      Stats.setCostLimit(Limit);
+      Global->getValue().emplace<uint32_t>(0U);
+      return VM.execute(Name, {ValVariant(3U)}, {ValType(TypeCode::I32)});
+    };
+    const auto Check = [&](std::string_view Name, uint64_t Length) {
+      SCOPED_TRACE(Name);
+      for (uint64_t Limit = 0; Limit <= Length; ++Limit) {
+        SCOPED_TRACE(Limit);
+        auto Result = Run(Name, Limit);
+        ASSERT_EQ(static_cast<bool>(Result), Limit == Length);
+        if (!Result) {
+          EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+        }
+        EXPECT_EQ(Stats.getTotalCost(), Limit);
+        EXPECT_EQ(Stats.getInstrCount(), Limit < Length ? Limit + 1 : Length);
+        if (Name == "join") {
+          EXPECT_EQ(Global->getValue().get<uint32_t>(), Limit < 8 ? 0U : 1U);
+        }
+        if (Name == "next") {
+          EXPECT_EQ(Global->getValue().get<uint32_t>(), Limit < 16   ? 0U
+                                                        : Limit < 29 ? 2U
+                                                                     : 1U);
+        }
+      }
+      const auto *Func = VM.getActiveModule()->findFuncExports(Name);
+      ASSERT_NE(Func, nullptr);
+      EXPECT_EQ(Func->isCompiledFunction(), Mode != RunMode::Interpreter);
+    };
+
+    // The first iteration skips the write. The last branch falls through.
+    Check("next", 36);
+
+    // Each call runs a four-instruction callee, including its end.
+    Check("again", 43);
+
+    // One iteration branches to the end of the inner block.
+    Check("join", 42);
+
+    // The first header fits. The next one overflows after the back edge.
+    Stats.setCostTable({});
+    auto Weights = Stats.getCostTable();
+    Weights[static_cast<uint16_t>(OpCode::Loop)] = UINT64_MAX - 1;
+    Weights[static_cast<uint16_t>(OpCode::Br)] = 1;
+    auto Result = Run("again", UINT64_MAX);
+    ASSERT_FALSE(Result);
+    EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX);
+    EXPECT_EQ(Stats.getInstrCount(), 14U);
+
+    // The branch itself now exceeds the remaining budget.
+    Weights[static_cast<uint16_t>(OpCode::Br)] = 2;
+    Result = Run("again", UINT64_MAX);
+    ASSERT_FALSE(Result);
+    EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX - 1);
+    EXPECT_EQ(Stats.getInstrCount(), 13U);
+  }
+}
+
 TEST(LLVMRegressionTest, MemoryTrapMetering) {
   // Test instruction counts at memory faults with and without gas.
   //

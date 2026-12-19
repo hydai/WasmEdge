@@ -173,16 +173,24 @@ void Compiler::CompileContext::emitGasCharge(LLVM::Builder &Builder,
 }
 
 void Compiler::CompileContext::declareGasCharge() noexcept {
-  ChargeGas.Ty = LLVM::Type::getFunctionType(
-      VoidTy, {ExecCtxPtrTy, Int128Ty, Int64Ty, Int64Ty, Int64Ty});
-  auto Fn = LLModule.get().addFunction(ChargeGas.Ty, LLVMPrivateLinkage,
-                                       "charge_gas");
-  ChargeGas.Fn = Fn;
-  Fn.setDSOLocal(true);
-  Fn.addFnAttr(NoStackArgProbe);
-  Fn.addFnAttr(StrictFP);
-  Fn.addFnAttr(UWTable);
-  Fn.addFnAttr(NoInline);
+  auto Declare = [this](LLVM::FunctionCallee &Func, LLVM::Type Ty,
+                        const char *Name) {
+    Func.Ty = Ty;
+    Func.Fn = LLModule.get().addFunction(Ty, LLVMPrivateLinkage, Name);
+    Func.Fn.setDSOLocal(true);
+    Func.Fn.addFnAttr(NoStackArgProbe);
+    Func.Fn.addFnAttr(StrictFP);
+    Func.Fn.addFnAttr(UWTable);
+    Func.Fn.addFnAttr(NoInline);
+  };
+  Declare(ChargeGas,
+          LLVM::Type::getFunctionType(
+              VoidTy, {ExecCtxPtrTy, Int128Ty, Int64Ty, Int64Ty, Int64Ty}),
+          "charge_gas");
+  Declare(
+      SumGas,
+      LLVM::Type::getFunctionType(Int128Ty, {ExecCtxPtrTy, Int64Ty, Int64Ty}),
+      "sum_gas");
 }
 
 void Compiler::CompileContext::compileGasCharge(
@@ -190,6 +198,42 @@ void Compiler::CompileContext::compileGasCharge(
   auto Data = LLVM::Value::getConstArray16(LLContext, GasOps);
   auto Codes = LLModule.get().addGlobal(Data.getType(), true,
                                         LLVMPrivateLinkage, Data, "gas_ops");
+  LLVM::Builder Builder(LLContext);
+  auto LoadCost = [&](LLVM::Value Exec, LLVM::Value Offset, LLVM::Value Index) {
+    auto Code = Builder.createLoad(
+        Int16Ty,
+        Builder.createInBoundsGEP2(Data.getType(), Codes, LLContext.getInt64(0),
+                                   Builder.createAdd(Offset, Index)));
+    auto Ptr = Builder.createInBoundsGEP2(
+        LLVM::Type::getArrayType(Int64Ty, UINT16_MAX + 1),
+        getCostTable(Builder, Exec), LLContext.getInt64(0),
+        Builder.createZExt(Code, Int64Ty));
+    return Builder.createZExt(Builder.createLoad(Int64Ty, Ptr), Int128Ty);
+  };
+  {
+    auto Fn = SumGas.Fn;
+    auto Ctx = Fn.getFirstParam();
+    auto Offset = Ctx.getNextParam();
+    auto Size = Offset.getNextParam();
+    auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
+    auto Loop = LLVM::BasicBlock::create(LLContext, Fn, "loop");
+    auto Done = LLVM::BasicBlock::create(LLContext, Fn, "done");
+    Builder.positionAtEnd(Entry);
+    auto Exec = Builder.createLoad(ExecCtxTy, Ctx);
+    Builder.createBr(Loop);
+    Builder.positionAtEnd(Loop);
+    auto Index = Builder.createPHI(Int64Ty);
+    auto Sum = Builder.createPHI(Int128Ty);
+    Index.addIncoming(LLContext.getInt64(0), Entry);
+    Sum.addIncoming(LLVM::Value::getConstInt(Int128Ty, 0), Entry);
+    auto Total = Builder.createAdd(Sum, LoadCost(Exec, Offset, Index));
+    auto Next = Builder.createAdd(Index, LLContext.getInt64(1));
+    Sum.addIncoming(Total, Loop);
+    Index.addIncoming(Next, Loop);
+    Builder.createCondBr(Builder.createICmpEQ(Next, Size), Done, Loop);
+    Builder.positionAtEnd(Done);
+    Builder.createRet(Total);
+  }
   auto Fn = ChargeGas.Fn;
   auto Ctx = Fn.getFirstParam();
   auto Sum = Ctx.getNextParam();
@@ -202,7 +246,6 @@ void Compiler::CompileContext::compileGasCharge(
   auto Next = LLVM::BasicBlock::create(LLContext, Fn, "next");
   auto Success = LLVM::BasicBlock::create(LLContext, Fn, "success");
   auto Fail = LLVM::BasicBlock::create(LLContext, Fn, "fail");
-  LLVM::Builder Builder(LLContext);
   Builder.positionAtEnd(Entry);
   auto Exec = Builder.createLoad(ExecCtxTy, Ctx);
   auto Gas = getGas(Builder, Exec);
@@ -215,15 +258,7 @@ void Compiler::CompileContext::compileGasCharge(
   Builder.positionAtEnd(Loop);
   auto Index = Builder.createPHI(Int64Ty);
   Index.addIncoming(LLContext.getInt64(0), Retry);
-  auto Code = Builder.createLoad(
-      Int16Ty,
-      Builder.createInBoundsGEP2(Data.getType(), Codes, LLContext.getInt64(0),
-                                 Builder.createAdd(Offset, Index)));
-  auto Ptr = Builder.createInBoundsGEP2(
-      LLVM::Type::getArrayType(Int64Ty, UINT16_MAX + 1),
-      getCostTable(Builder, Exec), LLContext.getInt64(0),
-      Builder.createZExt(Code, Int64Ty));
-  auto Cost = Builder.createZExt(Builder.createLoad(Int64Ty, Ptr), Int128Ty);
+  auto Cost = LoadCost(Exec, Offset, Index);
   auto Partial = LLVM::BasicBlock::create(LLContext, Fn, "partial");
   emitGasCharge(Builder, Fn, Gas, Limit, Cost, Next, Partial);
 

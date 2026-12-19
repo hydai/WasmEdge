@@ -14,11 +14,19 @@ namespace WasmEdge {
 
 class FunctionCompiler {
   struct Control;
+  struct LoopTail {
+    AST::InstrView Instrs;
+    LLVM::Value Cost;
+    LLVM::Value Backedge;
+    LLVM::Value Offset;
+  };
   struct GasBatch {
     AST::InstrView Instrs;
     LLVM::Value Cost;
     size_t PrefixSize = 0;
     LLVM::Value PrefixCost{};
+    LLVM::Value Offset{};
+    LoopTail Tail{};
   };
 
 public:
@@ -75,7 +83,11 @@ public:
   void updateInstrCount() noexcept;
 
 private:
+  GasBatch makeGasBatch(AST::InstrView Instrs) noexcept;
   LLVM::Value instructionCost(OpCode Code) noexcept;
+  LLVM::Value recordGasOps(AST::InstrView Instrs) noexcept;
+  void emitMetering(LLVM::Value Size, LLVM::Value Cost, LLVM::Value Offset,
+                    bool Loop) noexcept;
   LLVM::Value batchCost(AST::InstrView Instrs) noexcept;
   void accountInstructions(const GasBatch &Batch,
                            LLVM::Value UsePrefix = {}) noexcept;
@@ -247,7 +259,7 @@ private:
            Span<const std::tuple<std::vector<LLVM::Value>, LLVM::BasicBlock>>
                Incomings) noexcept;
 
-  void setLableJumpPHI(unsigned int Index) noexcept;
+  void setLableJumpPHI(unsigned int Index, bool FromTail = false) noexcept;
 
   LLVM::BasicBlock getLabel(unsigned int Index) const noexcept;
 
@@ -286,6 +298,7 @@ private:
     LLVM::BasicBlock NextBlock;
     LLVM::BasicBlock ElseBlock;
     LLVM::BasicBlock TryDispatchBB;
+    LoopTail Tail{};
     std::vector<LLVM::Value> Args;
     std::pair<std::vector<ValType>, std::vector<ValType>> Type;
     std::vector<std::tuple<std::vector<LLVM::Value>, LLVM::BasicBlock>>
