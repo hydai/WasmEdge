@@ -631,6 +631,288 @@ TEST(LLVMRegressionTest, BranchMetering) {
   }
 }
 
+TEST(LLVMRegressionTest, GasBatchMetering) {
+  // Test gas batches across vector, numeric and trapping instructions.
+  //
+  //   1.  Stop at each prefix of a batch with unit costs.
+  //   2.  Keep writes before a trap and reject writes after the limit.
+  //   3.  Stop at a trapping load or conversion and check the last valid load.
+  //   4.  Retry partial charges at both targets of a branch table.
+  //   5.  Recover the accepted prefix when the batch sum overflows.
+  //   6.  Skip the fallthrough cost and write on a taken branch.
+
+  // (module
+  //   (memory 1)
+  //   (global (export "g") (mut i32) (i32.const 0))
+  //   (func (export "mix")
+  //     i32.const 1 i32x4.splat i32.const 3 i32x4.splat
+  //     i32x4.mul i32x4.extract_lane 2
+  //     i32.const 2 i32.rotl i32.const 1 i32.xor global.set 0
+  //     i32.const 1 i32.const 0 i32.div_u drop)
+  //   (data (i32.const 65534) "\ff\ff")
+  //   (func (export "load") (param i32)
+  //     local.get 0 i32.load16_s offset=1 i32.const 8 i32.add global.set 0)
+  //   (func (export "guard") (param i32)
+  //     block local.get 0 br_if 0 i32.const 9 global.set 0 end)
+  //   (func (export "switch") (param i32) (result i32)
+  //     block
+  //       block
+  //         local.get 0 br_table
+  //           0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1
+  //           0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1
+  //           0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1
+  //           0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 1
+  //       end
+  //       i32.const 0 return
+  //     end
+  //     i32.const 1 return)
+  //   (func (export "convert") f32.const nan i32.trunc_f32_s drop))
+  const std::array<Byte, 275> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03, 0x60,
+      0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x03,
+      0x06, 0x05, 0x00, 0x01, 0x01, 0x02, 0x00, 0x05, 0x03, 0x01, 0x00, 0x01,
+      0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07, 0x2d, 0x06, 0x01,
+      0x67, 0x03, 0x00, 0x03, 0x6d, 0x69, 0x78, 0x00, 0x00, 0x04, 0x6c, 0x6f,
+      0x61, 0x64, 0x00, 0x01, 0x05, 0x67, 0x75, 0x61, 0x72, 0x64, 0x00, 0x02,
+      0x06, 0x73, 0x77, 0x69, 0x74, 0x63, 0x68, 0x00, 0x03, 0x07, 0x63, 0x6f,
+      0x6e, 0x76, 0x65, 0x72, 0x74, 0x00, 0x04, 0x0a, 0xa9, 0x01, 0x05, 0x1e,
+      0x00, 0x41, 0x01, 0xfd, 0x11, 0x41, 0x03, 0xfd, 0x11, 0xfd, 0xb5, 0x01,
+      0xfd, 0x1b, 0x02, 0x41, 0x02, 0x77, 0x41, 0x01, 0x73, 0x24, 0x00, 0x41,
+      0x01, 0x41, 0x00, 0x6e, 0x1a, 0x0b, 0x0c, 0x00, 0x20, 0x00, 0x2e, 0x01,
+      0x01, 0x41, 0x08, 0x6a, 0x24, 0x00, 0x0b, 0x0d, 0x00, 0x02, 0x40, 0x20,
+      0x00, 0x0d, 0x00, 0x41, 0x09, 0x24, 0x00, 0x0b, 0x0b, 0x63, 0x00, 0x02,
+      0x40, 0x02, 0x40, 0x20, 0x00, 0x0e, 0x50, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x01, 0x00, 0x01, 0x01, 0x0b, 0x41, 0x00, 0x0f, 0x0b, 0x41, 0x01, 0x0f,
+      0x0b, 0x09, 0x00, 0x43, 0x00, 0x00, 0xc0, 0x7f, 0xa8, 0x1a, 0x0b, 0x0b,
+      0x0a, 0x01, 0x00, 0x41, 0xfe, 0xff, 0x03, 0x0b, 0x02, 0xff, 0xff};
+
+  Configure Conf;
+  Conf.getStatisticsConfigure().setInstructionCounting(true);
+  Conf.getStatisticsConfigure().setCostMeasuring(true);
+  Conf.getCompilerConfigure().setOutputFormat(
+      CompilerConfigure::OutputFormat::Wasm);
+  const ScopedTempFile Artifact("GasBatchMetering", ".wasm");
+  auto Mod = Loader::Loader(Conf).parseModule(Wasm);
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+  auto Data = LLVM::Compiler(Conf).compile(**Mod);
+  ASSERT_TRUE(Data);
+  ASSERT_TRUE(
+      LLVM::CodeGen(Conf).codegen(Wasm, std::move(*Data), Artifact.get()));
+
+  for (auto Mode :
+       {RunMode::Interpreter, RunMode::JIT, RunMode::LazyJIT, RunMode::AOT}) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    VM::VM VM(Conf);
+    if (Mode == RunMode::AOT) {
+      ASSERT_TRUE(VM.loadWasm(Artifact.get()));
+    } else {
+      ASSERT_TRUE(VM.loadWasm(Wasm));
+    }
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    const auto *Global = VM.getActiveModule()->findGlobalExports("g");
+    ASSERT_NE(Global, nullptr);
+
+    // Check every rejection up to the write, including the last debit.
+    for (uint64_t Limit = 0; Limit < 11; ++Limit) {
+      SCOPED_TRACE(Limit);
+      Stats.clear();
+      Stats.setCostLimit(Limit);
+      auto Result = VM.execute("mix");
+      ASSERT_FALSE(Result);
+      EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+      EXPECT_EQ(Stats.getTotalCost(), Limit);
+      EXPECT_EQ(Stats.getInstrCount(), Limit + 1);
+      EXPECT_EQ(Global->getValue().get<uint32_t>(), 0U);
+    }
+
+    // A rejected division leaves the write visible. An accepted one traps.
+    Stats.setCostLimit(13);
+    Stats.clear();
+    auto Rejected = VM.execute("mix");
+    ASSERT_FALSE(Rejected);
+    EXPECT_EQ(Rejected.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), 13U);
+    EXPECT_EQ(Stats.getInstrCount(), 14U);
+    EXPECT_EQ(Global->getValue().get<uint32_t>(), 13U);
+    Stats.setCostLimit(14);
+    Stats.clear();
+    auto Div = VM.execute("mix");
+    ASSERT_FALSE(Div);
+    EXPECT_EQ(Div.error(), ErrCode::Value::DivideByZero);
+    EXPECT_EQ(Stats.getTotalCost(), 14U);
+    EXPECT_EQ(Stats.getInstrCount(), 14U);
+
+    // A crossing load traps after the debit. A valid one may reach the write.
+    const auto Load = [&](uint32_t Address, uint64_t Limit) {
+      Stats.clear();
+      Stats.setCostLimit(Limit);
+      return VM.execute("load", {ValVariant(Address)},
+                        {ValType(TypeCode::I32)});
+    };
+    for (uint64_t Limit = 0; Limit <= 6; ++Limit) {
+      SCOPED_TRACE(Limit);
+      auto Crossing = Load(65534, Limit);
+      ASSERT_FALSE(Crossing);
+      EXPECT_EQ(Crossing.error(), Limit < 2
+                                      ? ErrCode::Value::CostLimitExceeded
+                                      : ErrCode::Value::MemoryOutOfBounds);
+      EXPECT_EQ(Stats.getTotalCost(), Limit < 2 ? Limit : 2U);
+      EXPECT_EQ(Stats.getInstrCount(), Limit < 2 ? Limit + 1 : 2U);
+      auto Last = Load(65533, Limit);
+      ASSERT_EQ(static_cast<bool>(Last), Limit == 6);
+      if (!Last) {
+        EXPECT_EQ(Last.error(), ErrCode::Value::CostLimitExceeded);
+      }
+      EXPECT_EQ(Stats.getTotalCost(), Limit);
+      EXPECT_EQ(Stats.getInstrCount(), Limit < 6 ? Limit + 1 : 6U);
+      EXPECT_EQ(Global->getValue().get<uint32_t>(), Limit < 5 ? 13U : 7U);
+    }
+    Stats.clear();
+    auto Convert = VM.execute("convert");
+    ASSERT_FALSE(Convert);
+    EXPECT_EQ(Convert.error(), ErrCode::Value::InvalidConvToInt);
+    EXPECT_EQ(Stats.getTotalCost(), 2U);
+    EXPECT_EQ(Stats.getInstrCount(), 2U);
+
+    // The target starts a second batch containing end, i32.const and return.
+    for (uint32_t Index : {0U, 1U, 78U, 80U}) {
+      SCOPED_TRACE(Index);
+      for (uint64_t Limit = 4; Limit <= 7; ++Limit) {
+        SCOPED_TRACE(Limit);
+        Stats.clear();
+        Stats.setCostLimit(Limit);
+        auto Result =
+            VM.execute("switch", {ValVariant(Index)}, {ValType(TypeCode::I32)});
+        ASSERT_EQ(static_cast<bool>(Result), Limit == 7);
+        if (Result) {
+          ASSERT_EQ(Result->size(), 1U);
+          EXPECT_EQ((*Result)[0].first.get<uint32_t>(),
+                    Index < 80 ? Index % 2 : 1U);
+        } else {
+          EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+        }
+        EXPECT_EQ(Stats.getTotalCost(), Limit);
+        EXPECT_EQ(Stats.getInstrCount(), Limit < 7 ? Limit + 1 : 7U);
+      }
+    }
+
+    // A wide sum must preserve zero-cost operations and SIMD opcode indices.
+    Stats.clear();
+    Stats.setCostTable({});
+    auto Weights = Stats.getCostTable();
+    Weights[static_cast<uint16_t>(OpCode::I32x4__mul)] = UINT64_MAX - 1;
+    Weights[static_cast<uint16_t>(OpCode::I32__rotl)] = 2;
+    Stats.setCostLimit(UINT64_MAX);
+    auto Overflow = VM.execute("mix");
+    ASSERT_FALSE(Overflow);
+    EXPECT_EQ(Overflow.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX - 1);
+    EXPECT_EQ(Stats.getInstrCount(), 8U);
+
+    // An overflowing fallthrough cost matters only on the untaken path.
+    Weights[static_cast<uint16_t>(OpCode::Block)] = 1;
+    Weights[static_cast<uint16_t>(OpCode::Local__get)] = 1;
+    Weights[static_cast<uint16_t>(OpCode::Br_if)] = 2;
+    Weights[static_cast<uint16_t>(OpCode::I32__const)] = UINT64_MAX;
+    Weights[static_cast<uint16_t>(OpCode::End)] = 3;
+    const auto Guard = [&](uint32_t Cond) {
+      Stats.clear();
+      return VM.execute("guard", {ValVariant(Cond)}, {ValType(TypeCode::I32)});
+    };
+    ASSERT_TRUE(Guard(1));
+    EXPECT_EQ(Stats.getTotalCost(), 10U);
+    EXPECT_EQ(Stats.getInstrCount(), 5U);
+    auto Fallthrough = Guard(0);
+    ASSERT_FALSE(Fallthrough);
+    EXPECT_EQ(Fallthrough.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), 4U);
+    EXPECT_EQ(Stats.getInstrCount(), 4U);
+    EXPECT_EQ(Global->getValue().get<uint32_t>(), 7U);
+    Weights[static_cast<uint16_t>(OpCode::I32__const)] = 1;
+    ASSERT_TRUE(Guard(0));
+    EXPECT_EQ(Stats.getTotalCost(), 11U);
+    EXPECT_EQ(Stats.getInstrCount(), 7U);
+    EXPECT_EQ(Global->getValue().get<uint32_t>(), 9U);
+    if (Mode != RunMode::Interpreter) {
+      for (const auto *Name : {"mix", "guard", "load", "switch", "convert"}) {
+        const auto *Func = VM.getActiveModule()->findFuncExports(Name);
+        ASSERT_NE(Func, nullptr);
+        EXPECT_TRUE(Func->isCompiledFunction()) << Name;
+      }
+    }
+  }
+}
+
+TEST(LLVMRegressionTest, MemoryTrapMetering) {
+  // Test instruction counts at memory faults with and without gas.
+  //
+  //   1.  Preserve alignment checks before a memory32 atomic access.
+  //   2.  Include an out-of-bounds store in the attempted count.
+
+  // (module
+  //   (memory 1 1 shared)
+  //   (func (export "atomic") (param i32)
+  //     local.get 0 i32.atomic.load drop)
+  //   (func (export "write") (param i32)
+  //     local.get 0 i32.const 1 i32.store))
+  const std::array<Byte, 69> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+      0x01, 0x7f, 0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x05, 0x04, 0x01, 0x03,
+      0x01, 0x01, 0x07, 0x12, 0x02, 0x06, 0x61, 0x74, 0x6f, 0x6d, 0x69, 0x63,
+      0x00, 0x00, 0x05, 0x77, 0x72, 0x69, 0x74, 0x65, 0x00, 0x01, 0x0a, 0x15,
+      0x02, 0x09, 0x00, 0x20, 0x00, 0xfe, 0x10, 0x02, 0x00, 0x1a, 0x0b, 0x09,
+      0x00, 0x20, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, 0x0b};
+
+  for (auto Mode : {RunMode::Interpreter, RunMode::JIT, RunMode::LazyJIT}) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    for (bool Gas : {false, true}) {
+      SCOPED_TRACE(Gas);
+      Configure Conf;
+      Conf.addProposal(Proposal::Threads);
+      Conf.getRuntimeConfigure().setRunMode(Mode);
+      Conf.getStatisticsConfigure().setInstructionCounting(true);
+      Conf.getStatisticsConfigure().setCostMeasuring(Gas);
+      VM::VM VM(Conf);
+      ASSERT_TRUE(VM.loadWasm(Wasm));
+      ASSERT_TRUE(VM.validate());
+      ASSERT_TRUE(VM.instantiate());
+      auto &Stats = VM.getStatistics();
+      const auto Check = [&](std::string_view Name, uint32_t Address,
+                             ErrCode::Value Error, uint64_t Count) {
+        Stats.clear();
+        auto Result =
+            VM.execute(Name, {ValVariant(Address)}, {ValType(TypeCode::I32)});
+        ASSERT_FALSE(Result);
+        EXPECT_EQ(Result.error(), Error);
+        EXPECT_EQ(Stats.getInstrCount(), Count);
+        EXPECT_EQ(Stats.getTotalCost(), Gas ? Count : 0U);
+        if (Mode != RunMode::Interpreter) {
+          const auto *Func = VM.getActiveModule()->findFuncExports(Name);
+          ASSERT_NE(Func, nullptr);
+          EXPECT_TRUE(Func->isCompiledFunction());
+        }
+      };
+
+      // The unaligned address is also out of bounds.
+      Check("atomic", 65537, ErrCode::Value::UnalignedAtomicAccess, 2);
+      Check("atomic", 65536, ErrCode::Value::MemoryOutOfBounds, 2);
+
+      // The store straddles the page boundary.
+      Check("write", 65535, ErrCode::Value::MemoryOutOfBounds, 3);
+    }
+  }
+}
+
 // Only the Linux link keeps an undefined symbol; lld rejects it on the others.
 #if WASMEDGE_OS_LINUX
 TEST(LLVMRegressionTest, WasmOutputIgnoresExternalSymbols) {

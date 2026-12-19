@@ -137,28 +137,15 @@ Compiler::CompileContext::CompileContext(LLVM::Context C, LLVM::Module &M,
   compileTrap();
 }
 
-void Compiler::CompileContext::compileChargeGas() noexcept {
-  ChargeGas.Ty = LLVM::Type::getFunctionType(LLContext.getInt1Ty(),
-                                             {Int64PtrTy, Int64Ty, Int128Ty});
-  auto Fn = LLModule.get().addFunction(ChargeGas.Ty, LLVMPrivateLinkage,
-                                       "charge_gas");
-  ChargeGas.Fn = Fn;
-  Fn.setDSOLocal(true);
-  Fn.addFnAttr(NoStackArgProbe);
-  Fn.addFnAttr(StrictFP);
-  Fn.addFnAttr(UWTable);
-  Fn.addFnAttr(NoInline);
-
-  auto Total = Fn.getFirstParam();
-  auto Limit = Total.getNextParam();
-  auto Cost = Limit.getNextParam();
-  auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
-  auto Check = LLVM::BasicBlock::create(LLContext, Fn, "check");
-  auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "commit");
-  auto Success = LLVM::BasicBlock::create(LLContext, Fn, "success");
-  auto Fail = LLVM::BasicBlock::create(LLContext, Fn, "fail");
-  LLVM::Builder Builder(LLContext);
-  Builder.positionAtEnd(Entry);
+void Compiler::CompileContext::emitGasCharge(LLVM::Builder &Builder,
+                                             LLVM::Value Fn, LLVM::Value Total,
+                                             LLVM::Value Limit,
+                                             LLVM::Value Cost,
+                                             LLVM::BasicBlock Success,
+                                             LLVM::BasicBlock Fail) noexcept {
+  auto Entry = Builder.getInsertBlock();
+  auto Check = LLVM::BasicBlock::create(LLContext, Fn, "gas_check");
+  auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_commit");
   auto Initial = Builder.createLoad(Int64Ty, Total);
   Initial.setAlignment(8);
   Initial.setOrdering(LLVMAtomicOrderingMonotonic);
@@ -183,11 +170,89 @@ void Compiler::CompileContext::compileChargeGas() noexcept {
   Builder.createCondBr(
       Builder.createLikely(Builder.createExtractValue(Updated, 1)), Success,
       Check);
+}
 
+void Compiler::CompileContext::declareGasCharge() noexcept {
+  ChargeGas.Ty = LLVM::Type::getFunctionType(
+      VoidTy, {ExecCtxPtrTy, Int128Ty, Int64Ty, Int64Ty, Int64Ty});
+  auto Fn = LLModule.get().addFunction(ChargeGas.Ty, LLVMPrivateLinkage,
+                                       "charge_gas");
+  ChargeGas.Fn = Fn;
+  Fn.setDSOLocal(true);
+  Fn.addFnAttr(NoStackArgProbe);
+  Fn.addFnAttr(StrictFP);
+  Fn.addFnAttr(UWTable);
+  Fn.addFnAttr(NoInline);
+}
+
+void Compiler::CompileContext::compileGasCharge(
+    bool CountInstructions) noexcept {
+  auto Data = LLVM::Value::getConstArray16(LLContext, GasOps);
+  auto Codes = LLModule.get().addGlobal(Data.getType(), true,
+                                        LLVMPrivateLinkage, Data, "gas_ops");
+  auto Fn = ChargeGas.Fn;
+  auto Ctx = Fn.getFirstParam();
+  auto Sum = Ctx.getNextParam();
+  auto Offset = Sum.getNextParam();
+  auto Size = Offset.getNextParam();
+  auto Count = Size.getNextParam();
+  auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
+  auto Retry = LLVM::BasicBlock::create(LLContext, Fn, "retry");
+  auto Loop = LLVM::BasicBlock::create(LLContext, Fn, "loop");
+  auto Next = LLVM::BasicBlock::create(LLContext, Fn, "next");
+  auto Success = LLVM::BasicBlock::create(LLContext, Fn, "success");
+  auto Fail = LLVM::BasicBlock::create(LLContext, Fn, "fail");
+  LLVM::Builder Builder(LLContext);
+  Builder.positionAtEnd(Entry);
+  auto Exec = Builder.createLoad(ExecCtxTy, Ctx);
+  auto Gas = getGas(Builder, Exec);
+  auto Limit = getGasLimit(Builder, Exec);
+  emitGasCharge(Builder, Fn, Gas, Limit, Sum, Success, Retry);
+
+  Builder.positionAtEnd(Retry);
+  auto One = LLContext.getInt64(1);
+  Builder.createCondBr(Builder.createICmpEQ(Size, One), Fail, Loop);
+  Builder.positionAtEnd(Loop);
+  auto Index = Builder.createPHI(Int64Ty);
+  Index.addIncoming(LLContext.getInt64(0), Retry);
+  auto Code = Builder.createLoad(
+      Int16Ty,
+      Builder.createInBoundsGEP2(Data.getType(), Codes, LLContext.getInt64(0),
+                                 Builder.createAdd(Offset, Index)));
+  auto Ptr = Builder.createInBoundsGEP2(
+      LLVM::Type::getArrayType(Int64Ty, UINT16_MAX + 1),
+      getCostTable(Builder, Exec), LLContext.getInt64(0),
+      Builder.createZExt(Code, Int64Ty));
+  auto Cost = Builder.createZExt(Builder.createLoad(Int64Ty, Ptr), Int128Ty);
+  auto Partial = LLVM::BasicBlock::create(LLContext, Fn, "partial");
+  emitGasCharge(Builder, Fn, Gas, Limit, Cost, Next, Partial);
+
+  Builder.positionAtEnd(Next);
+  auto Accepted = Builder.createAdd(Index, One);
+  Index.addIncoming(Accepted, Next);
+  Builder.createCondBr(Builder.createICmpEQ(Accepted, Size), Success, Loop);
   Builder.positionAtEnd(Success);
-  Builder.createRet(LLContext.getTrue());
+  Builder.createRetVoid();
+  Builder.positionAtEnd(Partial);
+  Builder.createBr(Fail);
   Builder.positionAtEnd(Fail);
-  Builder.createRet(LLContext.getFalse());
+  if (CountInstructions) {
+    auto Prefix = Builder.createPHI(Int64Ty);
+    Prefix.addIncoming(LLContext.getInt64(0), Retry);
+    Prefix.addIncoming(Index, Partial);
+    auto Attempts = Builder.createAdd(Count, Builder.createAdd(Prefix, One));
+    auto Updated [[maybe_unused]] = Builder.createAtomicRMW(
+        LLVMAtomicRMWBinOpAdd, getInstrCount(Builder, Exec), Attempts,
+        LLVMAtomicOrderingMonotonic);
+#if LLVM_VERSION_MAJOR >= 13
+    Updated.setAlignment(8);
+#endif
+  }
+  auto Call =
+      Builder.createCall(Trap, {LLContext.getInt32(static_cast<uint32_t>(
+                                   ErrCode::Value::CostLimitExceeded))});
+  Call.addCallSiteAttribute(NoReturn);
+  Builder.createUnreachable();
 }
 
 bool isVoidReturn(Span<const ValType> ValTypes) noexcept {

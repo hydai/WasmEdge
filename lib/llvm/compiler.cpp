@@ -260,6 +260,10 @@ Expect<Data> Compiler::compile(const AST::Module &Module) noexcept {
   for (uint32_t I = 0; I < DefinedCount; ++I) {
     EXPECTED_TRY(compileFunctionBody(I));
   }
+  if (Context->ChargeGas.Fn) {
+    Context->compileGasCharge(
+        Conf.getStatisticsConfigure().isInstructionCounting());
+  }
   // Compile ExportSection.
   compile(Module.getExportSection());
   // StartSection is not required for compilation.
@@ -511,6 +515,7 @@ void Compiler::compile(const AST::ImportSection &ImportSec) noexcept {
       const auto AddrType = MemType.getLimit().getAddrType();
       auto Type = toLLVMType(Context->LLContext, AddrType);
       Context->MemoryAddrTypes.push_back(Type);
+      Context->MemoryShared.push_back(MemType.getLimit().isShared());
       break;
     }
     case ExternalType::Global: // Global type
@@ -551,6 +556,7 @@ void Compiler::compile(const AST::MemorySection &MemorySec,
     const auto AddrType = MemType.getLimit().getAddrType();
     auto Type = toLLVMType(Context->LLContext, AddrType);
     Context->MemoryAddrTypes.push_back(Type);
+    Context->MemoryShared.push_back(MemType.getLimit().isShared());
   }
 }
 
@@ -571,9 +577,6 @@ void Compiler::compile(const AST::TagSection &TagSec) noexcept {
 
 void Compiler::compileSections(const AST::Module &Module,
                                bool DeclarationsOnly) noexcept {
-  if (Conf.getStatisticsConfigure().isCostMeasuring()) {
-    Context->compileChargeGas();
-  }
   // Compile Function Types
   compile(Module.getTypeSection(), DeclarationsOnly);
   // Compile ImportSection
@@ -678,6 +681,10 @@ Expect<void> Compiler::compileFunctionBody(uint32_t LocalFuncIndex) noexcept {
                                             return false;
                                           }
                                         });
+  if (Conf.getStatisticsConfigure().isCostMeasuring() &&
+      !Context->ChargeGas.Fn) {
+    Context->declareGasCharge();
+  }
   FunctionCompiler FC(*Context, F, Locals, Type.second.size(),
                       Conf.getCompilerConfigure().isInterruptible(),
                       Conf.getStatisticsConfigure().isInstructionCounting(),
@@ -768,6 +775,10 @@ Compiler::compileFunctions(Data &&LLData, const AST::Module &Module,
 
   for (uint32_t FuncIndex : Sorted) {
     EXPECTED_TRY(compileFunctionBody(FuncIndex));
+  }
+  if (Context->ChargeGas.Fn) {
+    Context->compileGasCharge(
+        Conf.getStatisticsConfigure().isInstructionCounting());
   }
 
   spdlog::info("[lazy-jit]: verify batch ({} funcs) start"sv, Sorted.size());

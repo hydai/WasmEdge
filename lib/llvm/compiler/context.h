@@ -109,13 +109,19 @@ struct Compiler::CompileContext {
   std::vector<LLVM::Value> LazyJITCacheVars;
   uint32_t ImportCount = 0;
   std::vector<LLVM::Type> MemoryAddrTypes;
+  std::vector<bool> MemoryShared;
   std::vector<LLVM::Type> TableAddrTypes;
   std::vector<LLVM::Type> Globals;
   std::vector<uint32_t> Tags;
   LLVM::Value IntrinsicsTable;
   LLVM::FunctionCallee Trap;
   LLVM::FunctionCallee ChargeGas;
-  void compileChargeGas() noexcept;
+  std::vector<uint16_t> GasOps;
+  void declareGasCharge() noexcept;
+  void emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
+                     LLVM::Value Limit, LLVM::Value Cost,
+                     LLVM::BasicBlock Success, LLVM::BasicBlock Fail) noexcept;
+  void compileGasCharge(bool CountInstructions) noexcept;
   CompileContext(LLVM::Context C, LLVM::Module &M,
                  bool IsGenericBinary) noexcept;
   LLVM::Value getMemory(LLVM::Builder &Builder, LLVM::Value ModCtx,

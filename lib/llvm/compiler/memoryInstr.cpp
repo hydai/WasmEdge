@@ -7,74 +7,55 @@
 
 namespace WasmEdge {
 
-Expect<void>
-FunctionCompiler::compileMemoryOp(const AST::Instruction &Instr) noexcept {
+Expect<void> FunctionCompiler::compileMemoryOp(const AST::Instruction &Instr,
+                                               const GasBatch *Batch) noexcept {
+  auto Load = [&](LLVM::Type Ty, LLVM::Type ExtendTy = {},
+                  bool Signed = false) {
+    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
+                  Instr.getMemoryAlign(), Ty, ExtendTy, Signed, Batch);
+  };
   switch (Instr.getOpCode()) {
   case OpCode::I32__load:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int32Ty);
+    Load(Context.Int32Ty);
     break;
   case OpCode::I64__load:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int64Ty);
+    Load(Context.Int64Ty);
     break;
   case OpCode::F32__load:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.FloatTy);
+    Load(Context.FloatTy);
     break;
   case OpCode::F64__load:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.DoubleTy);
+    Load(Context.DoubleTy);
     break;
   case OpCode::I32__load8_s:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int8Ty, Context.Int32Ty,
-                  true);
+    Load(Context.Int8Ty, Context.Int32Ty, true);
     break;
   case OpCode::I32__load8_u:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int8Ty, Context.Int32Ty,
-                  false);
+    Load(Context.Int8Ty, Context.Int32Ty);
     break;
   case OpCode::I32__load16_s:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int16Ty, Context.Int32Ty,
-                  true);
+    Load(Context.Int16Ty, Context.Int32Ty, true);
     break;
   case OpCode::I32__load16_u:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int16Ty, Context.Int32Ty,
-                  false);
+    Load(Context.Int16Ty, Context.Int32Ty);
     break;
   case OpCode::I64__load8_s:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int8Ty, Context.Int64Ty,
-                  true);
+    Load(Context.Int8Ty, Context.Int64Ty, true);
     break;
   case OpCode::I64__load8_u:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int8Ty, Context.Int64Ty,
-                  false);
+    Load(Context.Int8Ty, Context.Int64Ty);
     break;
   case OpCode::I64__load16_s:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int16Ty, Context.Int64Ty,
-                  true);
+    Load(Context.Int16Ty, Context.Int64Ty, true);
     break;
   case OpCode::I64__load16_u:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int16Ty, Context.Int64Ty,
-                  false);
+    Load(Context.Int16Ty, Context.Int64Ty);
     break;
   case OpCode::I64__load32_s:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int32Ty, Context.Int64Ty,
-                  true);
+    Load(Context.Int32Ty, Context.Int64Ty, true);
     break;
   case OpCode::I64__load32_u:
-    compileLoadOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
-                  Instr.getMemoryAlign(), Context.Int32Ty, Context.Int64Ty,
-                  false);
+    Load(Context.Int32Ty, Context.Int64Ty);
     break;
   case OpCode::I32__store:
     compileStoreOp(Instr.getTargetIndex(), Instr.getMemoryOffset(),
@@ -207,45 +188,49 @@ FunctionCompiler::compileMemoryOp(const AST::Instruction &Instr) noexcept {
   return {};
 }
 
-// Memory32 cannot escape the reservation's guard region, so it keeps the
-// guard-page fast path. Memory64 addresses are guest-controlled 64-bit values.
-void FunctionCompiler::boundsCheckMemory64(unsigned MemoryIndex,
-                                           LLVM::Value Addr, uint64_t Offset,
-                                           uint64_t AccessSize) noexcept {
-  if (Context.MemoryAddrTypes[MemoryIndex].getIntegerBitWidth() != 64) {
+void FunctionCompiler::boundsCheckMemory(unsigned MemoryIndex, LLVM::Value Addr,
+                                         uint64_t Offset, uint64_t AccessSize,
+                                         const GasBatch *Batch) noexcept {
+  const bool IsMemory64 =
+      Context.MemoryAddrTypes[MemoryIndex].getIntegerBitWidth() == 64;
+  if (!Batch && !LocalInstrCount && !IsMemory64) {
     return;
   }
-  if (Offset > std::numeric_limits<uint64_t>::max() - AccessSize) {
-    // No address can satisfy the access.
-    Builder.createBr(getTrapBB(ErrCode::Value::MemoryOutOfBounds));
-    Builder.positionAtEnd(
-        LLVM::BasicBlock::create(LLContext, F.Fn, "mem64.ok"));
-    return;
+  auto InBounds = LLContext.getFalse();
+  if (Offset <= std::numeric_limits<uint64_t>::max() - AccessSize) {
+    auto Pages = Context.getMemorySize(Builder, ModCtx, MemoryIndex);
+    const uint64_t Last = Offset + AccessSize - 1;
+    if (!IsMemory64 && Last <= UINT64_MAX - UINT32_MAX) {
+      auto End = Builder.createAdd(Addr, LLContext.getInt64(Last));
+      auto Page = Builder.createLShr(End, LLContext.getInt64(16));
+      InBounds = Builder.createICmpULT(Page, Pages);
+    } else {
+      auto SizeBytes = Builder.createShl(Pages, LLContext.getInt64(16));
+      auto Limit =
+          Builder.createIntrinsic(LLVM::Core::USubSat, {Context.Int64Ty},
+                                  {SizeBytes, LLContext.getInt64(Last)});
+      InBounds = Builder.createICmpULT(Addr, Limit);
+    }
   }
-  // Addr < usub_sat(SizeBytes, Offset + AccessSize - 1) is exactly
-  // Addr + Offset + AccessSize <= SizeBytes with every term kept in 64 bits.
-  const uint64_t OffsetAndSize = Offset + AccessSize;
-  auto SizeBytes =
-      Builder.createShl(Context.getMemorySize(Builder, ModCtx, MemoryIndex),
-                        LLContext.getInt64(16));
-  auto Limit = Builder.createIntrinsic(
-      LLVM::Core::USubSat, {Context.Int64Ty},
-      {SizeBytes, LLContext.getInt64(OffsetAndSize - 1)});
-  auto OkBB = LLVM::BasicBlock::create(LLContext, F.Fn, "mem64.ok");
-  Builder.createCondBr(Builder.createLikely(Builder.createICmpULT(Addr, Limit)),
-                       OkBB, getTrapBB(ErrCode::Value::MemoryOutOfBounds));
+  if (Batch) {
+    accountInstructions(*Batch, Builder.createNot(InBounds));
+  }
+  auto OkBB = LLVM::BasicBlock::create(LLContext, F.Fn, "mem.ok");
+  Builder.createCondBr(Builder.createLikely(InBounds), OkBB,
+                       getTrapBB(ErrCode::Value::MemoryOutOfBounds));
   Builder.positionAtEnd(OkBB);
 }
 
 void FunctionCompiler::compileLoadOp(unsigned MemoryIndex, uint64_t Offset,
-                                     unsigned Alignment,
-                                     LLVM::Type LoadTy) noexcept {
+                                     unsigned Alignment, LLVM::Type LoadTy,
+                                     LLVM::Type ExtendTy, bool Signed,
+                                     const GasBatch *Batch) noexcept {
   if constexpr (LLVM::kForceUnalignment) {
     Alignment = 0;
   }
   auto Off = Builder.createZExt(stackPop(), Context.Int64Ty);
-  boundsCheckMemory64(MemoryIndex, Off, Offset,
-                      LoadTy.getPrimitiveSizeInBits() / 8);
+  boundsCheckMemory(MemoryIndex, Off, Offset,
+                    LoadTy.getPrimitiveSizeInBits() / 8, Batch);
   if (Offset != 0) {
     Off = Builder.createAdd(Off, LLContext.getInt64(Offset));
   }
@@ -255,19 +240,12 @@ void FunctionCompiler::compileLoadOp(unsigned MemoryIndex, uint64_t Offset,
   auto Ptr = Builder.createBitCast(VPtr, LoadTy.getPointerTo());
   auto LoadInst = Builder.createLoad(LoadTy, Ptr, true);
   LoadInst.setAlignment(1 << Alignment);
-  stackPush(switchEndian(LoadInst));
-}
-
-void FunctionCompiler::compileLoadOp(unsigned MemoryIndex, uint64_t Offset,
-                                     unsigned Alignment, LLVM::Type LoadTy,
-                                     LLVM::Type ExtendTy,
-                                     bool Signed) noexcept {
-  compileLoadOp(MemoryIndex, Offset, Alignment, LoadTy);
-  if (Signed) {
-    Stack.back() = Builder.createSExt(Stack.back(), ExtendTy);
-  } else {
-    Stack.back() = Builder.createZExt(Stack.back(), ExtendTy);
+  auto Value = switchEndian(LoadInst);
+  if (ExtendTy) {
+    Value = Signed ? Builder.createSExt(Value, ExtendTy)
+                   : Builder.createZExt(Value, ExtendTy);
   }
+  stackPush(Value);
 }
 
 void FunctionCompiler::compileStoreOp(uint32_t MemoryIndex, uint64_t Offset,
@@ -278,8 +256,8 @@ void FunctionCompiler::compileStoreOp(uint32_t MemoryIndex, uint64_t Offset,
   }
   auto V = stackPop();
   auto Off = Builder.createZExt(stackPop(), Context.Int64Ty);
-  boundsCheckMemory64(MemoryIndex, Off, Offset,
-                      LoadTy.getPrimitiveSizeInBits() / 8);
+  boundsCheckMemory(MemoryIndex, Off, Offset,
+                    LoadTy.getPrimitiveSizeInBits() / 8);
   if (Offset != 0) {
     Off = Builder.createAdd(Off, LLContext.getInt64(Offset));
   }

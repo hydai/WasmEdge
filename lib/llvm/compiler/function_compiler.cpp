@@ -139,13 +139,17 @@ Expect<void> FunctionCompiler::compile(
   return {};
 }
 
+static constexpr size_t MaxBatchSize = 16;
+
 static bool isBranchTarget(OpCode Code) noexcept {
   return Code == OpCode::Loop || Code == OpCode::End;
 }
 
-static bool canContinueGasBatch(OpCode Code) noexcept {
+static bool canContinueGasBatch(OpCode Code, bool Interruptible) noexcept {
   switch (Code) {
+  case OpCode::Block:
   case OpCode::Loop:
+    return !Interruptible;
   case OpCode::End:
   case OpCode::Nop:
   case OpCode::Drop:
@@ -154,19 +158,21 @@ static bool canContinueGasBatch(OpCode Code) noexcept {
   case OpCode::Local__get:
   case OpCode::Local__set:
   case OpCode::Local__tee:
-  case OpCode::I32__const:
-  case OpCode::I64__const:
-  case OpCode::F32__const:
-  case OpCode::F64__const:
-  case OpCode::I32__add:
-  case OpCode::I32__sub:
-  case OpCode::I32__mul:
-  case OpCode::I64__add:
-  case OpCode::I64__sub:
-  case OpCode::I64__mul:
+  case OpCode::I64__extend_i32_s:
+  case OpCode::I64__extend_i32_u:
     return true;
   default:
-    return false;
+    return (Code >= OpCode::I32__const && Code <= OpCode::I32__mul) ||
+           (Code >= OpCode::I32__and && Code <= OpCode::I64__mul) ||
+           (Code >= OpCode::I64__and && Code <= OpCode::I32__wrap_i64) ||
+           (Code >= OpCode::F32__convert_i32_s &&
+            Code <= OpCode::I64__extend32_s) ||
+           (Code >= OpCode::I32__trunc_sat_f32_s &&
+            Code <= OpCode::I64__trunc_sat_f64_u) ||
+           (Code >= OpCode::I64__add128 && Code <= OpCode::I64__mul_wide_u) ||
+           (Code >= OpCode::V128__const && Code <= OpCode::V128__any_true) ||
+           (Code >= OpCode::F32x4__demote_f64x2_zero &&
+            Code <= OpCode::I32x4__relaxed_dot_i8x16_i7x16_add_s);
   }
 }
 
@@ -277,7 +283,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       auto Entry = leaveBlock();
       Builder.positionAtEnd(Entry.ElseBlock);
       const AST::InstrView Else{&Instr, 1};
-      accountInstructions(Else, batchCost(Else));
+      accountInstructions({Else, batchCost(Else)});
       enterBlock(Entry.JumpBlock, {}, {}, std::move(Entry.Args),
                  std::move(Entry.Type), std::move(Entry.ReturnPHI));
       return {};
@@ -1137,24 +1143,52 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       EXPECTED_TRY(Dispatch(Instrs.front()));
     }
     size_t Size = 1;
-    if (Context.ChargeGas.Fn && !(Code == OpCode::Loop && Interruptible)) {
-      constexpr size_t MaxBatchSize = 16;
+    size_t Prefix = 0;
+    if (Context.ChargeGas.Fn) {
       while (Size < Instrs.size() && Size < MaxBatchSize &&
-             canContinueGasBatch(Instrs[Size - 1].getOpCode()) &&
              !isBranchTarget(Instrs[Size].getOpCode())) {
+        const auto &Prev = Instrs[Size - 1];
+        const auto Op = Prev.getOpCode();
+        if (!canContinueGasBatch(Op, Interruptible)) {
+          const bool Load = Op >= OpCode::I32__load &&
+                            Op <= OpCode::I64__load32_u &&
+                            !Context.MemoryShared[Prev.getTargetIndex()];
+          if (Prefix || isUnreachable() || (Op != OpCode::Br_if && !Load)) {
+            break;
+          }
+          Prefix = Size;
+        }
         ++Size;
       }
     }
-    const auto Batch = Instrs.first(Size);
-    const auto Cost = batchCost(Batch);
+    const auto Group = Instrs.first(Size);
+    GasBatch Batch{Group, batchCost(Group.subspan(Prefix)), Prefix};
+    if (Prefix) {
+      Batch.PrefixCost = batchCost(Group.first(Prefix));
+      Batch.Cost = Builder.createAdd(Batch.PrefixCost, Batch.Cost);
+    }
     if (Code == OpCode::Loop) {
       EXPECTED_TRY(Dispatch(Instrs.front()));
     }
-    accountInstructions(Batch, Cost);
+    size_t I = isBranchTarget(Code) ? 1 : 0;
+    if (!Prefix) {
+      accountInstructions(Batch);
+    } else {
+      for (; I < Prefix - 1; ++I) {
+        EXPECTED_TRY(Dispatch(Instrs[I]));
+      }
+      if (Instrs[I].getOpCode() == OpCode::Br_if) {
+        auto Taken = Builder.createICmpNE(Stack.back(), LLContext.getInt32(0));
+        accountInstructions(Batch, Taken);
+      } else {
+        EXPECTED_TRY(compileMemoryOp(Instrs[I], &Batch));
+        ++I;
+      }
+    }
     if (Code == OpCode::Loop) {
       checkStop();
     }
-    for (size_t I = isBranchTarget(Code) ? 1 : 0; I < Size; ++I) {
+    for (; I < Size; ++I) {
       EXPECTED_TRY(Dispatch(Instrs[I]));
     }
     Instrs = Instrs.subspan(Size);
@@ -1167,8 +1201,10 @@ LLVM::Value FunctionCompiler::instructionCost(OpCode Code) noexcept {
   auto Ptr = Builder.createConstInBoundsGEP2_64(
       LLVM::Type::getArrayType(Context.Int64Ty, UINT16_MAX + 1), Table, 0,
       static_cast<uint16_t>(Code));
-  return Builder.createZExt(Builder.createLoad(Context.Int64Ty, Ptr),
-                            Context.Int128Ty);
+  auto Weight = Builder.createLoad(Context.Int64Ty, Ptr);
+  Weight.setMetadata(LLContext, LLVM::Core::InvariantGroup,
+                     LLVM::Metadata(LLContext, {}));
+  return Builder.createZExt(Weight, Context.Int128Ty);
 }
 
 LLVM::Value FunctionCompiler::batchCost(AST::InstrView Instrs) noexcept {
@@ -1182,49 +1218,47 @@ LLVM::Value FunctionCompiler::batchCost(AST::InstrView Instrs) noexcept {
   return Sum;
 }
 
-void FunctionCompiler::accountInstructions(AST::InstrView Instrs,
-                                           LLVM::Value Cost) noexcept {
-  LLVM::Value Count;
-  if (LocalInstrCount) {
-    Count = Builder.createLoad(Context.Int64Ty, LocalInstrCount);
-  }
-  const auto Record = [&](size_t N) {
-    if (Count) {
-      Builder.createStore(Builder.createAdd(Count, LLContext.getInt64(N)),
-                          LocalInstrCount);
-    }
-  };
-  if (!Cost) {
-    Record(Instrs.size());
+void FunctionCompiler::accountInstructions(const GasBatch &Batch,
+                                           LLVM::Value UsePrefix) noexcept {
+  auto Cost = Batch.Cost;
+  if (!Cost && !LocalInstrCount) {
     return;
   }
-
-  auto Gas = Context.getGas(Builder, ExecCtx);
-  auto Limit = Context.getGasLimit(Builder, ExecCtx);
-  const auto Charge = [&](LLVM::Value Amount) {
-    return Builder.createLikely(
-        Builder.createCall(Context.ChargeGas, {Gas, Limit, Amount}));
-  };
-
-  LLVM::BasicBlock Done;
+  auto Instrs = Batch.Instrs;
+  auto Size = LLContext.getInt64(Instrs.size());
+  if (UsePrefix) {
+    Size = Builder.createSelect(UsePrefix, LLContext.getInt64(Batch.PrefixSize),
+                                Size);
+    Cost = Builder.createSelect(UsePrefix, Batch.PrefixCost, Cost);
+  }
+  auto Count = LLContext.getInt64(0);
+  if (LocalInstrCount) {
+    Count = Builder.createLoad(Context.Int64Ty, LocalInstrCount);
+    Builder.createStore(Builder.createAdd(Count, Size), LocalInstrCount);
+  }
+  if (!Cost) {
+    return;
+  }
+  auto Offset = LLContext.getInt64(Context.GasOps.size());
   if (Instrs.size() > 1) {
+    for (const auto &Instr : Instrs) {
+      Context.GasOps.push_back(static_cast<uint16_t>(Instr.getOpCode()));
+    }
+  }
+  LLVM::BasicBlock Done;
+  if (Instrs.front().getOpCode() == OpCode::Loop) {
     Done = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_done");
     auto Retry = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_retry");
-    Builder.createCondBr(Charge(Cost), Done, Retry);
+    Context.emitGasCharge(Builder, F.Fn, Context.getGas(Builder, ExecCtx),
+                          Context.getGasLimit(Builder, ExecCtx), Cost, Done,
+                          Retry);
     Builder.positionAtEnd(Retry);
   }
-  for (size_t I = 0; I < Instrs.size(); ++I) {
-    Record(I + 1);
-    auto Next = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_ok");
-    auto Amount = Done ? instructionCost(Instrs[I].getOpCode()) : Cost;
-    Builder.createCondBr(Charge(Amount), Next,
-                         getTrapBB(ErrCode::Value::CostLimitExceeded));
-    Builder.positionAtEnd(Next);
-  }
+  Builder.createCall(Context.ChargeGas, {F.Fn.getFirstParam().getNextParam(),
+                                         Cost, Offset, Size, Count});
   if (Done) {
     Builder.createBr(Done);
     Builder.positionAtEnd(Done);
-    Record(Instrs.size());
   }
 }
 

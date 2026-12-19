@@ -14,6 +14,12 @@ namespace WasmEdge {
 
 class FunctionCompiler {
   struct Control;
+  struct GasBatch {
+    AST::InstrView Instrs;
+    LLVM::Value Cost;
+    size_t PrefixSize = 0;
+    LLVM::Value PrefixCost{};
+  };
 
 public:
   FunctionCompiler(LLVM::Compiler::CompileContext &Context,
@@ -31,7 +37,6 @@ public:
   Expect<void> compile(AST::InstrView Instrs) noexcept;
   Expect<void> compileAtomicOp(const AST::Instruction &Instr) noexcept;
   Expect<void> compileVectorOp(const AST::Instruction &Instr) noexcept;
-  Expect<void> compileMemoryOp(const AST::Instruction &Instr) noexcept;
   Expect<void> compileNumericOp(const AST::Instruction &Instr) noexcept;
   Expect<void> compileRefOp(const AST::Instruction &Instr) noexcept;
   void compileSignedTrunc(LLVM::Type IntType) noexcept;
@@ -72,7 +77,10 @@ public:
 private:
   LLVM::Value instructionCost(OpCode Code) noexcept;
   LLVM::Value batchCost(AST::InstrView Instrs) noexcept;
-  void accountInstructions(AST::InstrView Instrs, LLVM::Value Cost) noexcept;
+  void accountInstructions(const GasBatch &Batch,
+                           LLVM::Value UsePrefix = {}) noexcept;
+  Expect<void> compileMemoryOp(const AST::Instruction &Instr,
+                               const GasBatch *Batch = nullptr) noexcept;
 
   void compileTryTableOp(const AST::Instruction &Instr) noexcept;
 
@@ -94,13 +102,16 @@ private:
 
   void compileReturnCallRefOp(const unsigned int TypeIndex) noexcept;
 
-  void boundsCheckMemory64(unsigned MemoryIndex, LLVM::Value Addr,
-                           uint64_t Offset, uint64_t AccessSize) noexcept;
+  void boundsCheckMemory(unsigned MemoryIndex, LLVM::Value Addr,
+                         uint64_t Offset, uint64_t AccessSize,
+                         const GasBatch *Batch = nullptr) noexcept;
   void compileLoadOp(unsigned MemoryIndex, uint64_t Offset, unsigned Alignment,
-                     LLVM::Type LoadTy) noexcept;
-  void compileLoadOp(unsigned MemoryIndex, uint64_t Offset, unsigned Alignment,
-                     LLVM::Type LoadTy, LLVM::Type ExtendTy,
-                     bool Signed) noexcept;
+                     LLVM::Type LoadTy, LLVM::Type ExtendTy = {},
+                     bool Signed = false,
+                     const GasBatch *Batch = nullptr) noexcept;
+  LLVM::Value compileAtomicOffset(unsigned MemoryIndex, LLVM::Value Addr,
+                                  uint64_t Offset,
+                                  LLVM::Type TargetType) noexcept;
   void compileVectorLoadOp(unsigned MemoryIndex, uint64_t Offset,
                            unsigned Alignment, LLVM::Type LoadTy) noexcept;
   void compileVectorLoadOp(unsigned MemoryIndex, uint64_t Offset,
