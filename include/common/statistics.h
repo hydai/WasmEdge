@@ -14,11 +14,16 @@
 #pragma once
 
 #include "common/configure.h"
+#include "common/defines.h"
 #include "common/enum_ast.hpp"
 #include "common/errcode.h"
 #include "common/span.h"
 #include "common/spdlog.h"
 #include "common/timer.h"
+
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+#include <arm_acle.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -40,6 +45,9 @@ class ExecutionBudget {
 public:
   static constexpr uint64_t Exclusive = UINT64_C(1) << 63;
   static constexpr uint64_t SoleWriter = Exclusive | 1;
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+  static constexpr uint32_t RetryYields = 4096;
+#endif
 
   explicit ExecutionBudget(uint64_t Limit) noexcept : CostLimit(Limit) {}
 
@@ -170,16 +178,40 @@ private:
     ExecutionBudget *const Budget;
   };
 
-  bool charge(uint64_t Cost) noexcept {
-    const auto Limit = CostLimit;
-    uint64_t OldCostSum = Gas.Total.load(std::memory_order_relaxed);
-    uint64_t NewCostSum;
+  bool fits(uint64_t Total, uint64_t Cost) const noexcept {
+    return Total <= CostLimit && Cost <= CostLimit - Total;
+  }
+
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+  [[gnu::always_inline]] bool charge(uint64_t Cost) noexcept {
+    uint64_t Total = Gas.Total.load(std::memory_order_relaxed);
+    if (unlikely(!fits(Total, Cost))) {
+      return false;
+    }
+    if (likely(Gas.Total.compare_exchange_strong(Total, Total + Cost,
+                                                 std::memory_order_relaxed))) {
+      return true;
+    }
+    return retryCharge(Cost);
+  }
+
+  [[gnu::cold, gnu::noinline]] bool retryCharge(uint64_t Cost) noexcept {
+    for (uint32_t I = 0; I < RetryYields; ++I) {
+      __yield();
+    }
+    return chargeShared(Cost);
+  }
+#else
+  bool charge(uint64_t Cost) noexcept { return chargeShared(Cost); }
+#endif
+
+  bool chargeShared(uint64_t Cost) noexcept {
+    uint64_t Total = Gas.Total.load(std::memory_order_relaxed);
     do {
-      if (unlikely(OldCostSum > Limit || Cost > Limit - OldCostSum)) {
+      if (unlikely(!fits(Total, Cost))) {
         return false;
       }
-      NewCostSum = OldCostSum + Cost;
-    } while (!Gas.Total.compare_exchange_weak(OldCostSum, NewCostSum,
+    } while (!Gas.Total.compare_exchange_weak(Total, Total + Cost,
                                               std::memory_order_relaxed));
     return true;
   }

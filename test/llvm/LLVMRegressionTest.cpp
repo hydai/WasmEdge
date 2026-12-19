@@ -873,6 +873,7 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //   5.  Share a budget across concurrent loop invocations.
   //   6.  Reject overflow in the total or in the combined cost.
   //   7.  Check partial charges with a shared counter.
+  //   8.  Retry weighted concurrent charges near the maximum total.
 
   // (module
   //   (global (export "g") (mut i32) (i32.const 0))
@@ -996,13 +997,17 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
 
     // Concurrent invocations share the exact limit or fall one unit short.
     constexpr uint32_t Iterations = 2048;
-    const auto CheckShared = [&](std::string_view Name, uint64_t Cost) {
+    const auto CheckShared = [&](std::string_view Name, uint64_t Count,
+                                 uint64_t Weight = 1) {
       SCOPED_TRACE(Name);
+      SCOPED_TRACE(Weight);
       for (const uint64_t Shortfall : {0U, 1U}) {
         std::array<std::thread, 4> Workers;
-        const uint64_t Total = Workers.size() * Cost;
+        const uint64_t Total = Workers.size() * Count;
+        const uint64_t Initial = Weight == 1 ? 0 : UINT64_MAX - Total * Weight;
         Stats.clear();
-        Stats.setCostLimit(Total - Shortfall);
+        Stats.setCostLimit(Initial + Total * Weight - Shortfall);
+        ASSERT_TRUE(Stats.addCost(Initial));
         std::atomic<size_t> Ready{0};
         std::atomic<size_t> Failed{0};
         for (auto &Worker : Workers) {
@@ -1023,7 +1028,7 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
           Worker.join();
         }
         EXPECT_EQ(Failed.load(), Shortfall);
-        EXPECT_EQ(Stats.getTotalCost(), Total - Shortfall);
+        EXPECT_EQ(Stats.getTotalCost(), Initial + (Total - Shortfall) * Weight);
         EXPECT_EQ(Stats.getInstrCount(), Total);
       }
     };
@@ -1054,6 +1059,11 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     auto &Counter = Stats.getTotalCostRef();
     Check("spin", 20);
     EXPECT_EQ(Counter.load(), 20U);
+
+    // One unit short rejects the final instruction without a partial charge.
+    std::fill(Weights.begin(), Weights.end(), 3);
+    CheckShared("again", Iterations * 12U + 7U, 3);
+    CheckShared("spin", Iterations * 6U + 2U, 3);
   }
 }
 

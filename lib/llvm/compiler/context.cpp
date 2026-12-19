@@ -179,30 +179,57 @@ void Compiler::CompileContext::emitSharedCharge(
     LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
     LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
     LLVM::BasicBlock Fail) noexcept {
-  auto Entry = Builder.getInsertBlock();
-  auto Check = LLVM::BasicBlock::create(LLContext, Fn, "gas_check");
-  auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_commit");
-  auto Initial = Builder.createLoad(Int64Ty, Total);
-  Initial.setAlignment(8);
-  Initial.setOrdering(LLVMAtomicOrderingMonotonic);
-  Builder.createBr(Check);
+  const auto LoadTotal = [&]() {
+    auto Value = Builder.createLoad(Int64Ty, Total);
+    Value.setAlignment(8);
+    Value.setOrdering(LLVMAtomicOrderingMonotonic);
+    return Value;
+  };
+  const auto Attempt = [&](LLVM::Value Old) {
+    auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_commit");
+    auto New = Builder.createAdd(Builder.createZExt(Old, Int128Ty), Cost);
+    auto Fits = Builder.createICmpULE(New, Builder.createZExt(Limit, Int128Ty));
+    Builder.createCondBr(Builder.createLikely(Fits), Commit, Fail);
+    Builder.positionAtEnd(Commit);
+    auto Updated = Builder.createAtomicCmpXchg(
+        Total, Old, Builder.createTrunc(New, Int64Ty),
+        LLVMAtomicOrderingMonotonic, LLVMAtomicOrderingMonotonic);
+#if LLVM_VERSION_MAJOR >= 13
+    Updated.setAlignment(8);
+#endif
+    return Updated;
+  };
 
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+  auto First = Attempt(LoadTotal());
+  auto From = Builder.getInsertBlock();
+  auto Wait = LLVM::BasicBlock::create(LLContext, Fn, "gas_backoff");
+  auto Reload = LLVM::BasicBlock::create(LLContext, Fn, "gas_reload");
+  Builder.createCondBr(
+      Builder.createLikely(Builder.createExtractValue(First, 1)), Success,
+      Wait);
+  Builder.positionAtEnd(Wait);
+  auto Left = Builder.createPHI(Int32Ty);
+  Left.addIncoming(LLContext.getInt32(Statistics::ExecutionBudget::RetryYields),
+                   From);
+  Builder.createIntrinsic(LLVM::Core::AArch64Hint, {}, {LLContext.getInt32(1)});
+  auto Next = Builder.createSub(Left, LLContext.getInt32(1));
+  Left.addIncoming(Next, Wait);
+  Builder.createCondBr(Builder.createIsNull(Next), Reload, Wait);
+  Builder.positionAtEnd(Reload);
+#endif
+
+  auto Entry = Builder.getInsertBlock();
+  auto Initial = LoadTotal();
+  auto Check = LLVM::BasicBlock::create(LLContext, Fn, "gas_check");
+  Builder.createBr(Check);
   Builder.positionAtEnd(Check);
   auto Old = Builder.createPHI(Int64Ty);
   Old.addIncoming(Initial, Entry);
-  auto New = Builder.createAdd(Builder.createZExt(Old, Int128Ty), Cost);
-  auto Fits = Builder.createICmpULE(New, Builder.createZExt(Limit, Int128Ty));
-  Builder.createCondBr(Builder.createLikely(Fits), Commit, Fail);
-
-  Builder.positionAtEnd(Commit);
-  auto Updated = Builder.createAtomicCmpXchg(
-      Total, Old, Builder.createTrunc(New, Int64Ty),
-      LLVMAtomicOrderingMonotonic, LLVMAtomicOrderingMonotonic);
-#if LLVM_VERSION_MAJOR >= 13
-  Updated.setAlignment(8);
-#endif
+  auto Updated = Attempt(Old);
   Updated.setWeak(true);
-  Old.addIncoming(Builder.createExtractValue(Updated, 0), Commit);
+  Old.addIncoming(Builder.createExtractValue(Updated, 0),
+                  Builder.getInsertBlock());
   Builder.createCondBr(
       Builder.createLikely(Builder.createExtractValue(Updated, 1)), Success,
       Check);

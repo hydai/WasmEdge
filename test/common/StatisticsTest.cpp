@@ -6,6 +6,7 @@
 #include "common/enum_ast.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <thread>
@@ -24,6 +25,7 @@ TEST(StatisticsTest, Cost) {
   //   4.  Reject a charge that would wrap or exceed a lowered limit.
   //   5.  Copy a configured limit, including zero.
   //   6.  Share one cost limit between threads.
+  //   7.  Retry competing charges near the maximum representable total.
 
   // Add cost respects limit.
   {
@@ -102,6 +104,35 @@ TEST(StatisticsTest, Cost) {
     }
     EXPECT_EQ(Total, 1000U);
     EXPECT_EQ(S.getTotalCost(), Total);
+  }
+
+  // A retry must check the remaining budget again before adding three units.
+  {
+    Statistics S;
+    ASSERT_TRUE(S.addCost(UINT64_MAX - 3001));
+    std::array<std::thread, 4> Workers;
+    std::atomic<size_t> Ready{0};
+    std::atomic<uint32_t> Accepted{0};
+    for (auto &Worker : Workers) {
+      Worker = std::thread([&] {
+        ++Ready;
+        while (Ready.load() < Workers.size()) {
+          std::this_thread::yield();
+        }
+        for (uint32_t I = 0; I < 500; ++I) {
+          if (S.addCost(3)) {
+            ++Accepted;
+          }
+        }
+      });
+    }
+    for (auto &Worker : Workers) {
+      Worker.join();
+    }
+    EXPECT_EQ(Accepted.load(), 1000U);
+    EXPECT_EQ(S.getTotalCost(), UINT64_MAX - 1);
+    EXPECT_TRUE(S.addCost(1));
+    EXPECT_FALSE(S.addCost(1));
   }
 }
 
