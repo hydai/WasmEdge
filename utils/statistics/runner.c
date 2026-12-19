@@ -11,6 +11,11 @@
 #include <wasmedge/wasmedge.h>
 
 #include <inttypes.h>
+#ifdef BENCH_WORKERS
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,8 +122,137 @@ static void prepareSort(WasmEdge_VMContext *VM, const char *Name,
   check(WasmEdge_MemoryInstanceSetData(Memory, Input, 16384, 4 * Size));
 }
 
-static void measure(WasmEdge_VMContext *VM, char **Args, unsigned Samples,
+typedef struct {
+  WasmEdge_VMContext *VM;
+  WasmEdge_ModuleInstanceContext *Host;
+  WasmEdge_StatisticsContext *Stats;
+#ifdef BENCH_WORKERS
+  WasmEdge_ExecutorContext *Executor;
+  WasmEdge_FunctionInstanceContext *Func;
+  WasmEdge_Value Arg;
+  uint32_t Expected;
+  unsigned Samples;
+  pthread_t Thread;
+  uint64_t End;
+#endif
+} Worker;
+
+#ifdef BENCH_WORKERS
+static atomic_uint Ready;
+static atomic_uint Round;
+
+static void invoke(Worker *W) {
+  WasmEdge_Value Ret;
+  check(WasmEdge_ExecutorInvoke(W->Executor, W->Func, &W->Arg, 1, &Ret, 1));
+  if ((uint32_t)WasmEdge_ValueGetI32(Ret) != W->Expected) {
+    fprintf(stderr, "Unexpected worker result\n");
+    exit(EXIT_FAILURE);
+  }
+}
+
+static void *runWorker(void *Data) {
+  Worker *W = Data;
+  invoke(W);
+  for (unsigned I = 0; I < W->Samples; ++I) {
+    ++Ready;
+    while (atomic_load(&Round) == I) {
+      sched_yield();
+    }
+    invoke(W);
+    W->End = now();
+  }
+  ++Ready;
+  return NULL;
+}
+
+static void measureGroup(Worker *Workers, const char *Name,
+                         WasmEdge_String Func, WasmEdge_Value Arg,
+                         uint32_t Expected, unsigned Samples, const char *Flags,
+                         uint64_t Count, uint64_t Cost) {
+  const unsigned Contexts = BENCH_SHARED ? 1 : BENCH_WORKERS;
+  const unsigned Calls = BENCH_WORKERS / Contexts;
+  if (Count > UINT64_MAX / Calls || Cost > UINT64_MAX / Calls) {
+    exit(EXIT_FAILURE);
+  }
+  for (unsigned I = 0; I < BENCH_WORKERS; ++I) {
+    Worker *W = &Workers[I];
+    WasmEdge_StatisticsClear(W->Stats);
+    if (strchr(Flags, 'g')) {
+      WasmEdge_StatisticsSetCostLimit(W->Stats, UINT64_C(1) << 48);
+    }
+    if (I) {
+      if (strncmp(Name, "sort-", 5) == 0) {
+        prepareSort(W->VM, Name, (uint32_t)WasmEdge_ValueGetI32(Arg));
+      }
+      WasmEdge_Value Ret;
+      check(WasmEdge_VMExecute(W->VM, Func, &Arg, 1, &Ret, 1));
+      if ((uint32_t)WasmEdge_ValueGetI32(Ret) != Expected) {
+        exit(EXIT_FAILURE);
+      }
+    }
+    W->Arg = Arg;
+    W->Expected = Expected;
+    W->Func = WasmEdge_ModuleInstanceFindFunction(
+        WasmEdge_VMGetActiveModule(W->VM), Func);
+    if (!W->Func) {
+      exit(EXIT_FAILURE);
+    }
+    W->Samples = Samples;
+    WasmEdge_StatisticsClear(W->Stats);
+  }
+
+  atomic_store(&Ready, 0);
+  atomic_store(&Round, 0);
+  for (unsigned I = 0; I < BENCH_WORKERS; ++I) {
+    int Result =
+        pthread_create(&Workers[I].Thread, NULL, runWorker, &Workers[I]);
+    if (Result) {
+      fprintf(stderr, "pthread_create failed with %s\n", strerror(Result));
+      exit(EXIT_FAILURE);
+    }
+  }
+  while (atomic_load(&Ready) != BENCH_WORKERS) {
+    sched_yield();
+  }
+  for (unsigned Sample = 1; Sample <= Samples; ++Sample) {
+    for (unsigned I = 0; I < Contexts; ++I) {
+      WasmEdge_StatisticsClear(Workers[I].Stats);
+      if (strchr(Flags, 'b')) {
+        WasmEdge_StatisticsSetCostLimit(Workers[I].Stats, Cost * Calls);
+      }
+    }
+    atomic_store(&Ready, 0);
+    uint64_t Begin = now(), End = Begin;
+    atomic_store(&Round, Sample);
+    while (atomic_load(&Ready) != BENCH_WORKERS) {
+      sched_yield();
+    }
+    for (unsigned I = 0; I < BENCH_WORKERS; ++I) {
+      if (Workers[I].End > End) {
+        End = Workers[I].End;
+      }
+    }
+    for (unsigned I = 0; I < Contexts; ++I) {
+      if (WasmEdge_StatisticsGetInstrCount(Workers[I].Stats) != Count * Calls ||
+          WasmEdge_StatisticsGetTotalCost(Workers[I].Stats) != Cost * Calls) {
+        fprintf(stderr, "%s has inconsistent worker counters\n", Name);
+        exit(EXIT_FAILURE);
+      }
+    }
+    printf("%s %u 1 %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", Name, Sample,
+           End - Begin, Count, Cost);
+  }
+  for (unsigned I = 0; I < BENCH_WORKERS; ++I) {
+    if (pthread_join(Workers[I].Thread, NULL)) {
+      exit(EXIT_FAILURE);
+    }
+  }
+}
+#endif
+
+static void measure(Worker *Workers, char **Args, unsigned Samples,
                     const char *Flags) {
+  WasmEdge_VMContext *VM = Workers[0].VM;
   const char *Name = Args[0];
   WasmEdge_String Func = WasmEdge_StringWrap(Name, (uint32_t)strlen(Name));
   uint32_t Iterations = (uint32_t)strtoul(Args[1], NULL, 10);
@@ -129,13 +263,20 @@ static void measure(WasmEdge_VMContext *VM, char **Args, unsigned Samples,
   WasmEdge_Value Arg = WasmEdge_ValueGenI32((int32_t)Iterations), Ret;
   uint32_t Expected = (uint32_t)strtoul(Args[2], NULL, 10);
   unsigned Repeats = (unsigned)atoi(Args[3]);
-  WasmEdge_StatisticsContext *Stats = WasmEdge_VMGetStatisticsContext(VM);
+  WasmEdge_StatisticsContext *Stats = Workers[0].Stats;
   uint64_t Count = 0, Cost = 0;
   if (strchr(Flags, 'g')) {
     WasmEdge_StatisticsSetCostLimit(Stats, UINT64_C(1) << 48);
   }
 
   for (unsigned I = 0; I <= Samples; ++I) {
+#ifdef BENCH_WORKERS
+    if (I) {
+      measureGroup(Workers, Name, Func, Arg, Expected, Samples, Flags, Count,
+                   Cost);
+      return;
+    }
+#endif
     unsigned N = I == 0 ? 1 : Repeats;
     WasmEdge_StatisticsClear(Stats);
     if (I && strchr(Flags, 'b')) {
@@ -234,29 +375,63 @@ int main(int Argc, char **Argv) {
     fprintf(stderr, "Unexpected configuration for flags '%s'\n", Flags);
     return EXIT_FAILURE;
   }
-  uint64_t Start = now();
-  WasmEdge_VMContext *VM = WasmEdge_VMCreate(Config, NULL);
-  uint64_t Created = now() - Start;
-  WasmEdge_ConfigureDelete(Config);
-  WasmEdge_ModuleInstanceContext *Host = createHost();
-  check(WasmEdge_VMRegisterModuleFromImport(VM, Host));
-  if (strchr(Flags, 'w')) {
-    static uint64_t Weights[65536];
-    for (unsigned I = 0; I < 65536; ++I) {
-      Weights[I] = 1 + I * 17 % 11;
+#ifdef BENCH_WORKERS
+  const unsigned Size = Samples ? BENCH_WORKERS : 1;
+#else
+  const unsigned Size = 1;
+#endif
+  Worker *Workers = calloc(Size, sizeof(Worker));
+  if (!Workers) {
+    return EXIT_FAILURE;
+  }
+  for (unsigned I = 0; I < Size; ++I) {
+    uint64_t Start = now();
+    WasmEdge_VMContext *VM = WasmEdge_VMCreate(Config, NULL);
+    uint64_t Created = now() - Start;
+    WasmEdge_ModuleInstanceContext *Host = createHost();
+    check(WasmEdge_VMRegisterModuleFromImport(VM, Host));
+    if (strchr(Flags, 'w')) {
+      static uint64_t Weights[65536];
+      for (unsigned J = 0; J < 65536; ++J) {
+        Weights[J] = 1 + J * 17 % 11;
+      }
+      WasmEdge_StatisticsSetCostTable(WasmEdge_VMGetStatisticsContext(VM),
+                                      Weights, 65536);
     }
-    WasmEdge_StatisticsSetCostTable(WasmEdge_VMGetStatisticsContext(VM),
-                                    Weights, 65536);
+    Start = now();
+    check(WasmEdge_VMLoadWasmFromFile(VM, Argv[1]));
+    check(WasmEdge_VMValidate(VM));
+    check(WasmEdge_VMInstantiate(VM));
+    if (I == 0) {
+      printf("%" PRIu64 " %" PRIu64 "\n", Created, now() - Start);
+    }
+    Workers[I].VM = VM;
+    Workers[I].Host = Host;
+    Workers[I].Stats = WasmEdge_VMGetStatisticsContext(VM);
+#ifdef BENCH_WORKERS
+    if (Samples) {
+      Workers[I].Executor =
+          WasmEdge_ExecutorCreate(Config, Workers[BENCH_SHARED ? 0 : I].Stats);
+      if (!Workers[I].Executor) {
+        return EXIT_FAILURE;
+      }
+    }
+#endif
   }
-  Start = now();
-  check(WasmEdge_VMLoadWasmFromFile(VM, Argv[1]));
-  check(WasmEdge_VMValidate(VM));
-  check(WasmEdge_VMInstantiate(VM));
-  printf("%" PRIu64 " %" PRIu64 "\n", Created, now() - Start);
+  WasmEdge_ConfigureDelete(Config);
   for (int I = 5; I < Argc; I += 4) {
-    measure(VM, Argv + I, Samples, Flags);
+    measure(Workers, Argv + I, Samples, Flags);
   }
-  WasmEdge_VMDelete(VM);
-  WasmEdge_ModuleInstanceDelete(Host);
+  for (unsigned I = Size; I > 0; --I) {
+    Worker *W = &Workers[I - 1];
+#ifdef BENCH_WORKERS
+    if (W->Executor) {
+      WasmEdge_ExecutorDelete(W->Executor);
+    }
+#endif
+    WasmEdge_VMDelete(W->VM);
+    WasmEdge_ModuleInstanceDelete(W->Host);
+  }
+  free(Workers);
   return EXIT_SUCCESS;
 }

@@ -121,7 +121,7 @@ def workload_args(cases, engine, flags):
         yield from (name, str(iterations), str(expected), str(repeats))
 
 
-def compile_runner(build, target, candidate):
+def compile_runner(build, target, snapshot=False, workers=None, shared=False):
     lib = build / "lib/api"
     suffix = "dylib" if sys.platform == "darwin" else "so"
     if not (lib / f"libwasmedge.{suffix}").is_file():
@@ -133,7 +133,16 @@ def compile_runner(build, target, candidate):
             "-std=c11",
             "-Wall",
             "-Wextra",
-            *(["-DCHECK_SNAPSHOT"] if candidate else []),
+            *(["-DCHECK_SNAPSHOT"] if snapshot else []),
+            *(
+                [
+                    f"-DBENCH_WORKERS={workers}",
+                    f"-DBENCH_SHARED={int(shared)}",
+                    "-pthread",
+                ]
+                if workers
+                else []
+            ),
             "-I",
             build / "include/api",
             HERE / "runner.c",
@@ -229,7 +238,15 @@ def run(build, env, runner, wasm, engine, profile, samples, cases, seen, tight):
         )
 
 
-def summarize(rows, output, max_ratio, tight):
+def worker_columns(layout, phase):
+    if not layout:
+        return ()
+    if phase == "steady_ns":
+        return tuple(layout.values())
+    return (0, 0) if phase in {"compile_ns", "aot_bytes"} else (1, 1)
+
+
+def summarize(rows, output, max_ratio, tight, layout):
     regressions = []
     groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for engine, profile, rnd, label, phase, name, _, repeats, elapsed, _, _ in rows:
@@ -252,6 +269,7 @@ def summarize(rows, output, max_ratio, tight):
                 "instruction_counting",
                 "time_measuring",
                 "tight_limit",
+                *layout,
             ]
         )
         for key, rounds in sorted(groups.items()):
@@ -274,6 +292,7 @@ def summarize(rows, output, max_ratio, tight):
                     "i" in flags,
                     "t" in flags,
                     tight and "g" in flags,
+                    *worker_columns(layout, key[2]),
                 ]
             )
             if key[2] == "steady_ns":
@@ -311,6 +330,16 @@ def main():
         action="store_true",
         help="Limit each timed gas sample to the cost of its calls, measured during warm-up.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        help="Time a group of concurrent executors, each with its own module and statistics context.",
+    )
+    parser.add_argument(
+        "--shared-budget",
+        action="store_true",
+        help="Give all workers the same statistics context, including the gas limit.",
+    )
     parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
     parser.add_argument(
         "--profiles",
@@ -331,6 +360,16 @@ def main():
         parser.error("Use >= 2 rounds, >= 1 sample and 8 to 2147483647 iterations")
     if args.sort_sizes and any(not 1 <= n <= 4096 for n in args.sort_sizes):
         parser.error("Use sort sizes between 1 and 4096")
+    if args.workers is not None and not 1 <= args.workers <= MASK:
+        parser.error("--workers must be a positive 32-bit integer")
+    if args.shared_budget and not args.workers:
+        parser.error("--shared-budget requires --workers")
+    layout = {}
+    if args.workers:
+        layout = {
+            "workers": args.workers,
+            "contexts": 1 if args.shared_budget else args.workers,
+        }
     output = args.output.resolve()
     output.mkdir(exist_ok=True, parents=True)
     wasm = output / "workloads.wasm"
@@ -340,8 +379,12 @@ def main():
         "baseline": args.baseline.resolve(),
         "candidate": args.candidate.resolve(),
     }
+    preflight = output / "preflight"
+    compile_runner(builds["candidate"], preflight, snapshot=True)
     env = {
-        label: compile_runner(build, output / label, label == "candidate")
+        label: compile_runner(
+            build, output / label, workers=args.workers, shared=args.shared_budget
+        )
         for label, build in builds.items()
     }
     seen = {}
@@ -358,7 +401,7 @@ def main():
         return run(
             builds[label],
             env[label],
-            output / label,
+            output / label if samples else preflight,
             wasm,
             engine,
             profile,
@@ -388,6 +431,7 @@ def main():
                 "value",
                 "instructions",
                 "gas",
+                *layout,
             ]
         )
         for rnd in range(args.rounds):
@@ -401,11 +445,15 @@ def main():
                 for label in labels:
                     for data in measure(label, engine, profile, args.samples):
                         row = (engine, profile, rnd, label, *data)
-                        writer.writerow(row)
+                        writer.writerow([*row, *worker_columns(layout, data[0])])
                         rows.append(row)
             file.flush()
+    if layout:
+        print(
+            f"Group wall time for {layout['workers']} workers with {layout['contexts']} statistics contexts"
+        )
     print("Engine Profile   Workload   Base (us)  New (us)  Ratio  [Q1, Q3]")
-    summarize(rows, output, args.max_ratio, args.tight_limit)
+    summarize(rows, output, args.max_ratio, args.tight_limit, layout)
 
 
 if __name__ == "__main__":
