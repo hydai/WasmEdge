@@ -290,6 +290,158 @@ from about 5% faster to 3% slower than baseline. The measurements support
 a reduction of about 6% against the first local implementation on this
 machine. They do not establish a general runtime speedup.
 
+### Comparing application workloads
+
+Run [the comparison script](../utils/statistics/compare.py) from the
+repository root with two Release build directories. Use the same compiler,
+LLVM version, build flags and CPU. Both builds need the shared C API. The
+candidate also needs the snapshot API. Enable LLVM and build `wasmedgec`
+for the full matrix. The script also needs Python 3.9 or later, a C11
+compiler (`CC` or `cc`), and WABT's `wat2wasm` on the path. On Linux and
+macOS it puts each build's own library directory first for that build's
+processes.
+
+```sh
+python3 utils/statistics/compare.py build/baseline build
+```
+
+The default comparison treats instruction counting and time measurement as
+one switch and gas as another. The table maps the C API settings to the
+CLI flags.
+
+| Profile | Gas | Instructions | Time | CLI options |
+| --- | --- | --- | --- | --- |
+| `off` | Off | Off | Off | None |
+| `stats` | Off | On | On | `--enable-instruction-count --enable-time-measuring` |
+| `all` | On | On | On | `--enable-all-statistics` |
+| `gas` | On | Off | Off | `--enable-gas-measuring` |
+
+The runtime CLI also enables gas measurement when given `--gas-limit`.
+Gas-only execution still needs a budget and a running total. An embedder
+can turn off automatic reports without disabling that budget. The CLI
+prints the gas total at the info level. To isolate individual channels or
+use custom weights, run a separate comparison with
+`--profiles count time weighted --output build/statistics-extra`.
+
+[One module](../utils/statistics/workloads.wat) exports six workloads. The
+Python reference calculates each expected return value independently.
+
+| Export | Work per invocation at the default settings |
+| --- | --- |
+| `sort` | Insert 256 generated unsigned integers into a sorted array in linear memory and hash the ordered result |
+| `branch` | Run 16,384 state transitions with a direct call, nested blocks, a branch table and a conditional |
+| `memory` | Clear 16 KiB and perform 16,384 dependent loads, rotates and stores |
+| `indirect` | Select a table entry from the previous result for each of 16,384 indirect calls |
+| `simd` | Update four integer lanes for 16,384 iterations and reduce them to a scalar |
+| `host` | Make 2,048 calls to a C import with a declared cost of 13 units per call |
+
+The [C runner](../utils/statistics/runner.c) uses the staged VM API. It
+checks the configured flags and each result, rejects unexpected warnings
+such as a fallback to the interpreter, and checks accumulated counts and
+costs across repeated calls. The candidate snapshot must agree with the
+getters and report only the enabled durations, including host time for the
+import. The engines must agree on enabled counters in the candidate. Unit
+gas must equal the instruction count plus host charges. Disabled counters
+must stay at zero. The custom table assigns `1 + (17 * index) % 11` to
+each of the 65,536 entries. Before timing, each metered case must return
+the expected result at its exact budget and fail with `CostLimitExceeded`
+one unit below it. The baseline runs the same program under its historical
+accounting rules. Its counters can differ.
+
+Timed calls suppress statistics output and use a limit of 2^48 when gas is
+enabled. Each AOT comparison compiles the same input with the matching
+build and profile. Each round shuffles engine/profile pairs and reverses
+which build runs first for each pair. The first call per export includes
+any lazy compilation. Steady-state samples time a batch of calls including
+C result checks, with counter clearing and reads outside the timed
+interval. The batch size is one for the interpreter and host workloads,
+eight for other metered workloads and 32 for other unmetered workloads.
+
+`build/statistics-matrix/samples.csv` contains raw samples and per-call
+counters. `summary.csv` records the flags and separates VM creation, load
+through instantiation, first call, steady calls, AOT compiler wall time
+and universal artifact bytes. Times are in nanoseconds. Take the median
+time per call in each process, divide candidate by baseline within each
+round, then report the median ratio and its interquartile range. A ratio
+above 1 means more time or bytes. The ratio of the two overall medians can
+differ from the median of the paired ratios.
+
+Use `--engines interp jit aot` to skip LazyJIT. Use `--output` to retain
+separate runs. For a local regression check, `--max-ratio 1.10` fails
+after writing the CSV files if the lower quartile of any steady-state time
+ratio exceeds 1.10. This optional tolerance is an example. Run the same
+build on both sides to estimate local noise.
+
+#### Local workload results
+
+These measurements compare `eaa304d3f` with `92926338b` on macOS arm64,
+Apple Clang 21 and LLVM 23, with LTO off. Each cell gives the median of 12
+paired steady-state time ratios with seven samples per process. Both
+builds returned the same answers for all 96 combinations. Use this table
+to identify workloads to investigate on other machines.
+
+| Engine | Profile | Sort | Branch | Memory | Indirect | SIMD | Host |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | `off` | 1.00 | 1.02 | 0.95 | 0.98 | 1.03 | 0.93 |
+| Interpreter | `stats` | 1.25 | 1.32 | 1.33 | 1.22 | 1.34 | 1.00 |
+| Interpreter | `all` | 0.96 | 0.97 | 0.97 | 0.97 | 0.97 | 0.96 |
+| Interpreter | `gas` | 0.94 | 0.99 | 0.96 | 0.97 | 1.03 | 0.54 |
+| JIT | `off` | 1.00 | 1.01 | 1.00 | 0.99 | 1.00 | 0.96 |
+| JIT | `stats` | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 0.99 |
+| JIT | `all` | 6.36 | 1.89 | 5.66 | 1.57 | 4.84 | 0.99 |
+| JIT | `gas` | 6.24 | 1.90 | 5.62 | 1.66 | 4.64 | 0.47 |
+| AOT | `off` | 1.01 | 1.00 | 1.01 | 1.00 | 1.00 | 0.95 |
+| AOT | `stats` | 1.01 | 1.00 | 1.00 | 1.00 | 1.00 | 0.96 |
+| AOT | `all` | 6.28 | 1.89 | 5.64 | 1.56 | 4.82 | 1.03 |
+| AOT | `gas` | 6.21 | 1.89 | 5.67 | 1.65 | 4.83 | 0.48 |
+| LazyJIT | `off` | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.01 |
+| LazyJIT | `stats` | 1.00 | 0.89 | 1.00 | 0.99 | 1.00 | 1.01 |
+| LazyJIT | `all` | 3.99 | 1.89 | 4.53 | 1.60 | 3.68 | 0.97 |
+| LazyJIT | `gas` | 4.18 | 2.00 | 5.07 | 1.73 | 4.46 | 0.49 |
+
+The baseline updated disabled counters in six combinations. With
+gas disabled and both other channels enabled, the host workload consumed
+26,624 gas units in all four engines. The interpreter also charged 4,081
+units for the branch workload. With gas alone, that branch workload
+reported 4,081 instructions in the interpreter. The candidate kept all
+those disabled counters at zero. Both versions ran the same guest code.
+Their accounting work differs.
+
+The interpreter took 1.22 to 1.34 times as long on the five non-host
+workloads in the `stats` profile. A count-only run reproduced the slowdown.
+Time-only ratios stayed between 0.94 and 1.04. JIT and AOT kept
+similar times in `stats`. With all channels enabled, JIT took 34.60 and
+213.75 microseconds for `sort` in the baseline and candidate. The
+interquartile range of the paired ratios was 6.24 to 6.38.
+
+VM creation in interpreter mode with statistics off fell from 45.23 to
+5.94 microseconds. With all channels enabled, JIT load through
+instantiation rose from 25.58 to 45.89 ms. AOT compiler wall time rose
+from 56.16 to 75.93 ms. The universal artifact grew from 9,593 to 16,928
+bytes in that profile. With statistics off it grew from 6,569 to 6,571
+bytes.
+
+The gas-only optimized LLVM IR from `wasmedgec --dump` shows one atomic
+debit per SIMD loop iteration in the baseline. The candidate calls
+`charge_gas` five times on the successful path through the same loop. The
+current [batch rules](../lib/llvm/compiler/function_compiler.cpp) split
+the vector operations. Investigate batching more non-trapping operations
+while preserving exact trap, store and host-call boundaries. The short
+countdown loop above does not represent these execution paths.
+
+The second run used `--iterations 65536 --rounds 6 --samples 5`. The host
+case ran 8,192 calls and the sort kept its fixed input size. The compiled
+gas regressions persisted, including a 5.80 ratio for JIT memory with all
+channels enabled. The five non-host interpreter cases in `stats` ranged
+from 1.18 to 1.33.
+
+Using the example 1.10 lower-quartile threshold, 34 of the 96 combinations
+exceeded the threshold in the default run. Of these, 30 were compiled
+workloads with gas enabled and four were interpreter workloads with only
+instruction counting and timing. A control run with the candidate on
+both sides and `--rounds 8 --samples 5` exceeded the threshold in zero
+of 96 cases. These are local observations on one CPU architecture.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -334,9 +486,9 @@ functions above.
 ### Further evaluation
 
 - Preserve the disabled interpreter path from
-  [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400). Measure VM
-  creation, compilation time, code size and metered execution separately.
-  Compare multiple CPU architectures before making performance claims.
+  [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400). Investigate
+  instruction counting in the interpreter and gas batching in compiled
+  code. Compare multiple CPU architectures before making performance claims.
 - Check nested host timing, shared contexts, component transitions and
   concurrent reconfiguration. Specify which operations require a quiescent
   context. Verify the precedence of an explicit context limit.

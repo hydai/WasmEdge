@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The WasmEdge Authors
+
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#define BENCH_CLOCK CLOCK_MONOTONIC_RAW
+#else
+#define _POSIX_C_SOURCE 200809L
+#define BENCH_CLOCK CLOCK_MONOTONIC
+#endif
+#include <wasmedge/wasmedge.h>
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t now(void) {
+  struct timespec T;
+  if (clock_gettime(BENCH_CLOCK, &T) != 0) {
+    perror("clock_gettime");
+    exit(EXIT_FAILURE);
+  }
+  return (uint64_t)T.tv_sec * 1000000000 + T.tv_nsec;
+}
+
+static void check(WasmEdge_Result Result) {
+  if (Result.Code != WasmEdge_Result_Success.Code) {
+    fprintf(stderr, "WasmEdge error %s\n", WasmEdge_ResultGetMessage(Result));
+    exit(EXIT_FAILURE);
+  }
+}
+
+static void rejectWarning(const WasmEdge_LogMessage *Log) {
+  const char Alpha[] = "Lazy JIT is an alpha and experimental feature";
+  if (Log->Message.Length >= sizeof(Alpha) - 1 &&
+      memcmp(Log->Message.Buf, Alpha, sizeof(Alpha) - 1) == 0) {
+    return;
+  }
+  if (Log->Level >= WasmEdge_LogLevel_Warn) {
+    fprintf(stderr, "%.*s\n", (int)Log->Message.Length, Log->Message.Buf);
+    exit(EXIT_FAILURE);
+  }
+}
+
+static WasmEdge_Result mix(void *Data,
+                           const WasmEdge_CallingFrameContext *Frame,
+                           const WasmEdge_Value *In, WasmEdge_Value *Out) {
+  (void)Data;
+  (void)Frame;
+  uint32_t X = (uint32_t)WasmEdge_ValueGetI32(In[0]);
+  Out[0] = WasmEdge_ValueGenI32((int32_t)((X ^ (X >> 13)) * 2654435761U));
+  return WasmEdge_Result_Success;
+}
+
+static WasmEdge_ModuleInstanceContext *createHost(void) {
+  WasmEdge_ModuleInstanceContext *Host =
+      WasmEdge_ModuleInstanceCreate(WasmEdge_StringWrap("env", 3));
+  WasmEdge_ValType I32 = WasmEdge_ValTypeGenI32();
+  WasmEdge_FunctionTypeContext *Type =
+      WasmEdge_FunctionTypeCreate(&I32, 1, &I32, 1);
+  WasmEdge_FunctionInstanceContext *Func =
+      WasmEdge_FunctionInstanceCreate(Type, mix, NULL, 13);
+  WasmEdge_FunctionTypeDelete(Type);
+  check(WasmEdge_ModuleInstanceAddFunction(Host, WasmEdge_StringWrap("mix", 3),
+                                           Func));
+  return Host;
+}
+
+static enum WasmEdge_RunMode runMode(const char *Name) {
+  if (strcmp(Name, "interp") == 0) {
+    return WasmEdge_RunMode_Interpreter;
+  }
+  if (strcmp(Name, "jit") == 0) {
+    return WasmEdge_RunMode_JIT;
+  }
+  if (strcmp(Name, "lazy") == 0) {
+    return WasmEdge_RunMode_LazyJIT;
+  }
+  if (strcmp(Name, "aot") == 0) {
+    return WasmEdge_RunMode_AOT;
+  }
+  exit(EXIT_FAILURE);
+}
+
+static void measure(WasmEdge_VMContext *VM, char **Args, unsigned Samples,
+                    const char *Flags) {
+  const char *Name = Args[0];
+  WasmEdge_String Func = WasmEdge_StringWrap(Name, (uint32_t)strlen(Name));
+  WasmEdge_Value Arg = WasmEdge_ValueGenI32(atoi(Args[1])), Ret;
+  uint32_t Expected = (uint32_t)strtoul(Args[2], NULL, 10);
+  unsigned Repeats = (unsigned)atoi(Args[3]);
+  WasmEdge_StatisticsContext *Stats = WasmEdge_VMGetStatisticsContext(VM);
+  uint64_t Count = 0, Cost = 0;
+  if (strchr(Flags, 'g')) {
+    WasmEdge_StatisticsSetCostLimit(Stats, UINT64_C(1) << 48);
+  }
+
+  for (unsigned I = 0; I <= Samples; ++I) {
+    unsigned N = I == 0 ? 1 : Repeats;
+    WasmEdge_StatisticsClear(Stats);
+    uint64_t Start = now();
+    for (unsigned J = 0; J < N; ++J) {
+      check(WasmEdge_VMExecute(VM, Func, &Arg, 1, &Ret, 1));
+      if ((uint32_t)WasmEdge_ValueGetI32(Ret) != Expected) {
+        fprintf(stderr, "%s returned %" PRIu32 ", expected %" PRIu32 "\n", Name,
+                (uint32_t)WasmEdge_ValueGetI32(Ret), Expected);
+        exit(EXIT_FAILURE);
+      }
+    }
+    uint64_t Elapsed = now() - Start;
+    if (I == 0) {
+      Count = WasmEdge_StatisticsGetInstrCount(Stats);
+      Cost = WasmEdge_StatisticsGetTotalCost(Stats);
+    } else if (WasmEdge_StatisticsGetInstrCount(Stats) != N * Count ||
+               WasmEdge_StatisticsGetTotalCost(Stats) != N * Cost) {
+      fprintf(stderr, "%s counters changed between calls\n", Name);
+      exit(EXIT_FAILURE);
+    }
+    printf("%s %u %u %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", Name, I, N,
+           Elapsed, Count, Cost);
+  }
+
+#ifdef CHECK_SNAPSHOT
+  if (Samples == 0) {
+    const WasmEdge_StatisticsSnapshot Data =
+        WasmEdge_StatisticsGetSnapshot(Stats);
+    bool Time = strchr(Flags, 't') != NULL;
+    bool Host = strcmp(Name, "host") == 0;
+    if (Data.InstrCount != Count || Data.TotalCost != Cost ||
+        Data.TotalTimeNs != Data.WasmTimeNs + Data.HostTimeNs ||
+        (Data.WasmTimeNs != 0) != Time ||
+        (Data.HostTimeNs != 0) != (Time && Host)) {
+      fprintf(stderr, "%s has an inconsistent statistics snapshot\n", Name);
+      exit(EXIT_FAILURE);
+    }
+  }
+#endif
+  if (Samples == 0 && strchr(Flags, 'g')) {
+    WasmEdge_StatisticsClear(Stats);
+    WasmEdge_StatisticsSetCostLimit(Stats, Cost);
+    check(WasmEdge_VMExecute(VM, Func, &Arg, 1, &Ret, 1));
+    if (Cost == 0 || (uint32_t)WasmEdge_ValueGetI32(Ret) != Expected ||
+        WasmEdge_StatisticsGetTotalCost(Stats) != Cost ||
+        WasmEdge_StatisticsGetInstrCount(Stats) != Count) {
+      fprintf(stderr, "%s failed with the exact budget\n", Name);
+      exit(EXIT_FAILURE);
+    }
+    WasmEdge_StatisticsClear(Stats);
+    WasmEdge_StatisticsSetCostLimit(Stats, Cost - 1);
+    WasmEdge_LogOff();
+    WasmEdge_Result Result = WasmEdge_VMExecute(VM, Func, &Arg, 1, &Ret, 1);
+    WasmEdge_LogSetLevel(WasmEdge_LogLevel_Warn);
+    if (WasmEdge_ResultGetCode(Result) != WasmEdge_ErrCode_CostLimitExceeded ||
+        WasmEdge_StatisticsGetTotalCost(Stats) >= Cost ||
+        WasmEdge_StatisticsGetInstrCount(Stats) != Count) {
+      fprintf(stderr, "%s failed the one-unit-short check\n", Name);
+      exit(EXIT_FAILURE);
+    }
+  }
+}
+
+int main(int Argc, char **Argv) {
+  if (Argc < 9 || (Argc - 5) % 4 != 0) {
+    fprintf(stderr, "usage: runner module engine flags samples "
+                    "[name iterations expected repeats]...\n");
+    return EXIT_FAILURE;
+  }
+  if (strcmp(WasmEdge_VersionGet(), WASMEDGE_VERSION) != 0) {
+    fprintf(stderr, "Loaded WasmEdge %s, built against %s\n",
+            WasmEdge_VersionGet(), WASMEDGE_VERSION);
+    return EXIT_FAILURE;
+  }
+  const char *Flags = Argv[3];
+  unsigned Samples = (unsigned)atoi(Argv[4]);
+  bool Gas = strchr(Flags, 'g') != NULL;
+  WasmEdge_LogSetCallback(rejectWarning);
+  WasmEdge_LogSetLevel(WasmEdge_LogLevel_Warn);
+  WasmEdge_ConfigureContext *Config = WasmEdge_ConfigureCreate();
+  WasmEdge_ConfigureSetRunMode(Config, runMode(Argv[2]));
+  bool Count = strchr(Flags, 'i') != NULL;
+  bool Time = strchr(Flags, 't') != NULL;
+  WasmEdge_ConfigureStatisticsSetInstructionCounting(Config, Count);
+  WasmEdge_ConfigureStatisticsSetCostMeasuring(Config, Gas);
+  WasmEdge_ConfigureStatisticsSetTimeMeasuring(Config, Time);
+  if (WasmEdge_ConfigureStatisticsIsInstructionCounting(Config) != Count ||
+      WasmEdge_ConfigureStatisticsIsCostMeasuring(Config) != Gas ||
+      WasmEdge_ConfigureStatisticsIsTimeMeasuring(Config) != Time) {
+    fprintf(stderr, "Unexpected configuration for flags '%s'\n", Flags);
+    return EXIT_FAILURE;
+  }
+  uint64_t Start = now();
+  WasmEdge_VMContext *VM = WasmEdge_VMCreate(Config, NULL);
+  uint64_t Created = now() - Start;
+  WasmEdge_ConfigureDelete(Config);
+  WasmEdge_ModuleInstanceContext *Host = createHost();
+  check(WasmEdge_VMRegisterModuleFromImport(VM, Host));
+  if (strchr(Flags, 'w')) {
+    static uint64_t Weights[65536];
+    for (unsigned I = 0; I < 65536; ++I) {
+      Weights[I] = 1 + I * 17 % 11;
+    }
+    WasmEdge_StatisticsSetCostTable(WasmEdge_VMGetStatisticsContext(VM),
+                                    Weights, 65536);
+  }
+  Start = now();
+  check(WasmEdge_VMLoadWasmFromFile(VM, Argv[1]));
+  check(WasmEdge_VMValidate(VM));
+  check(WasmEdge_VMInstantiate(VM));
+  printf("%" PRIu64 " %" PRIu64 "\n", Created, now() - Start);
+  for (int I = 5; I < Argc; I += 4) {
+    measure(VM, Argv + I, Samples, Flags);
+  }
+  WasmEdge_VMDelete(VM);
+  WasmEdge_ModuleInstanceDelete(Host);
+  return EXIT_SUCCESS;
+}

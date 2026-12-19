@@ -1,0 +1,357 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright The WasmEdge Authors
+
+"""Compare two local WasmEdge builds using identical, checked Wasm inputs."""
+
+import argparse
+import csv
+import os
+import platform
+import random
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+from statistics import median, quantiles
+
+HERE = Path(__file__).resolve().parent
+ENGINES = ("interp", "jit", "lazy", "aot")
+PROFILES = {
+    "off": "",
+    "stats": "it",
+    "all": "igt",
+    "gas": "g",
+    "count": "i",
+    "time": "t",
+    "weighted": "gw",
+}
+MASK = (1 << 32) - 1
+
+
+def rotate(x, n):
+    return ((x << n) | (x >> (32 - n))) & MASK
+
+
+def reference(iterations):
+    branch = memory = indirect = host = 0
+    words = [0] * 4096
+    lanes = [1, 2, 3, 4]
+    for n in range(iterations, 0, -1):
+        branch = (branch * 1664525 + 1013904223) & MASK
+        if branch >> 30 == 0:
+            branch ^= n
+        elif branch >> 30 == 1:
+            branch = rotate(branch, 7)
+        else:
+            branch = (branch + (n if branch & 1 else -n)) & MASK
+
+        index = (memory >> 2) & 4095
+        memory = words[index] ^ rotate((memory + n) & MASK, 9)
+        words[index] = memory
+
+        x = (indirect + n) & MASK
+        if indirect & 3 == 1:
+            indirect = rotate(x, 13)
+        elif indirect & 3 == 2:
+            indirect = x ^ (x >> 16)
+        else:
+            indirect = (x * 1664525 + 1013904223) & MASK
+
+        lanes = [((x * k) & MASK) ^ n for x, k in zip(lanes, (3, 5, 7, 11))]
+
+    for n in range(iterations // 8, 0, -1):
+        x = (host + n) & MASK
+        host = (x ^ (x >> 13)) * 2654435761 & MASK
+    values = []
+    x = digest = 0
+    for _ in range(256):
+        x = (x * 1664525 + 1013904223) & MASK
+        values.append(x)
+    for x in sorted(values):
+        digest = (digest * 31 + x) & MASK
+    return {
+        "sort": (len(values), digest),
+        "branch": (iterations, branch),
+        "memory": (iterations, memory),
+        "indirect": (iterations, indirect),
+        "simd": (iterations, sum(lanes) & MASK),
+        "host": (iterations // 8, host),
+    }
+
+
+def workload_args(cases, engine, flags):
+    for name, (iterations, expected) in cases.items():
+        repeats = 1
+        if engine != "interp" and name != "host":
+            repeats = 8 if "g" in flags else 32
+        yield from (name, str(iterations), str(expected), str(repeats))
+
+
+def compile_runner(build, target, candidate):
+    lib = build / "lib/api"
+    suffix = "dylib" if sys.platform == "darwin" else "so"
+    if not (lib / f"libwasmedge.{suffix}").is_file():
+        raise FileNotFoundError(f"Missing shared WasmEdge library under {lib}")
+    subprocess.run(
+        [
+            os.environ.get("CC", "cc"),
+            "-O2",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            *(["-DCHECK_SNAPSHOT"] if candidate else []),
+            "-I",
+            build / "include/api",
+            HERE / "runner.c",
+            "-L",
+            lib,
+            "-lwasmedge",
+            "-o",
+            target,
+        ],
+        check=True,
+    )
+    key = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+    return {
+        **os.environ,
+        key: os.pathsep.join(filter(None, [str(lib), os.getenv(key)])),
+    }
+
+
+def compile_aot(build, env, wasm, output, flags):
+    switches = {
+        "i": "--enable-instruction-count",
+        "g": "--enable-gas-measuring",
+        "t": "--enable-time-measuring",
+    }
+    command = [
+        build / "tools/wasmedge/wasmedgec",
+        *(opt for k, opt in switches.items() if k in flags),
+        wasm,
+        output,
+    ]
+    start = time.monotonic_ns()
+    result = subprocess.run(
+        command, check=False, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    elapsed = time.monotonic_ns() - start
+    if result.returncode:
+        sys.stderr.buffer.write(result.stdout)
+        result.check_returncode()
+    return elapsed, output.stat().st_size
+
+
+def check_counters(seen, name, flags, iterations, count, cost):
+    if bool(count) != ("i" in flags) or bool(cost) != ("g" in flags):
+        raise ValueError(f"Unexpected counters for {name} ({flags}): {count}, {cost}")
+    units = cost - (13 * iterations if name == "host" else 0)
+    checks = {"instructions": count} if count else {}
+    if "w" in flags:
+        checks["weighted"] = cost
+    elif "g" in flags:
+        checks["unit"] = units
+    for key, value in checks.items():
+        metric = "instructions" if key == "unit" else key
+        expected = seen.setdefault((name, metric), value)
+        if expected != value:
+            raise ValueError(f"{name} {key} ({flags}): {value}, expected {expected}")
+
+
+def run(build, env, runner, wasm, engine, profile, samples, cases, seen):
+    flags = PROFILES[profile]
+    if engine == "aot":
+        output = runner.with_suffix(f".{profile}.wasm")
+        duration, size = compile_aot(build, env, wasm, output, flags)
+        yield "compile_ns", "", 0, 1, duration, "", ""
+        yield "aot_bytes", "", 0, 1, size, "", ""
+        wasm = output
+    command = [
+        runner,
+        wasm,
+        engine,
+        flags,
+        str(samples),
+        *workload_args(cases, engine, flags),
+    ]
+    lines = subprocess.check_output(command, env=env, text=True).splitlines()
+    created, setup = map(int, lines[0].split())
+    yield "create_ns", "", 0, 1, created, "", ""
+    yield "setup_ns", "", 0, 1, setup, "", ""
+    if len(lines) != 1 + len(cases) * (samples + 1):
+        raise ValueError(f"Incomplete output from {runner}")
+    for line in lines[1:]:
+        name, *values = line.split()
+        sample, repeats, elapsed, count, cost = map(int, values)
+        if seen is not None:
+            check_counters(seen, name, flags, cases[name][0], count, cost)
+        yield (
+            "steady_ns" if sample else "first_ns",
+            name,
+            sample,
+            repeats,
+            elapsed,
+            count,
+            cost,
+        )
+
+
+def summarize(rows, output, max_ratio):
+    regressions = []
+    groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    for engine, profile, rnd, label, phase, name, _, repeats, elapsed, _, _ in rows:
+        groups[engine, profile, phase, name][rnd][label].append(elapsed / repeats)
+
+    with (output / "summary.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(
+            [
+                "engine",
+                "profile",
+                "phase",
+                "workload",
+                "baseline",
+                "candidate",
+                "ratio",
+                "q1",
+                "q3",
+                "gas_enabled",
+                "instruction_counting",
+                "time_measuring",
+            ]
+        )
+        for key, rounds in sorted(groups.items()):
+            before = [median(x["baseline"]) for x in rounds.values()]
+            after = [median(x["candidate"]) for x in rounds.values()]
+            if min(before + after) <= 0:
+                raise ValueError(f"{key} below clock resolution, increase --iterations")
+            ratios = [b / a for a, b in zip(before, after)]
+            q1, ratio, q3 = quantiles(ratios, n=4, method="inclusive")
+            flags = PROFILES[key[1]]
+            writer.writerow(
+                [
+                    *key,
+                    median(before),
+                    median(after),
+                    ratio,
+                    q1,
+                    q3,
+                    "g" in flags,
+                    "i" in flags,
+                    "t" in flags,
+                ]
+            )
+            if key[2] == "steady_ns":
+                if max_ratio is not None and q1 > max_ratio:
+                    regressions.append("/".join([key[0], key[1], key[3]]))
+                print(
+                    f"{key[0]:6} {key[1]:9} {key[3]:9} "
+                    f"{median(before) / 1000:9.2f} {median(after) / 1000:9.2f} "
+                    f"{ratio:6.2f}x [{q1:.2f}, {q3:.2f}]"
+                )
+
+    if regressions:
+        raise SystemExit(
+            f"Steady-state Q1 exceeded {max_ratio}x in " + ", ".join(regressions)
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("--output", type=Path, default=Path("build/statistics-matrix"))
+    parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--samples", type=int, default=7)
+    parser.add_argument("--iterations", type=int, default=16384)
+    parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
+    parser.add_argument(
+        "--profiles",
+        nargs="+",
+        choices=PROFILES,
+        default=["off", "stats", "all", "gas"],
+        help="Default: off, stats (instruction count and time), all (stats and gas), gas. Optional: count, time, weighted.",
+    )
+    parser.add_argument(
+        "--max-ratio",
+        type=float,
+        help="Fail when the lower quartile of a steady-state time ratio exceeds this value",
+    )
+    args = parser.parse_args()
+    if args.max_ratio is not None and not 0 < args.max_ratio < float("inf"):
+        parser.error("--max-ratio must be finite and positive")
+    if args.rounds < 2 or args.samples < 1 or not 8 <= args.iterations <= 2147483647:
+        parser.error("Use >= 2 rounds, >= 1 sample and 8 to 2147483647 iterations")
+    output = args.output.resolve()
+    output.mkdir(exist_ok=True, parents=True)
+    wasm = output / "workloads.wasm"
+    subprocess.run(["wat2wasm", HERE / "workloads.wat", "-o", wasm], check=True)
+    builds = {
+        "baseline": args.baseline.resolve(),
+        "candidate": args.candidate.resolve(),
+    }
+    env = {
+        label: compile_runner(build, output / label, label == "candidate")
+        for label, build in builds.items()
+    }
+    cases = reference(args.iterations)
+    print(platform.platform(), builds, cases, flush=True)
+    pairs = list(dict.fromkeys((e, p) for e in args.engines for p in args.profiles))
+    rng = random.Random(42)
+    seen = {}
+
+    def measure(label, engine, profile, samples):
+        return run(
+            builds[label],
+            env[label],
+            output / label,
+            wasm,
+            engine,
+            profile,
+            samples,
+            cases,
+            seen if label == "candidate" else None,
+        )
+
+    for engine, profile in pairs:
+        list(measure("candidate", engine, profile, 0))
+    print("Candidate snapshot, counter and budget checks passed", flush=True)
+
+    rows = []
+    with (output / "samples.csv").open("w", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(
+            [
+                "engine",
+                "profile",
+                "round",
+                "build",
+                "phase",
+                "workload",
+                "sample",
+                "repeats",
+                "value",
+                "instructions",
+                "gas",
+            ]
+        )
+        for rnd in range(args.rounds):
+            print(f"Round {rnd + 1}/{args.rounds}", flush=True)
+            order = list(enumerate(pairs))
+            rng.shuffle(order)
+            for index, (engine, profile) in order:
+                labels = list(builds)
+                if (rnd + index) % 2:
+                    labels.reverse()
+                for label in labels:
+                    for data in measure(label, engine, profile, args.samples):
+                        row = (engine, profile, rnd, label, *data)
+                        writer.writerow(row)
+                        rows.append(row)
+            file.flush()
+    print("Engine Profile   Workload   Base (us)  New (us)  Ratio  [Q1, Q3]")
+    summarize(rows, output, args.max_ratio)
+
+
+if __name__ == "__main__":
+    main()
