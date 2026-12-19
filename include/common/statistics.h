@@ -51,10 +51,12 @@ public:
   static constexpr uint64_t Exclusive = UINT64_C(1) << 63;
   static constexpr uint64_t SoleWriter = Exclusive | 1;
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
-  static constexpr uint32_t ImmediateRetries = 8;
+  static constexpr uint32_t InterpreterRetries = 8;
+  static constexpr uint32_t CompiledRetries = 4;
   static constexpr uint32_t RetryYields = 6144;
 #else
-  static constexpr uint32_t ImmediateRetries = 0;
+  static constexpr uint32_t InterpreterRetries = 0;
+  static constexpr uint32_t CompiledRetries = 0;
 #endif
 
   explicit ExecutionBudget(uint64_t Limit) noexcept : CostLimit(Limit) {}

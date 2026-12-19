@@ -41,7 +41,7 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
     if (InstructionCounting) {
       LocalInstrCount = Builder.createAlloca(Context.Int64Ty);
     }
-    if (Context.ChargeGas.Fn && Statistics::ExecutionBudget::ImmediateRetries) {
+    if (Context.ChargeGas.Fn && Statistics::ExecutionBudget::CompiledRetries) {
       GasRetries = Builder.createAlloca(Context.Int32Ty);
     }
     CalleeCtxSlot = Builder.createAlloca(Context.ModCtxPtrTy);
@@ -67,7 +67,7 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
     }
     if (GasRetries) {
       Builder.createStore(
-          LLContext.getInt32(Statistics::ExecutionBudget::ImmediateRetries),
+          LLContext.getInt32(Statistics::ExecutionBudget::CompiledRetries),
           GasRetries);
     }
     auto LocalIt = Local.begin();

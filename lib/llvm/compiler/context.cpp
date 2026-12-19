@@ -274,8 +274,7 @@ void Compiler::CompileContext::declareGasCharge() noexcept {
   };
   const std::array Params{ExecCtxPtrTy, Int128Ty, Int64Ty,
                           Int64Ty,      Int64Ty,  Int32PtrTy};
-  const auto Arity =
-      Params.size() - (Statistics::ExecutionBudget::ImmediateRetries == 0);
+  const auto Arity = Statistics::ExecutionBudget::CompiledRetries ? 6U : 5U;
   Declare(ChargeGas,
           LLVM::Type::getFunctionType(
               VoidTy, Span<const LLVM::Type>(Params).first(Arity)),
