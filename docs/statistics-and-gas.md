@@ -145,10 +145,11 @@ the limit before dispatch.
 
 The [LLVM compiler](../lib/llvm/compiler/function_compiler.cpp) groups
 up to 16 instructions. It can combine local operations, non-trapping
-arithmetic and non-memory SIMD instructions. A branch target starts a new
-group. Calls, stores, atomic accesses, integer division and trapping
-conversions end a group. An interruptible block or loop must reach its
-poll before any later instruction is charged.
+arithmetic and non-memory SIMD instructions. A short function containing
+only those operations can include its final `end` in the same debit.
+A branch target starts a new group. Calls, stores, atomic accesses,
+integer division and trapping conversions end a group. An interruptible
+block or loop must reach its poll before any later instruction is charged.
 
 One intermediate instruction can shorten the group at run time.
 
@@ -161,11 +162,26 @@ One intermediate instruction can shorten the group at run time.
   takes precedence. A valid load can share a debit with later operations.
   The generated code charges the selected group before accessing memory.
 
-The compiler computes loop-header weights before entering the loop and
-emits the atomic debit inside the loop. Other groups call one private
-helper per LLVM module. The sum of 16 weights and the previous total fits
-in 128 bits. A successful limit check allows an atomic compare-and-exchange
-on the 64-bit total. Contention retries with the observed total. Keep the
+A non-interruptible loop may end with local computations and a branch
+back to its header. If these operations cannot trap or have externally
+visible effects, the compiler can defer their debit until the branch.
+It recognizes a tail of up to 16 instructions after a scalar store,
+global write or call, or starting at the `end` of an inner block.
+
+- Entry and other backward branches charge the selected header only.
+- A taken tail branch charges the tail and the selected header together.
+  The opcode array stores them in this order so a partial debit can stop
+  in either group.
+- An untaken `br_if` charges just the tail before continuing out of the
+  loop. The loop's closing `end` remains a separate target.
+
+The compiler computes the header and tail weights before entering the
+loop. A private helper sums sequences of four or more weights there to
+reduce generated code size. Short sums use inline loads. The atomic
+debit runs inside the loop. Other groups call the module's private debit
+helper. The sum of up to 32 weights and the previous total fits in 128
+bits. A successful limit check allows an atomic compare-and-exchange on
+the 64-bit total. Contention retries with the observed total. Keep the
 weights and table storage stable throughout execution. The next invocation
 reads the table again.
 
@@ -469,13 +485,13 @@ instruction counting and timing. A control run with the candidate on
 both sides and `--rounds 8 --samples 5` exceeded the threshold in zero
 of 96 cases. These are local observations on one CPU architecture.
 
-#### Local workload results after optimization
+#### First optimization results
 
-These measurements use the same machine and settings. The candidate is
-the local runtime change on top of `bb047e1ea`, which added the benchmark
-and left the runtime at `92926338b`. Keep the original build and the
-first refactor in separate build directories. Recompile each AOT file
-with the corresponding toolchain.
+These measurements use the same machine and settings. The candidate
+contains the interpreter and LLVM changes through `6a559b4e6`.
+The benchmark commit `bb047e1ea` left the runtime at `92926338b`.
+Keep the original build and the first refactor in separate build
+directories. Recompile each AOT file with the corresponding toolchain.
 
 ```sh
 python3 utils/statistics/compare.py build/baseline build \
@@ -561,6 +577,111 @@ loop, measured again with 42 samples per build, took 507.5 µs originally,
 488.5 µs in the first refactor and 492.0 µs after optimization. These
 measurements are specific to this host and workload.
 
+#### Loop and call optimization results
+
+This follow-up uses the same host and Release flags. The original build
+is `eaa304d3f`. The saved first optimization build matches the source
+through `6a559b4e6`. Its version string still contains `bb047e1ea` from
+configuration. The candidate matches `b037187bf` and reports `e65182d00`
+from configuration. Each build used its own runtime and AOT compiler.
+
+```sh
+python3 utils/statistics/compare.py build/baseline build \
+  --rounds 12 --samples 7 --output build/statistics-round2
+python3 utils/statistics/compare.py build/statistics-before-round2 build \
+  --rounds 8 --samples 5 --output build/statistics-vsround1
+python3 utils/statistics/compare.py build/baseline build \
+  --iterations 65536 --rounds 6 --samples 5 --output build/statistics-round2-long
+python3 utils/statistics/compare.py build/baseline build \
+  --profiles count time weighted --rounds 6 --samples 5 \
+  --output build/statistics-round2-extra
+python3 utils/statistics/compare.py build build \
+  --rounds 6 --samples 5 --output build/statistics-round2-control
+```
+
+Each entry is the median of the paired steady-state time ratios, candidate
+over original. The main comparison has 16,128 samples across both builds.
+Every candidate profile passed the result and counter checks on all four
+engines. Gas alone did not activate instruction counting or timing.
+The original runtime still reported a disabled counter in six cases,
+including host gas under `stats` on all four engines.
+
+| Engine | Profile | Sort | Branch | Memory | Indirect | SIMD | Host |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | `off` | 1.04 | 1.01 | 0.94 | 0.98 | 1.00 | 0.94 |
+| Interpreter | `stats` | 0.95 | 0.97 | 0.92 | 0.96 | 1.01 | 0.97 |
+| Interpreter | `all` | 1.00 | 1.01 | 1.01 | 1.00 | 0.97 | 0.91 |
+| Interpreter | `gas` | 0.94 | 0.98 | 0.97 | 0.99 | 0.95 | 0.55 |
+| JIT | `off` | 1.00 | 1.00 | 1.02 | 1.00 | 1.00 | 0.99 |
+| JIT | `stats` | 1.48 | 0.98 | 1.00 | 1.00 | 1.00 | 1.00 |
+| JIT | `all` | 1.95 | 0.76 | 1.00 | 1.00 | 0.94 | 0.95 |
+| JIT | `gas` | 1.91 | 0.76 | 1.00 | 0.96 | 0.99 | 0.41 |
+| AOT | `off` | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 0.91 |
+| AOT | `stats` | 1.54 | 1.00 | 0.99 | 1.00 | 1.00 | 0.93 |
+| AOT | `all` | 1.99 | 0.76 | 1.01 | 1.00 | 0.99 | 1.02 |
+| AOT | `gas` | 1.91 | 0.76 | 1.00 | 0.94 | 0.99 | 0.44 |
+| LazyJIT | `off` | 1.00 | 1.02 | 1.01 | 0.99 | 1.01 | 0.96 |
+| LazyJIT | `stats` | 1.26 | 0.87 | 1.32 | 1.00 | 1.00 | 0.97 |
+| LazyJIT | `all` | 1.75 | 0.96 | 1.01 | 0.82 | 0.73 | 0.92 |
+| LazyJIT | `gas` | 1.35 | 0.93 | 0.98 | 0.83 | 0.83 | 0.45 |
+
+The next table uses eight rounds against the saved first optimization
+build. The last column uses the 12-round comparison with `eaa304d3f`.
+Times and sizes are medians. The ratios use the paired observations.
+
+| Measurement | First optimization | Follow-up | Follow-up / first | Follow-up / original |
+| --- | ---: | ---: | ---: | ---: |
+| JIT `all` sort, µs | 84.46 | 59.57 | 0.71 | 1.95 |
+| JIT `all` branch, µs | 195.97 | 144.57 | 0.74 | 0.76 |
+| JIT `all` memory, µs | 55.68 | 28.94 | 0.52 | 1.00 |
+| JIT `all` indirect, µs | 139.36 | 95.66 | 0.69 | 1.00 |
+| JIT `gas` memory, µs | 55.80 | 28.83 | 0.52 | 1.00 |
+| JIT `gas` indirect, µs | 128.57 | 86.59 | 0.67 | 0.96 |
+| JIT `stats` sort, µs | 9.72 | 9.73 | 1.00 | 1.48 |
+| JIT `all` setup, ms | 26.57 | 24.78 | 0.93 | 1.18 |
+| AOT `all` compile, ms | 50.17 | 47.90 | 0.95 | 1.06 |
+| AOT `all` bytes | 12,011 | 11,753 | 0.98 | 1.23 |
+| AOT `gas` bytes | 11,251 | 11,021 | 0.98 | 1.21 |
+
+With gas and statistics enabled, JIT memory took 52% of its previous time
+and indirect calls took 69%. Both were within 1% of the original time
+in the main comparison. The memory loop can combine the instructions
+after its store with the next header. The indirect call still debits
+before entering its callee. Its short callees can charge their final
+`end` with their arithmetic. The branch workload can end its inner block
+and continue to the loop header with one debit.
+
+Ten of the 96 cases had a lower quartile above 1.10, down from 24 in the
+previous pass. Nine were sorting on JIT, AOT and LazyJIT in the three
+instrumented profiles. The tenth was LazyJIT memory with `stats`.
+No interpreter or `off` case exceeded the threshold. The longer run
+flagged the same ten cases. Neither the direct comparison with the first
+optimization nor the same-build control flagged any case.
+
+In the inner sorting loop, a load determines whether a store will run.
+The arm64 AOT code debits through the load before accessing memory. A
+second debit covers the comparison and branch and includes the store only
+when the branch falls through. With `stats` alone, explicit checks before
+the load and store keep the faulting instruction in the count. The two
+optimization passes generated identical arm64 assembly for this function
+with `stats`. JIT sorting had an interquartile range of 1.86 to 1.98 with
+`all` and 1.47 to 1.49 with `stats`.
+
+Counting alone reproduced the four `stats` regressions. Timing alone
+flagged none. With weighted gas, only sorting exceeded the threshold
+on the three compiled engines. In a separate JIT gas-only countdown
+test, the medians of 42 samples per build were as follows.
+
+| Workload | Original | First optimization | Follow-up |
+| --- | ---: | ---: | ---: |
+| 300,000 iterations | 497 µs | 486 µs | 482 µs |
+| 3,000,000 iterations | 4,937 µs | 4,739 µs | 4,775 µs |
+| 300,000 iterations, weighted | 494 µs | 465.5 µs | 488.5 µs |
+
+The weighted countdown took 4.9% longer than the first optimization and
+1.1% less time than the original. These comparisons cover one macOS
+arm64 machine. Recheck other targets before generalizing.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -569,6 +690,7 @@ measurements are specific to this host and workload.
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries and overflow across all four engines |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
 | [LLVMRegressionTest.MeteringRunsWithStatisticsOff](../test/llvm/LLVMRegressionTest.cpp) | One metered native artifact under all eight run-time combinations |
 | [LLVMRegressionTest.MeteringCapabilities](../test/llvm/LLVMRegressionTest.cpp) | Native and universal capability combinations, version mismatch, separate executors and cross-module calls |
@@ -613,11 +735,22 @@ flow, memory, conversions and traps passed in all six spec targets, 696
 cases total. A separate 120-case AOT matrix covered both file formats,
 older compilers, partial and complete instrumentation, disabled counters
 and limits 0, 4, 5 and 6. A separate check of both AOT formats used
-two modules at optimization levels 0, 1, 2, 3, s and z with interrupt
-polling enabled and disabled. All 4,896 budget comparisons agreed across
-the four engines. The build without LLVM also enforced the limit for all
-six tested files. A C11 caller read time-only snapshots with logging
-enabled and disabled in both builds.
+four modules at optimization levels 0, 1, 2, 3, s and z with interrupt
+polling enabled and disabled. The modules cover branch tables, an empty
+function, loops with several exits or calls, and a loop with a load and
+store at the memory boundary. For the weighted table, this check extended
+the sweep through 512 units or the measured total, whichever was smaller.
+All 32,040 budget comparisons agreed across the four engines.
+
+Another local sweep used 80 functions with padding on both sides of the
+16-instruction cutoff. The cases covered nested loops, multiple backward
+branches, block exits, loop parameters, calls, stores and memory faults.
+The engines agreed on the return value or error, global value, stored byte,
+instruction count and cost in 27,198 weighted and 5,543 unit-cost cases.
+
+The build without LLVM also enforced the limit for all six tested files.
+A C11 caller read time-only snapshots with logging enabled and disabled
+in both builds.
 The macOS library retained 742 exported symbols and added the three C
 functions above.
 
@@ -625,8 +758,9 @@ functions above.
 
 - Preserve the disabled interpreter path from
   [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400). Investigate the
-  remaining costs at stores and indirect calls, and measure explicit
-  memory32 checks separately. Repeat on other CPU architectures.
+  remaining costs in loops that branch on a loaded value before a store.
+  Measure explicit memory32 checks separately and retain exact counts
+  on faults. Repeat on other CPU architectures.
 - Check nested host timing, shared contexts, component transitions and
   concurrent reconfiguration. Specify which operations require a quiescent
   context. Verify the precedence of an explicit context limit.
