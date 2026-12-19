@@ -200,6 +200,27 @@ would lose the function's pending count. A memory32 access that needs
 neither counting nor an intermediate gas check keeps the guard-page path.
 Memory64 retains explicit bounds checks.
 
+When counting instructions without compiled gas checks, a short,
+non-interruptible loop can reuse the page count from its entry. This
+requires unshared memory32 at index zero and a flat body with scalar
+accesses and no operation that can change the page count. The compiler
+limits the scan to 64 instructions.
+
+For a descending scan the compiler can also select a second loop at entry.
+The loop must test its index for zero before any access. Its only back
+edge subtracts a fixed power of two. No other instruction may change the
+index. Each address must use the index directly or subtract at most one
+step from it. Stores must have a simple local or constant value.
+
+The entry check requires an initial index divisible by the step. Every
+nonzero index is then at least one step, so subtraction cannot wrap. The
+compiler adds the largest static offset and seven to the initial index
+in 64 bits. If that last byte fits, all scalar accesses fit. This version
+counts through each branch and skips individual bounds checks. Otherwise
+the original checks preserve earlier writes and count the exact faulting
+instruction. A conservative rejection near the last byte is safe. No
+budget check moves across a memory access in this optimization.
+
 ### Ownership and output
 
 The executor binds an instruction counter, an execution budget and a timer
@@ -394,14 +415,38 @@ the expected result at its exact budget and fail with `CostLimitExceeded`
 one unit below it. The baseline runs the same program under its historical
 accounting rules. Its counters can differ.
 
-Timed calls suppress statistics output and use a limit of 2^48 when gas is
-enabled. Each AOT comparison compiles the same input with the matching
-build and profile. Each round shuffles engine/profile pairs and reverses
-which build runs first for each pair. The first call per export includes
-any lazy compilation. Steady-state samples time a batch of calls including
-C result checks, with counter clearing and reads outside the timed
-interval. The batch size is one for the interpreter and host workloads,
-eight for other metered workloads and 32 for other unmetered workloads.
+By default, timed calls suppress statistics output and use a limit of
+2^48 when gas is enabled. Each AOT comparison compiles the same input
+with the matching build and profile. Each round shuffles engine/profile
+pairs and reverses which build runs first for each pair. The first call
+per export includes any lazy compilation. Steady-state samples time a
+batch of calls including C result checks, with counter clearing and reads
+outside the timed interval. The batch size is one for the interpreter and
+host workloads, eight for other metered workloads and 32 for other
+unmetered workloads.
+
+Use `--sort-sizes 64 256 1024 4096` to replace the six workloads with
+[one insertion sort](../utils/statistics/sort.wat). Each size runs on
+ascending, reverse, deterministic random and duplicate-heavy inputs.
+The last distribution uses the top three bits of each random value.
+The runner puts the input outside the destination array before timing.
+Each call rebuilds its output from that same input. All cases share the
+`sort` export, so only its first invocation can pay for lazy compilation.
+For non-ascending inputs above 256 elements, the batch size decreases
+with the square of the size, down to one invocation.
+
+The reference inserts after equal values using binary search. It checks
+the digest and derives the expected instruction count and unit gas as
+`10 + 37 * n + 8 * comparisons + 12 * shifts`. Here each comparison
+reads a previous element and each shift moves one element to the right.
+The reference counts a final comparison only if an element remains to
+the left. Accepted sizes range from 1 to 4,096.
+
+With `--tight-limit`, each build measures the gas for one call during
+warm-up. The runner sets the limit to that cost times the number of calls
+before each timed sample and verifies the final total. This allows each
+build to exhaust its own budget even if their counting rules differ.
+The `tight_limit` column marks the affected profiles.
 
 `build/statistics-matrix/samples.csv` contains raw samples and per-call
 counters. `summary.csv` records the flags and separates VM creation, load
@@ -682,6 +727,144 @@ The weighted countdown took 4.9% longer than the first optimization and
 1.1% less time than the original. These comparisons cover one macOS
 arm64 machine. Recheck other targets before generalizing.
 
+#### Counted memory loops and shared gas budgets
+
+The candidate matches `f6f7e1f34` and reports the configure-time revision
+`e094995e8`. The previous build matches `b037187bf` and the original is
+`eaa304d3f`. All three used Apple Clang 21 and LLVM 23.1.7 on macOS arm64.
+Repeat the preceding five comparisons using `build/statistics-before-round3`
+for the previous build and fresh output directories. The main run used
+12 paired rounds and seven samples per process, or 16,128 steady-state
+samples. The direct comparison against the previous build used eight
+rounds and five samples. All ratios below use paired timings or sizes.
+Lower values are better.
+
+| Measurement with `stats` | Previous | Candidate | Candidate / previous | Candidate / original |
+| --- | ---: | ---: | ---: | ---: |
+| JIT sort, µs | 9.82 | 6.70 | 0.68 | 1.02 |
+| AOT sort, µs | 9.82 | 6.54 | 0.67 | 1.03 |
+| LazyJIT sort, µs | 51.72 | 38.20 | 0.74 | 0.94 |
+| LazyJIT memory, µs | 49.40 | 35.81 | 0.72 | 0.96 |
+| JIT load through instantiation, ms | 12.71 | 15.20 | 1.19 | 1.07 |
+| Universal AOT bytes | 7,167 | 7,231 | 1.01 | 1.00 |
+
+The extra loop costs compilation time. For this module the JIT setup
+difference was 2.49 ms and the steady saving was 3.11 µs per sort.
+It would take roughly 800 calls to recover that difference if the VM
+only ran this export. Measure setup separately for short-lived VMs.
+
+Six of 96 steady-state comparisons with the original exceeded 1.10 at
+the lower quartile, down from ten. All six were compiled sorts with gas.
+The longer run agreed. No case exceeded that threshold against the
+previous build or in the same-build control. Running counting and timing
+separately flagged no cases. Weighted gas flagged the three compiled
+sorts. The original still recorded disabled counters in six main cases.
+All candidate checks passed.
+
+| Sort time relative to original | `off` | `stats` | `all` | `gas` | `weighted` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 1.00 | 0.98 | 0.93 | 1.01 | 0.97 |
+| JIT | 1.00 | 1.02 | 1.98 | 1.90 | 1.91 |
+| AOT | 1.01 | 1.03 | 2.01 | 1.92 | 1.93 |
+| LazyJIT | 0.99 | 0.94 | 1.76 | 1.38 | 1.40 |
+
+The default sort uses 256 integers even with `--iterations 65536`.
+The following separate runs vary its size and distribution. For the
+compiled engines, repeat the first command with the previous build as
+the baseline and a separate output directory.
+
+```sh
+python3 utils/statistics/compare.py build/baseline build \
+  --sort-sizes 64 256 1024 4096 --profiles off stats all gas weighted \
+  --engines jit lazy aot --tight-limit --rounds 4 --samples 3 \
+  --output build/statistics-round3-shapes-old
+python3 utils/statistics/compare.py build/baseline build \
+  --sort-sizes 64 256 1024 4096 --profiles off stats all gas weighted \
+  --engines interp --tight-limit --rounds 2 --samples 1 \
+  --output build/statistics-round3-shapes-interp
+```
+
+The candidate passed the result and counter checks in all 320 engine,
+profile and input combinations. A local check independently reconstructed
+weighted charges from the executed opcode frequencies and
+the ordinal indices in [the opcode list](../include/common/enum.inc).
+Use these indices for the weight table. Reserved wire opcodes leave gaps
+in the binary encoding.
+
+With 4,096 random values and `stats`, JIT and AOT took 0.51 and 0.50
+times the previous time. Both were within 1% of the original. Ascending
+input exits the inner scan immediately and has little work over which
+to spread the extra checks. At 4,096 elements the ratios to the original
+were 1.20 for both JIT and AOT. With `all`, random input still took
+2.08 and 2.10 times the original time respectively.
+
+LazyJIT on 1,024 ascending values with `stats` took 1.22 times the
+previous time in the four-round run. A separate 12-round run measured
+1.05 with an interquartile range of 1.04 to 1.26. Against the original,
+the repeat measured 1.74 with a range of 1.64 to 1.84. All four ascending
+sizes exceeded the threshold against the original. None exceeded it
+against the previous build or in the eight-round same-build control.
+The interpreter run used only two rounds. Its one flagged case, weighted
+gas on 1,024 ascending values, did not recur in ten rounds with five
+samples per process.
+
+#### Gas experiments
+
+Five local variants tested the cost of the debit operation and its
+inputs. Each used six paired rounds with five samples against `b037187bf`.
+The single-writer and fixed-weight variants only estimate the potential
+benefit under those assumptions. None of these changes ships in the
+candidate.
+
+| Variant | JIT `gas` sort ratio | JIT `all` setup ratio | AOT `all` bytes |
+| --- | ---: | ---: | ---: |
+| Previous build | 1.00 | 1.00 | 11,753 |
+| Single writer, load and store the total | 0.58 | 1.09 | 12,021 |
+| Force all opcode weights to one | 0.97 | 0.73 | 10,129 |
+| Single writer and unit weights | 0.39 | 0.82 | 10,321 |
+| Precompute additional cost sums at loop entry | 0.99 | 0.96 | 11,521 |
+| Precompute sums only for the immediate loop body | 1.00 | 0.98 | 11,641 |
+
+Four concurrent calls to `again(2048)` require 98,332 units. In one
+single-writer trial the recorded total was 35,906. All four calls also
+succeeded with a limit of 98,331. The committed code keeps atomic
+compare-and-exchange. The regression test verifies the exact total and
+requires one failure when one unit is missing on every engine. A future
+single-writer path would need to enforce exclusive access for the entire
+execution, including host re-entry and other executors sharing the budget.
+
+Fixed weights reduced setup time and artifact size but would ignore a
+custom table. A specialization must bind to a known table and handle
+changes between calls. Moving more sums to loop entry gave little
+steady-state benefit and could evaluate costs on untaken paths.
+
+A local C API test used a countdown loop with five instructions in its
+body and gas alone. Each worker ran one call after warm-up. Timing began
+after all workers were ready and ended before thread joins. The first
+test compared a shared VM with a separate VM for each worker. To isolate
+budget sharing, a second test kept a separate executor and module instance
+for every worker and varied only the statistics context passed to
+`WasmEdge_ExecutorCreate`.
+
+The table gives median wall time in microseconds for the second test on
+the candidate with unit weights and a limit of 2^48. Four workers complete
+four times as much work as one worker. All 2,304 timed samples had the
+expected totals. Each of the two tests ran on the previous and candidate
+builds with four engines, unit and custom weights, large and exact limits,
+three worker layouts and 12 repetitions of each combination.
+
+| Engine | Iterations per worker | One worker | Four private budgets | One shared budget for four |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 16,384 | 286 | 309 | 15,473 |
+| JIT | 65,536 | 115 | 141 | 7,971 |
+| AOT | 65,536 | 116 | 134 | 7,675 |
+| LazyJIT | 65,536 | 272 | 275 | 3,043 |
+
+The JIT and AOT results show high contention even with separate
+executors. The countdown performs very little work between debits. These
+ratios do not predict application throughput. Separate budgets also
+change the limit seen by each caller and cannot enforce a shared cap.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -690,7 +873,8 @@ arm64 machine. Recheck other targets before generalizing.
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
-| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries and overflow across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, shared limits and overflow across all four engines |
+| [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
 | [LLVMRegressionTest.MeteringRunsWithStatisticsOff](../test/llvm/LLVMRegressionTest.cpp) | One metered native artifact under all eight run-time combinations |
 | [LLVMRegressionTest.MeteringCapabilities](../test/llvm/LLVMRegressionTest.cpp) | Native and universal capability combinations, version mismatch, separate executors and cross-module calls |
@@ -748,6 +932,13 @@ branches, block exits, loop parameters, calls, stores and memory faults.
 The engines agreed on the return value or error, global value, stored byte,
 instruction count and cost in 27,198 weighted and 5,543 unit-cost cases.
 
+A local sweep of 118 functions compared descending memory scans, including
+unaligned starts, non-power-of-two steps, large offsets, alternate
+addresses and changes to the index. The sweep used universal AOT at
+optimization levels 0, 3 and z and native AOT at 2 and at 3 with interrupt
+polling. In 8,880 four-engine comparisons, status, attempted count and
+all 65,536 bytes of memory matched. Gas remained disabled.
+
 The build without LLVM also enforced the limit for all six tested files.
 A C11 caller read time-only snapshots with logging enabled and disabled
 in both builds.
@@ -758,9 +949,13 @@ functions above.
 
 - Preserve the disabled interpreter path from
   [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400). Investigate the
-  remaining costs in loops that branch on a loaded value before a store.
-  Measure explicit memory32 checks separately and retain exact counts
-  on faults. Repeat on other CPU architectures.
+  remaining gas costs in loops that branch on a loaded value before a
+  store. Preserve the exact debit and fault order. Measure JIT setup and
+  short scans on ascending inputs. Repeat on native Linux x86-64 before
+  generalizing the arm64 results.
+- Define a protocol for exclusive budget access before specializing the
+  debit operation. Test concurrent entry, nested callbacks, changes to
+  weights between invocations and transfers back to a shared budget.
 - Check nested host timing, shared contexts, component transitions and
   concurrent reconfiguration. Specify which operations require a quiescent
   context. Verify the precedence of an explicit context limit.
