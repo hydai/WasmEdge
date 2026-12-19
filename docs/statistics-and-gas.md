@@ -250,15 +250,18 @@ not guarantee a bound on the wait.
 
 [LLVM](../lib/llvm/compiler/context.cpp) emits the exclusive check inline
 at loop headers and selected conditional batches in loops with a combined
-tail. The module helper handles other charges and retries. The shared path
-uses atomic compare-and-exchange. A failed batch still retries individual
-operations in order. A read-only snapshot can observe published charges
-during execution. The timing data and instruction count can be updated
-at different points.
+tail. JIT and AOT also inline shared compare-and-exchange for a loop
+whose entire iteration forms a single batch without a conditional prefix.
+LazyJIT calls the module helper for all shared updates. The helper handles
+handoff and retries individual operations in order when a batch fails.
+A read-only snapshot can observe published charges during execution.
+Timing data and the instruction count can change at different points.
 
 Change the limit or cost table and clear statistics between executions.
 The protocol coordinates charges and refunds. It does not synchronize
-concurrent changes to the table, timer or configuration.
+concurrent changes to the table, timer or configuration. Rebuild C++
+callers that embed an execution budget or statistics object because the
+additional word changes their size. C callers use opaque handles.
 
 ### Ownership and output
 
@@ -1025,6 +1028,100 @@ This test includes both the transfer of ownership and the subsequent
 contended updates. It cannot separate those costs. The interpreter uses
 shared updates throughout.
 
+#### Shared updates in single-batch loops
+
+Revision `c008f6f2b` uses an inline shared debit when a single batch
+covers the entire loop body without a conditional prefix. The code first
+checks the ownership bit. A pending handoff or a rejected debit still
+uses the module helper. This change does not alter the binary version.
+
+Two experiments constrained the choice of loops. Inlining both paths at
+every previously inlined site increased gas-only sort time by 63% on JIT
+and 56% on AOT relative to `67fdb29a0`. Restricting the change to whole
+iterations kept the sort times close to that build. LazyJIT still took
+1.52 times as long on gas-only SIMD in the six-round trial, so it retains
+the original helper for shared debits.
+
+The final build used the same toolchain, host and flags as `67fdb29a0`.
+We repeated the main run, extended profiles, longer run, control, sort
+inputs and worker layouts. We also compared directly with `67fdb29a0`
+using six rounds of five samples. The runtime version string identifies
+`a54d22693` for both builds. Keep separate copies of each library and
+compiler when repeating the comparisons.
+
+No steady-state case in the main matrix crossed the lower-quartile
+threshold of 1.10 against either `f6f7e1f34` or `67fdb29a0`. Against
+`eaa304d3f`, the two exceptions were still JIT and AOT sorting with all
+channels active. All 24 gas-only median ratios were below 1.00. The table
+shows paired time ratios for the default 256-element sort.
+
+| Engine | `off` vs original | `stats` vs original | `all` vs original | `gas` vs original | `all` vs `f6f7e1f34` | `gas` vs `f6f7e1f34` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 0.96 | 0.95 | 0.77 | 0.72 | 0.78 | 0.81 |
+| JIT | 1.01 | 1.02 | 1.18 | 0.88 | 0.59 | 0.47 |
+| AOT | 0.99 | 1.03 | 1.63 | 0.94 | 0.84 | 0.49 |
+| LazyJIT | 1.00 | 0.96 | 0.87 | 0.59 | 0.47 | 0.44 |
+
+Relative to `f6f7e1f34`, JIT setup took 20% longer for `gas` and 17%
+longer for `all`. Universal AOT grew by 7% and 4% respectively to 11,833
+and 12,261 bytes. Against the original, JIT setup took 38% longer for
+both profiles. The artifacts were 29% and 28% larger.
+
+The longer run found the same two exceptions. The extra profiles and
+same-build control found none. All 320 input and profile checks passed,
+including exact limits and independent weighted totals. Against the
+original, 55 cases exceeded the threshold. Of these, 34 had gas and
+statistics enabled. The other 21 used ascending input. With 4,096
+elements and gas alone, JIT and AOT took 0.88 and 0.89 times the original
+time for random input, but 1.12 and 1.18 times for ascending input.
+No compiled case out of 240 crossed the threshold against `f6f7e1f34`.
+
+The countdown used six paired blocks and 12 repetitions per layout.
+Each worker had a separate executor and module. The times below are
+medians in microseconds with four workers, one shared budget, unit
+weights and a limit of 2^48. The ratios compare the final build with
+`f6f7e1f34` within each block. The first implementation column comes
+from the preceding six-block run of `67fdb29a0`.
+
+| Engine | Before ownership | First implementation | Final | Final / before ownership |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 14,939 | 17,413 | 16,745 | 1.13 |
+| JIT | 7,918 | 12,145 | 7,985 | 1.01 |
+| AOT | 7,928 | 12,205 | 8,069 | 1.01 |
+| LazyJIT | 3,009 | 4,028 | 3,949 | 1.32 |
+
+A separate test used the branch, indirect call, memory, SIMD and sort
+exports from [the main workload](../utils/statistics/workloads.wat).
+The test removed the host export and import. Each worker had a private
+executor and module. We checked the return value against the Python
+reference, isolated the charge for one warmed invocation, then ran each
+layout with exactly enough gas. Each non-sort export ran 2,048 iterations
+on the interpreter and 8,192 on compiled engines. Sorting used 256
+integers. Six blocks covered all orders of the three builds. Each block
+used eight repetitions of the three layouts with unit weights. All
+8,640 timed samples passed the result and budget checks.
+
+The table gives paired wall time ratios to `f6f7e1f34` with four workers
+sharing a budget.
+
+| Engine | Branch | Indirect call | Memory | SIMD | Sort |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 1.18 | 1.12 | 1.24 | 1.18 | 1.16 |
+| JIT | 1.42 | 1.52 | 1.61 | 0.99 | 1.51 |
+| AOT | 1.44 | 1.50 | 1.59 | 1.01 | 1.51 |
+| LazyJIT | 1.07 | 1.11 | 1.20 | 1.37 | 1.34 |
+
+No case exceeded the 1.10 lower-quartile threshold with one worker
+or with four private budgets. With four workers sharing a budget, 15
+of 20 cases exceeded it. JIT and AOT were close to the previous build
+on the SIMD loop. The other four compiled workloads on these two
+engines took 1.42 to 1.61 times the previous time. None of the 60 cases
+crossed the threshold against `67fdb29a0`.
+
+The shared countdown alone would miss this regression. Retain the
+multi-batch workloads when comparing shared paths. Separate budgets
+improve throughput here but do not provide the same aggregate limit.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -1033,7 +1130,7 @@ shared updates throughout.
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
-| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, shared limits and overflow across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, concurrent single-batch loops, shared limits, partial charges and overflow across all four engines |
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
@@ -1111,6 +1208,18 @@ and runtimes with native and universal output, four sets of compiled
 options and four runtime profiles. The runs covered limits 0, 4, 5 and 6
 when gas was active. All 114 compiled selections, 186 interpreter
 selections and 20 native version rejections matched expectations.
+
+A countdown with three iterations and a total cost of 20 tested every
+pair of compilers and runtimes from `f6f7e1f34`, `67fdb29a0` and
+`c008f6f2b`. The matrix covered both artifact formats, all four sets of
+compiler flags, all four runtime profiles and every limit from zero to
+20 when gas was enabled. All 3,168 outcomes matched the expected return
+status, enabled counters and version checks. There were 978 compiled
+executions, 2,014 interpreter executions and 176 native rejections.
+A further sweep compared 48,264 budget outcomes across four engines.
+It included single-batch loops of one, three and 16 iterations. The 120
+AOT configurations covered five modules, six optimization levels, two
+artifact formats and both interruptibility settings.
 
 Two concurrency tests passed 50 consecutive repetitions. A second executor
 had to signal a spinning Wasm loop through shared memory. Direct debits,
