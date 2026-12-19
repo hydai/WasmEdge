@@ -25,8 +25,8 @@ Executor::runFunction(Runtime::StackManager &StackMgr,
                       const Runtime::Instance::FunctionInstance &Func,
                       Span<const ValVariant> Params) {
   // Set start time.
-  if (Stat && Conf.getStatisticsConfigure().isTimeMeasuring()) {
-    Stat->startRecordWasm();
+  if (Meter.Timing) {
+    Meter.Timing->startRecordWasm();
   }
 
   // Clear any trace from a previous execution; its entries may reference
@@ -67,14 +67,10 @@ Executor::runFunction(Runtime::StackManager &StackMgr,
     spdlog::debug(" Terminated."sv);
   }
 
-  if (Stat && Conf.getStatisticsConfigure().isTimeMeasuring()) {
-    Stat->stopRecordWasm();
+  if (Meter.Timing) {
+    Meter.Timing->stopRecordWasm();
   }
-
-  // If statistics are enabled, dump them here.
-  if (Stat) {
-    Stat->dumpToLog(Conf);
-  }
+  reportStatistics();
 
   if (!Res && likely(Res.error() == ErrCode::Value::Terminated)) {
     StackMgr.reset();
@@ -113,21 +109,6 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
     case OpCode::If:
       return runIfElseOp(StackMgr, Instr, PC);
     case OpCode::Else:
-      if (Stat && Conf.getStatisticsConfigure().isCostMeasuring()) {
-        // Reach here means end of if-statement.
-        if (unlikely(!Stat->subInstrCost(Instr.getOpCode()))) {
-          spdlog::error(ErrCode::Value::CostLimitExceeded);
-          spdlog::error(
-              ErrInfo::InfoInstruction(Instr.getOpCode(), Instr.getOffset()));
-          return Unexpect(ErrCode::Value::CostLimitExceeded);
-        }
-        if (unlikely(!Stat->addInstrCost(OpCode::End))) {
-          spdlog::error(ErrCode::Value::CostLimitExceeded);
-          spdlog::error(
-              ErrInfo::InfoInstruction(Instr.getOpCode(), Instr.getOffset()));
-          return Unexpect(ErrCode::Value::CostLimitExceeded);
-        }
-      }
       PC += PC->getJumpEnd() - 1;
       return {};
     case OpCode::End:
@@ -2237,25 +2218,12 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
     }
   };
 
-  // The statistics configuration is fixed during the execution, therefore the
-  // per-instruction accounting is decided once outside the loop.
-  const bool IsCounting =
-      Stat && Conf.getStatisticsConfigure().isInstructionCounting();
-  const bool IsCostMeasuring =
-      Stat && Conf.getStatisticsConfigure().isCostMeasuring();
-
+  const bool Metered = Meter.InstrCount || Meter.Budget;
   while (PC != PCEnd) {
-    if (unlikely(IsCounting || IsCostMeasuring)) {
-      if (IsCounting) {
-        Stat->incInstrCount();
-      }
-      // Add cost. Note: if-else cases should be processed additionally.
-      if (IsCostMeasuring && unlikely(!Stat->addInstrCost(PC->getOpCode()))) {
-        const AST::Instruction &Instr = *PC;
-        spdlog::error(
-            ErrInfo::InfoInstruction(Instr.getOpCode(), Instr.getOffset()));
-        return Unexpect(ErrCode::Value::CostLimitExceeded);
-      }
+    if (unlikely(Metered) && unlikely(!Meter.account(PC->getOpCode()))) {
+      spdlog::error(ErrCode::Value::CostLimitExceeded);
+      spdlog::error(ErrInfo::InfoInstruction(PC->getOpCode(), PC->getOffset()));
+      return Unexpect(ErrCode::Value::CostLimitExceeded);
     }
 #if defined(_MSC_VER) && !defined(__clang__) &&                                \
     __has_cpp_attribute(msvc::forceinline_calls)

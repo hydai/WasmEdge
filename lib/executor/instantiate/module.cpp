@@ -129,6 +129,7 @@ Executor::instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
   if (unlikely(!Mod.getIsValidated())) {
     spdlog::error(ErrCode::Value::NotValidated);
     spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
+    reportStatistics();
     return Unexpect(ErrCode::Value::NotValidated);
   }
 
@@ -138,6 +139,7 @@ Executor::instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
     if (FindModInst != nullptr) {
       spdlog::error(ErrCode::Value::ModuleNameConflict);
       spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
+      reportStatistics();
       return Unexpect(ErrCode::Value::ModuleNameConflict);
     }
   }
@@ -166,21 +168,24 @@ Executor::instantiate(Runtime::StoreManager &StoreMgr, const AST::Module &Mod,
   };
 
   // The instances of a failed instantiation remain referenceable.
-  EXPECTED_TRY(instantiateModule(ModuleFinder, *ModInst, Mod)
-                   .map_error([&StoreMgr, &ModInst](auto E) {
-                     StoreMgr.recycleModule(std::move(ModInst));
-                     return E;
-                   }));
+  const auto Recycle = [this, &StoreMgr, &ModInst](auto E) {
+    if (!ModInst->getStartFunc()) {
+      reportStatistics();
+    }
+    StoreMgr.recycleModule(std::move(ModInst));
+    return E;
+  };
+  EXPECTED_TRY(
+      instantiateModule(ModuleFinder, *ModInst, Mod).map_error(Recycle));
 
   // For a named module, register it in the store.
   if (Name.has_value()) {
-    EXPECTED_TRY(StoreMgr.registerModule(ModInst.get())
-                     .map_error([&StoreMgr, &ModInst](auto E) {
-                       spdlog::error(E);
-                       spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
-                       StoreMgr.recycleModule(std::move(ModInst));
-                       return E;
-                     }));
+    EXPECTED_TRY(
+        StoreMgr.registerModule(ModInst.get()).map_error([&Recycle](auto E) {
+          spdlog::error(E);
+          spdlog::error(ErrInfo::InfoAST(ASTNodeAttr::Module));
+          return Recycle(E);
+        }));
   }
 
   return ModInst;

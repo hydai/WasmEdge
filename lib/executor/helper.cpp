@@ -39,18 +39,17 @@ Executor::SavedThreadLocal::SavedThreadLocal(
   ExecutionContext.StopToken = &Ex.StopToken;
   ExecutionContext.PendingExnTagAddr =
       reinterpret_cast<void *const *>(&PendingExn.TagInst);
-  if (Ex.Stat) {
-    ExecutionContext.InstrCount = &Ex.Stat->getInstrCountRef();
-    ExecutionContext.CostTable = Ex.Stat->getCostTable().data();
-    ExecutionContext.Gas = &Ex.Stat->getTotalCostRef();
-    ExecutionContext.GasLimit = Ex.Stat->getCostLimit();
+  // Compiled code may use either field even when its measurement is off.
+  static thread_local std::atomic_uint64_t UnusedInstrCount{0};
+  ExecutionContext.InstrCount =
+      Ex.Meter.InstrCount ? Ex.Meter.InstrCount : &UnusedInstrCount;
+  if (auto *Budget = Ex.Meter.Budget) {
+    ExecutionContext.CostTable = std::as_const(*Budget).getCostTable().data();
+    ExecutionContext.Gas = &Budget->getTotalCostRef();
+    ExecutionContext.GasLimit = Budget->getCostLimit();
   } else {
-    // Code compiled with instruction counting or gas measuring uses these
-    // fields even when the statistics are off.
-    static thread_local std::atomic_uint64_t UnusedInstrCount{0};
     static thread_local std::atomic_uint64_t UnusedGas{0};
     static std::array<uint64_t, UINT16_MAX + 1> ZeroCostTable{};
-    ExecutionContext.InstrCount = &UnusedInstrCount;
     ExecutionContext.CostTable = ZeroCostTable.data();
     ExecutionContext.Gas = &UnusedGas;
     ExecutionContext.GasLimit = UINT64_MAX;
@@ -180,16 +179,13 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
                        IsNativeEntry     // For native entry
     );
 
-    // Do the statistics if the statistics turned on.
-    if (Stat) {
-      // Check host function cost.
-      if (unlikely(!Stat->addCost(HostFunc.getCost()))) {
-        spdlog::error(ErrCode::Value::CostLimitExceeded);
-        return Unexpect(ErrCode::Value::CostLimitExceeded);
-      }
-      // Start recording time of running host function.
-      Stat->stopRecordWasm();
-      Stat->startRecordHost();
+    if (Meter.Budget && unlikely(!Meter.Budget->addCost(HostFunc.getCost()))) {
+      spdlog::error(ErrCode::Value::CostLimitExceeded);
+      return Unexpect(ErrCode::Value::CostLimitExceeded);
+    }
+    if (Meter.Timing) {
+      Meter.Timing->stopRecordWasm();
+      Meter.Timing->startRecordHost();
     }
 
     // Call pre-host-function
@@ -208,11 +204,9 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     // Call post-host-function
     HostFuncHelper.invokePostHostFunc();
 
-    // Do the statistics if the statistics turned on.
-    if (Stat) {
-      // Stop recording time of running host function.
-      Stat->stopRecordHost();
-      Stat->startRecordWasm();
+    if (Meter.Timing) {
+      Meter.Timing->stopRecordHost();
+      Meter.Timing->startRecordWasm();
     }
 
     // Check the host function execution status.

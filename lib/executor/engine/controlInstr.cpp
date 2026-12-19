@@ -20,11 +20,9 @@ Expect<void> Executor::runIfElseOp(Runtime::StackManager &StackMgr,
       // No else-statement case. Jump to right before the End instruction.
       PC += (Instr.getJumpEnd() - 1);
     } else {
-      if (Stat) {
-        Stat->incInstrCount();
-        if (unlikely(!Stat->addInstrCost(OpCode::Else))) {
-          return Unexpect(ErrCode::Value::CostLimitExceeded);
-        }
+      if (unlikely(!Meter.account(OpCode::Else))) {
+        spdlog::error(ErrCode::Value::CostLimitExceeded);
+        return Unexpect(ErrCode::Value::CostLimitExceeded);
       }
       // Else-statement case. Jump to the Else instruction to continue.
       PC += Instr.getJumpElse();

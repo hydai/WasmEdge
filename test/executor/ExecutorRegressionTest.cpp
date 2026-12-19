@@ -580,6 +580,8 @@ TEST(ExecutorRegressionTest, CostLimit) {
   //   1.  A loop stops when its instructions exceed the limit.
   //   2.  An if that jumps to its else branch is charged for the else.
   //   3.  A host function is charged its cost.
+  //   4.  Each measurement is independent at branches and host calls.
+  //   5.  A host callback re-enters Wasm on the same budget.
 
   // Host function with a cost of 10.
   class Costly : public Runtime::HostFunction<Costly> {
@@ -651,6 +653,72 @@ TEST(ExecutorRegressionTest, CostLimit) {
     const auto [Enough, Total] = Run("host", 100);
     ASSERT_TRUE(Enough);
     EXPECT_GE(Total, UINT64_C(11));
+  }
+
+  // Exercise both branches and a host call with each combination of options.
+  for (unsigned Mask = 0; Mask < 8; ++Mask) {
+    SCOPED_TRACE(Mask);
+    const bool Count = Mask & 1;
+    const bool Cost = Mask & 2;
+    const bool Time = Mask & 4;
+    Configure Conf;
+    auto &Options = Conf.getStatisticsConfigure();
+    Options.setInstructionCounting(Count);
+    Options.setCostMeasuring(Cost);
+    Options.setTimeMeasuring(Time);
+    Options.setCostLimit(Cost ? 24 : 0);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Costly>());
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto &Stats = VM.getStatistics();
+    for (uint32_t Cond : {0U, 1U}) {
+      ASSERT_TRUE(
+          VM.execute("else", {ValVariant(Cond)}, {ValType(TypeCode::I32)}));
+      EXPECT_EQ(Stats.getInstrCount(), Count ? 6U * (Cond + 1) : 0U);
+      EXPECT_EQ(Stats.getTotalCost(), Cost ? 6U * (Cond + 1) : 0U);
+    }
+    ASSERT_TRUE(VM.execute("host"));
+    EXPECT_EQ(Stats.getInstrCount(), Count ? 14U : 0U);
+    EXPECT_EQ(Stats.getTotalCost(), Cost ? 24U : 0U);
+    if (!Time) {
+      EXPECT_EQ(Stats.getTotalExecTime().count(), 0);
+    }
+  }
+
+  // The call and callback fit, but the caller's final end exceeds the limit.
+  {
+    class Reenter : public Runtime::HostFunction<Reenter> {
+    public:
+      Reenter() : HostFunction(10) {}
+      Expect<void> body(const Runtime::CallingFrame &Frame) {
+        const auto *Func = Frame.getModule()->findFuncExports("else");
+        EXPECTED_TRY(Frame.getExecutor()->invoke(
+            Func, {ValVariant(UINT32_C(0))}, {ValType(TypeCode::I32)}));
+        return {};
+      }
+    };
+    Configure Conf;
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Conf.getStatisticsConfigure().setCostLimit(17);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Reenter>());
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto Result = VM.execute("host");
+    ASSERT_FALSE(Result);
+    EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(VM.getStatistics().getTotalCost(), 17U);
+    VM.getStatistics().clear();
+    VM.getStatistics().setCostLimit(18);
+    EXPECT_TRUE(VM.execute("host"));
+    EXPECT_EQ(VM.getStatistics().getTotalCost(), 18U);
   }
 }
 

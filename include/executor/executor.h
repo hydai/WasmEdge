@@ -143,18 +143,7 @@ private:
 class Executor {
 public:
   Executor(const Configure &Conf, Statistics::Statistics *S = nullptr) noexcept
-      : Conf(Conf) {
-    if (Conf.getStatisticsConfigure().isInstructionCounting() ||
-        Conf.getStatisticsConfigure().isCostMeasuring() ||
-        Conf.getStatisticsConfigure().isTimeMeasuring()) {
-      Stat = S;
-    } else {
-      Stat = nullptr;
-    }
-    if (Stat) {
-      Stat->setCostLimit(Conf.getStatisticsConfigure().getCostLimit());
-    }
-  }
+      : Conf(Conf), Meter(this->Conf.getStatisticsConfigure(), S) {}
 
   /// Getter for configuration.
   const Configure &getConfigure() const { return Conf; }
@@ -1077,7 +1066,7 @@ private:
   /// Execution context for compiled functions.
   struct ExecutorContext {
     std::atomic_uint64_t *InstrCount;
-    uint64_t *CostTable;
+    const uint64_t *CostTable;
     std::atomic_uint64_t *Gas;
     uint64_t GasLimit;
     std::atomic_uint32_t *StopToken;
@@ -1155,8 +1144,44 @@ private:
 
   /// WasmEdge configuration
   const Configure Conf;
-  /// Executor statistics
-  Statistics::Statistics *Stat;
+  struct Metering {
+    Metering(const StatisticsConfigure &Options,
+             Statistics::Statistics *Stats) noexcept
+        : InstrCount(Stats && Options.isInstructionCounting()
+                         ? &Stats->getInstrCountRef()
+                         : nullptr),
+          Budget(Stats && Options.isCostMeasuring() ? &Stats->getBudget()
+                                                    : nullptr),
+          Timing(Options.isTimeMeasuring() ? Stats : nullptr),
+          Report(Options.isAutomaticLogging() &&
+                         (InstrCount || Budget || Timing)
+                     ? Stats
+                     : nullptr) {
+      if (Budget) {
+        Budget->setCostLimit(Options.getCostLimit());
+      }
+    }
+
+    bool account(OpCode Code) const noexcept {
+      if (InstrCount) {
+        InstrCount->fetch_add(1, std::memory_order_relaxed);
+      }
+      return !Budget || Budget->addInstrCost(Code);
+    }
+
+    std::atomic_uint64_t *InstrCount;
+    Statistics::ExecutionBudget *Budget;
+    Statistics::Statistics *Timing;
+    const Statistics::Statistics *Report;
+  };
+  const Metering Meter;
+
+  void reportStatistics() const noexcept {
+    if (Meter.Report) {
+      Meter.Report->dumpToLog(Conf);
+    }
+  }
+
   /// Stop execution
   std::atomic_uint32_t StopToken = 0;
   /// Memory instance this Executor is currently waiting on (for stop()).

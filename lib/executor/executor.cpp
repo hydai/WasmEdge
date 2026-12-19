@@ -55,28 +55,14 @@ void dumpStackTrace(Span<const StackTraceEntry> Stack) noexcept {
 Expect<std::unique_ptr<Runtime::Instance::ModuleInstance>>
 Executor::instantiateModule(Runtime::StoreManager &StoreMgr,
                             const AST::Module &Mod) {
-  return instantiate(StoreMgr, Mod).map_error([this](auto E) {
-    // If statistics are enabled, dump them here.
-    // When an error occurs, subsequent execution will not run.
-    if (Stat) {
-      Stat->dumpToLog(Conf);
-    }
-    return E;
-  });
+  return instantiate(StoreMgr, Mod);
 }
 
 /// Register a named WASM module. See "include/executor/executor.h".
 Expect<std::unique_ptr<Runtime::Instance::ModuleInstance>>
 Executor::registerModule(Runtime::StoreManager &StoreMgr,
                          const AST::Module &Mod, std::string_view Name) {
-  return instantiate(StoreMgr, Mod, Name).map_error([this](auto E) {
-    // If statistics are enabled, dump them here.
-    // When an error occurs, subsequent execution will not run.
-    if (Stat) {
-      Stat->dumpToLog(Conf);
-    }
-    return E;
-  });
+  return instantiate(StoreMgr, Mod, Name);
 }
 
 /// Register an instantiated module. See "include/executor/executor.h".
