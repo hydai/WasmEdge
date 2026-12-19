@@ -252,8 +252,10 @@ not guarantee a bound on the wait.
 at loop headers and selected conditional batches in loops with a combined
 tail. JIT and AOT also inline shared compare-and-exchange for a loop
 whose entire iteration forms a single batch without a conditional prefix.
-LazyJIT calls the module helper for all shared updates. The helper handles
-handoff and retries individual operations in order when a batch fails.
+LazyJIT calls the module helper for all shared updates. On macOS arm64
+it also inlines the exclusive check for multi-instruction batches inside
+nested control frames. The helper handles handoff and retries individual
+operations in order when a batch fails.
 A read-only snapshot can observe published charges during execution.
 Timing data and the instruction count can change at different points.
 
@@ -264,19 +266,35 @@ callers that embed an execution budget or statistics object because the
 additional word changes their size. C callers use opaque handles.
 
 On macOS arm64 the shared path starts with a strong compare-and-exchange.
-If a competing write changes the expected value, the runtime and newly
-compiled code each issue 4,096 Arm `YIELD` hints once for that charge.
-They reload the total and check the limit again before trying the update.
-Later attempts use the value returned by the failed exchange without
+Each interpreter dispatch loop starts with eight immediate retries.
+Each gas-metered compiled function starts with four because a single
+charge can cover several instructions. A charge consumes one retry
+only when another write changes the expected value on the first
+exchange. Once the allowance runs out, the first collision on each
+subsequent charge issues 6,144 Arm `YIELD` hints. Direct charges
+outside these loops keep the previous delay of 4,096 hints. The
+allowance lives on the stack, so a long call cannot spend the
+allowance of another call.
+
+After a collision, reload the total and recheck the limit. Later attempts
+on the same charge use the value returned by the failed exchange without
 another delay. A charge that already exceeds the limit skips the delay.
 A rejected batch can still lead to several individual charge attempts.
 
+The [LazyJIT batch compiler](../lib/llvm/compiler.cpp) supplies the
+address of the runtime's shared charge function only to code for the
+current process. The generated helper checks the 128-bit batch cost
+against the limit before passing a 64-bit cost to that function. The
+function then checks the remaining balance on every attempt. Regular
+JIT and AOT emit the entire update in LLVM IR. No process address goes
+into a persisted module.
+
 The hints do not ask the scheduler to switch threads. The count bounds
 the added work per charge. It gives no guarantee about elapsed time,
-fairness or how many retries are needed. The exclusive path and other
-platforms retain their existing policies. The counter layout, C API and
-AOT version stay unchanged. Recompile existing AOT modules to apply this
-policy to their generated instructions.
+fairness or how many retries are needed. Other platforms keep their
+existing policy. The counter layout, C API and AOT version stay unchanged.
+Recompile existing AOT modules to apply this policy to their generated
+instructions.
 
 ### Ownership and output
 
@@ -566,6 +584,33 @@ exact limit covers one call per private context or all calls in the
 shared context. The CSV files add `workers` and `contexts` in this mode.
 Counter columns still describe one invocation. The steady-state time
 describes the whole group.
+
+To measure the latency of one worker competing with longer calls, use
+[the latency script](../utils/statistics/latency.py) with two builds
+that charge the countdown loop identically. The
+[runner](../utils/statistics/latency.cpp) needs a C++17 compiler
+(`CXX` or `c++`). It enables only gas, warms the modules and executors,
+then starts two or four threads together. Each makes 1,024 calls.
+By default the first worker counts down from one and the others
+count down from 1,024. A call with `n` iterations costs `6 * n + 2`
+units. The group must exhaust the exact shared limit.
+
+```sh
+python3 utils/statistics/latency.py build/statistics-before-round6 build \
+  --rounds 16 --output build/mixed-calls
+```
+
+Use `--short-iterations` for the first worker and `--long-iterations` for
+the others. Use the same value for both to measure equal-length calls.
+For example, repeat the command with
+`--short-iterations 32 --long-iterations 32 --output build/equal-calls`.
+Each round runs both builds in alternating order. The script prints the
+median of the first worker's per-round p99 values in microseconds.
+`samples.csv` records p50, p95, p99, maximum call time, the first
+worker's completion time and group completion time in nanoseconds.
+The last two include scheduling after release. Each worker issues its
+next call as soon as the last one finishes. These measurements exclude
+queueing before invocation and give no upper bound on request latency.
 
 #### Local workload results before optimization
 
@@ -1339,6 +1384,159 @@ cases. We repeated `StatisticsTest.Cost`, `BudgetHandoff` and
 3,168 version and flag combinations, 1,000 concurrent mixed groups,
 400 callback cases and 48,264 gas checks across 120 AOT configurations.
 
+#### Mixed call latency and LazyJIT shared charges
+
+We compared `dc447cea4` with the previous runtime `81d3d7960` on the
+same macOS arm64 host. Both builds used Apple Clang 21, LLVM 23.1.7,
+Release mode and no LTO. We checked the library and source hashes
+because the runtime version strings were identical.
+
+The sampled LazyJIT machine code used an exclusive load and store loop
+for the shared update and accessed a stack slot for every delay hint.
+JIT emitted a single compare-and-swap instruction. Switching all LazyJIT
+functions from LLVM's `None` to `Less` code generation level reduced
+the four-worker p99 from 96.79 to 5.17 microseconds in one trial.
+Gas-only setup took 1.54 times as long and first calls took 1.58 to 1.75
+times as long. We kept the original code generation level and used the
+runtime helper for shared charges instead.
+
+We tried one, two, four and eight immediate retries on compiled calls.
+The first version, `5b9be723f`, used eight in all engines. With four
+workers making equal calls of 32 iterations, changing eight to four
+reduced the group time ratio against the previous runtime from 1.27
+to 1.09 on JIT and from 1.49 to 1.32 on LazyJIT in eight paired rounds.
+Two retries reduced the latter to 1.29. In a separate mixed trial with
+eight iterations on the short worker, two retries increased its LazyJIT
+p99 from 2.08 to 4.60 microseconds compared with four retries.
+
+We kept four retries for compiled calls. With four workers, delays of
+2,048, 4,096, 6,144, 8,192 and 12,288 hints gave shared LazyJIT time
+ratios of 1.25, 0.80, 0.68, 0.62 and 0.55 over indirect calls, SIMD and
+sorting. With equal calls of 128 iterations the two largest delays gave
+p99 ratios of 2.28 and 2.68. We kept 6,144 to limit this trade-off.
+
+Before the additional inlining, the single-threaded gas-only branch ran
+12% slower in a six-round trial. Inlining the exclusive check in nested
+batches brought its time ratio to 0.93 in the ten-round comparison.
+With gas and statistics the ratio was 0.83. Across all six exports,
+the median LazyJIT first-call ratio was 0.85 for both profiles.
+JIT setup ratios were 1.00 and 1.04 respectively.
+The universal AOT modules grew from 12,005 to 12,349 bytes with gas
+and from 12,433 to 12,785 bytes with gas and statistics enabled.
+
+The first latency comparison used `eb8d05294` for 16 paired rounds, one
+iteration on the short worker and 1,024 on every other worker. All 256
+groups exhausted their exact budgets. The first four result columns
+show the median short-call p99 in microseconds. The last two show
+the paired ratios of time to finish all 1,024 short calls and time for
+the entire group to finish, both with four workers.
+
+| Engine | Two before | Two after | Four before | Four after | Short worker | Group |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 2.79 | 0.71 | 4.04 | 0.88 | 0.38 | 0.88 |
+| JIT | 3.77 | 1.58 | 4.85 | 3.21 | 0.40 | 1.04 |
+| AOT | 4.35 | 1.46 | 5.06 | 3.12 | 0.39 | 1.00 |
+| LazyJIT | 24.52 | 1.25 | 91.50 | 2.12 | 0.02 | 0.86 |
+
+The JIT and AOT group ratios had interquartile ranges of 0.99 to 1.09
+and 0.98 to 1.10. LazyJIT completed the 1,024 short calls in a median
+of 0.75 milliseconds, down from 32.69 milliseconds.
+
+We repeated the comparison after adding configurable call lengths in
+`c98a4e09d`. With four workers, the short-call p99 fell from 4.12 to
+0.94 microseconds on the interpreter, 4.67 to 2.88 on JIT, 4.98 to 3.00
+on AOT and 96.15 to 1.88 on LazyJIT. Group ratios were 0.84, 1.09,
+1.08 and 0.84 respectively. The two-worker interpreter baseline varied
+from 2.79 to 24.00 microseconds between runs. These timings depend
+on scheduling. In eight rounds each at eight and 32 short iterations,
+the four-worker LazyJIT p99 fell from 95.23 to 2.15 and from 115.17 to
+3.23 microseconds respectively.
+
+We also set both iteration counts to the same value for 16 rounds at
+each size. The table shows median paired group time ratios with four
+workers. The last two columns give the first worker's p99 in microseconds
+when all calls ran for 32 iterations.
+
+| Engine | 1 iteration | 32 iterations | 1,024 iterations | p99 before | p99 after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 1.09 | 1.05 | 0.80 | 17.42 | 69.79 |
+| JIT | 1.01 | 1.13 | 0.99 | 10.94 | 14.94 |
+| AOT | 1.02 | 1.11 | 0.96 | 11.04 | 14.73 |
+| LazyJIT | 1.00 | 1.33 | 0.69 | 15.23 | 16.81 |
+
+With 32 iterations, all four engines had higher p99. The interpreter
+had the largest increase even though group time rose only 5%. With
+two workers and 1,024 iterations, JIT and AOT group times rose 42%
+and 23%. The first worker's p99 rose from 20.06 to 37.33 microseconds
+on JIT, from 19.21 to 36.50 on AOT and from 29.52 to 87.17 on LazyJIT.
+The policy favors short calls running alongside long ones. A deployment
+with similar calls across workers needs separate evaluation.
+
+We repeated the five-export comparison with four workers sharing one
+exact budget and all six orders of the three builds. Each of the 8,640
+samples across all three worker layouts matched its reference. Median
+shared group ratios against `81d3d7960` were 0.83 on the interpreter,
+0.81 on JIT, 0.85 on AOT and 0.69 on LazyJIT. None of the 60 cases
+crossed the 1.10 lower-quartile threshold against either `81d3d7960`
+or `f6f7e1f34`. Against the latter, shared LazyJIT indirect calls,
+SIMD and sorting measured 0.79, 0.99 and 0.79.
+
+We used 12 rounds of seven samples for the original runtime
+`eaa304d3f`, ten rounds of seven samples for `81d3d7960` and six rounds
+of five samples for a same-build control. None of the 96 steady-state
+cases crossed the threshold against the previous runtime or in the
+control. The table gives the median across the six exports relative
+to `eaa304d3f`.
+
+| Engine | Neither | Statistics | Gas | Gas and statistics |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 1.00 | 0.99 | 0.76 | 0.79 |
+| JIT | 1.00 | 1.01 | 0.76 | 0.93 |
+| AOT | 1.00 | 1.00 | 0.78 | 0.94 |
+| LazyJIT | 1.00 | 0.99 | 0.54 | 0.77 |
+
+With gas and statistics, sorting still took 1.16 times as long on JIT
+and 1.57 times as long on AOT as the original runtime. These were the
+two steady-state exceptions relative to that build. JIT setup took
+1.44 times as long with gas alone or with gas and statistics.
+
+The 72 extra profile cases and 96 long-running cases stayed below
+the lower-quartile threshold against `81d3d7960`. All 320 sort cases
+matched the reference results and counters, including an independent
+calculation of the weighted totals. Three time comparisons crossed the
+threshold. We repeated the two AOT gas-only cases for 16 rounds of nine
+samples. The ratios were 0.99 for 256 random values and 1.00 for 256
+values with duplicates. The interpreter statistics-only case with
+1,024 duplicate-heavy values measured 1.01 in 12 rounds of five samples.
+None of those three crossed the threshold again.
+
+With the host import included, we repeated the four-worker comparison
+at 4,096 iterations. All 8,640 shared samples and 3,840 private samples
+matched the expected results and counters. The median over the six
+exports with a shared budget and gas alone was 0.81 on the interpreter,
+0.92 on JIT, 0.88 on AOT and 0.73 on LazyJIT relative to `81d3d7960`.
+
+One of the 120 shared cases crossed the threshold, AOT SIMD with
+statistics alone at 1.17. Both builds produced byte-identical AOT
+modules for that profile. One of the 120 private cases crossed it,
+JIT host calls with weighted gas at 1.28. We repeated the affected
+exports using a single runner per layout. Each of 18 rounds included
+nine samples on the previous build and two runs on the new build,
+rotating through all six orders. The repeat ratios were 0.99 and 0.98.
+LazyJIT host calls on a shared budget still took 1.11 times as long
+with gas alone and 1.12 times as long with custom weights. Their
+lower quartiles were 1.08 and 1.07. The same-build medians for these
+two cases were 0.99 and 1.00.
+
+The final build passed 14 affected CTest targets with LLVM, seven
+without LLVM and the same 696 selected spec cases in six modes.
+`StatisticsTest.Cost`, `BudgetHandoff` and `LoopTailMetering` each
+passed 50 repetitions. We checked 3,168 version and flag combinations,
+1,000 concurrent mixed groups, 400 cross-thread callback cases and
+48,264 gas comparisons across 120 AOT configurations. We also compiled
+the affected runtime sources with the Apple-specific branches disabled
+in a syntax-only check. Native measurements here cover macOS arm64.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -1347,7 +1545,7 @@ cases. We repeated `StatisticsTest.Cost`, `BudgetHandoff` and
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
-| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, concurrent single-batch loops, shared limits, partial charges and concurrent weighted charges near overflow across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, concurrent single-batch loops, shared limits, mixed call lengths, partial charges and wide weighted batches near overflow across all four engines |
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
@@ -1465,11 +1663,11 @@ counts matched the reference.
   store. Preserve the exact debit and fault order. Measure JIT setup and
   short scans on ascending inputs. Repeat on native Linux x86-64 before
   generalizing the arm64 results.
-- Measure mixed-call tail latency on other Apple silicon machines and
-  check how many times the generated shared path loses the exchange.
-  Investigate LazyJIT indirect calls, SIMD and sorting separately.
-  Include time to first host call on a new thread as well as steady-state
-  performance on reused threads.
+- Compare mixed calls with equal-length calls on other Apple silicon
+  machines. Count failed exchanges separately for short and long
+  calls. Investigate the throughput of concurrent medium-length loops
+  and the cost of LazyJIT host calls with a shared budget. Measure first
+  calls on new threads separately from calls on reused threads.
 - Measure shared writer contention under different levels of CPU load
   and oversubscription. Check the time to hand off the budget when an
   owner is descheduled. Keep host re-entry and version 4 calls in the
