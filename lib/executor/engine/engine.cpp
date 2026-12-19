@@ -2219,11 +2219,13 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
   };
 
   const auto LocalMeter = Meter;
+  uint32_t Retries = Statistics::ExecutionBudget::ImmediateRetries;
   const bool Metered = LocalMeter.InstrCount || LocalMeter.Budget;
   Statistics::ExecutionBudget::Writer Access(PC != PCEnd ? LocalMeter.Budget
                                                          : nullptr);
   while (PC != PCEnd) {
-    if (unlikely(Metered) && unlikely(!LocalMeter.account(PC->getOpCode()))) {
+    if (unlikely(Metered) &&
+        unlikely(!LocalMeter.account(PC->getOpCode(), &Retries))) {
       spdlog::error(ErrCode::Value::CostLimitExceeded);
       spdlog::error(ErrInfo::InfoInstruction(PC->getOpCode(), PC->getOffset()));
       return Unexpect(ErrCode::Value::CostLimitExceeded);

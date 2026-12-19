@@ -7,6 +7,7 @@
 #include "compiler/function_compiler.h"
 
 #include "common/spdlog.h"
+#include "common/statistics.h"
 #include "data.h"
 #include "llvm.h"
 
@@ -777,8 +778,13 @@ Compiler::compileFunctions(Data &&LLData, const AST::Module &Module,
     EXPECTED_TRY(compileFunctionBody(FuncIndex));
   }
   if (Context->ChargeGas.Fn) {
+    LLVM::Value NativeCharge;
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+    NativeCharge = LLContext.getInt64(reinterpret_cast<uintptr_t>(
+        &Statistics::ExecutionBudget::chargeCounter));
+#endif
     Context->compileGasCharge(
-        Conf.getStatisticsConfigure().isInstructionCounting());
+        Conf.getStatisticsConfigure().isInstructionCounting(), NativeCharge);
   }
 
   spdlog::info("[lazy-jit]: verify batch ({} funcs) start"sv, Sorted.size());

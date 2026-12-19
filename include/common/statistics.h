@@ -37,16 +37,24 @@ namespace Executor {
 class Executor;
 } // namespace Executor
 
+namespace LLVM {
+class Compiler;
+} // namespace LLVM
+
 namespace Statistics {
 
 class ExecutionBudget {
   friend class Executor::Executor;
+  friend class LLVM::Compiler;
 
 public:
   static constexpr uint64_t Exclusive = UINT64_C(1) << 63;
   static constexpr uint64_t SoleWriter = Exclusive | 1;
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
-  static constexpr uint32_t RetryYields = 4096;
+  static constexpr uint32_t ImmediateRetries = 8;
+  static constexpr uint32_t RetryYields = 6144;
+#else
+  static constexpr uint32_t ImmediateRetries = 0;
 #endif
 
   explicit ExecutionBudget(uint64_t Limit) noexcept : CostLimit(Limit) {}
@@ -178,41 +186,58 @@ private:
     ExecutionBudget *const Budget;
   };
 
-  bool fits(uint64_t Total, uint64_t Cost) const noexcept {
-    return Total <= CostLimit && Cost <= CostLimit - Total;
+  static bool fits(uint64_t Total, uint64_t Cost, uint64_t Limit) noexcept {
+    return Total <= Limit && Cost <= Limit - Total;
   }
 
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
-  [[gnu::always_inline]] bool charge(uint64_t Cost) noexcept {
-    uint64_t Total = Gas.Total.load(std::memory_order_relaxed);
-    if (unlikely(!fits(Total, Cost))) {
-      return false;
-    }
-    if (likely(Gas.Total.compare_exchange_strong(Total, Total + Cost,
-                                                 std::memory_order_relaxed))) {
-      return true;
-    }
-    return retryCharge(Cost);
+  [[gnu::always_inline]] bool charge(uint64_t Cost,
+                                     uint32_t *Retries = nullptr) noexcept {
+    return chargeCounter(&Gas.Total, CostLimit, Cost, Retries) != 0;
   }
 
-  [[gnu::cold, gnu::noinline]] bool retryCharge(uint64_t Cost) noexcept {
-    for (uint32_t I = 0; I < RetryYields; ++I) {
-      __yield();
+  [[gnu::always_inline]] static uint32_t
+  chargeCounter(std::atomic_uint64_t *Sum, uint64_t Limit, uint64_t Cost,
+                uint32_t *Retries) noexcept {
+    uint64_t Total = Sum->load(std::memory_order_relaxed);
+    if (unlikely(!fits(Total, Cost, Limit))) {
+      return 0;
     }
-    return chargeShared(Cost);
+    if (likely(Sum->compare_exchange_strong(Total, Total + Cost,
+                                            std::memory_order_relaxed))) {
+      return 1;
+    }
+    return retryCharge(*Sum, Limit, Cost, Retries);
+  }
+
+  [[gnu::cold, gnu::noinline]] static bool
+  retryCharge(std::atomic_uint64_t &Sum, uint64_t Limit, uint64_t Cost,
+              uint32_t *Retries) noexcept {
+    if (Retries && *Retries) {
+      --*Retries;
+    } else {
+      const uint32_t Delay = Retries ? RetryYields : 4096;
+      for (uint32_t I = 0; I < Delay; ++I) {
+        __yield();
+      }
+    }
+    return chargeShared(Sum, Limit, Cost);
   }
 #else
-  bool charge(uint64_t Cost) noexcept { return chargeShared(Cost); }
+  bool charge(uint64_t Cost, uint32_t * = nullptr) noexcept {
+    return chargeShared(Gas.Total, CostLimit, Cost);
+  }
 #endif
 
-  bool chargeShared(uint64_t Cost) noexcept {
-    uint64_t Total = Gas.Total.load(std::memory_order_relaxed);
+  static bool chargeShared(std::atomic_uint64_t &Sum, uint64_t Limit,
+                           uint64_t Cost) noexcept {
+    uint64_t Total = Sum.load(std::memory_order_relaxed);
     do {
-      if (unlikely(!fits(Total, Cost))) {
+      if (unlikely(!fits(Total, Cost, Limit))) {
         return false;
       }
-    } while (!Gas.Total.compare_exchange_weak(Total, Total + Cost,
-                                              std::memory_order_relaxed));
+    } while (!Sum.compare_exchange_weak(Total, Total + Cost,
+                                        std::memory_order_relaxed));
     return true;
   }
 

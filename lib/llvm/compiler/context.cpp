@@ -141,7 +141,7 @@ Compiler::CompileContext::CompileContext(LLVM::Context C, LLVM::Module &M,
 LLVM::Value Compiler::CompileContext::emitGasCharge(
     LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
     LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
-    LLVM::BasicBlock Fail, bool InlineShared) noexcept {
+    LLVM::BasicBlock Fail, bool InlineShared, LLVM::Value Retries) noexcept {
   using Budget = Statistics::ExecutionBudget;
   auto State = Builder.createLoad(
       Int64Ty, Builder.createConstInBoundsGEP1_64(Int64Ty, Total, 1));
@@ -154,7 +154,7 @@ LLVM::Value Compiler::CompileContext::emitGasCharge(
         Builder.createICmpUGE(State, LLContext.getInt64(Budget::Exclusive));
     Builder.createCondBr(Builder.createLikely(HasOwner), Owned, Shared);
     Builder.positionAtEnd(Shared);
-    emitSharedCharge(Builder, Fn, Total, Limit, Cost, Success, Fail);
+    emitSharedCharge(Builder, Fn, Total, Limit, Cost, Success, Fail, Retries);
     Builder.positionAtEnd(Owned);
   }
   auto Alone =
@@ -178,7 +178,25 @@ LLVM::Value Compiler::CompileContext::emitGasCharge(
 void Compiler::CompileContext::emitSharedCharge(
     LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
     LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
-    LLVM::BasicBlock Fail) noexcept {
+    LLVM::BasicBlock Fail, LLVM::Value Retries,
+    LLVM::Value NativeCharge) noexcept {
+  if (NativeCharge) {
+    auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_commit");
+    auto Fits =
+        Builder.createICmpULE(Cost, Builder.createZExt(Limit, Int128Ty));
+    Builder.createCondBr(Builder.createLikely(Fits), Commit, Fail);
+    Builder.positionAtEnd(Commit);
+    auto Ty = LLVM::Type::getFunctionType(
+        Int32Ty, {Int64PtrTy, Int64Ty, Int64Ty, Int32PtrTy});
+    auto Callee = Builder.createIntToPtr(NativeCharge, Ty.getPointerTo());
+    auto Accepted = Builder.createCall(
+        LLVM::FunctionCallee{Ty, Callee},
+        {Total, Limit, Builder.createTrunc(Cost, Int64Ty), Retries});
+    auto OK = Builder.createICmpNE(Accepted, LLContext.getInt32(0));
+    Builder.createCondBr(Builder.createLikely(OK), Success, Fail);
+    return;
+  }
+
   const auto LoadTotal = [&]() {
     auto Value = Builder.createLoad(Int64Ty, Total);
     Value.setAlignment(8);
@@ -202,16 +220,24 @@ void Compiler::CompileContext::emitSharedCharge(
 
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
   auto First = Attempt(LoadTotal());
-  auto From = Builder.getInsertBlock();
+  auto Miss = LLVM::BasicBlock::create(LLContext, Fn, "gas_miss");
+  auto Quick = LLVM::BasicBlock::create(LLContext, Fn, "gas_retry_now");
   auto Wait = LLVM::BasicBlock::create(LLContext, Fn, "gas_backoff");
   auto Reload = LLVM::BasicBlock::create(LLContext, Fn, "gas_reload");
   Builder.createCondBr(
       Builder.createLikely(Builder.createExtractValue(First, 1)), Success,
-      Wait);
+      Miss);
+  Builder.positionAtEnd(Miss);
+  auto Remaining = Builder.createLoad(Int32Ty, Retries);
+  Builder.createCondBr(Builder.createIsNull(Remaining), Wait, Quick);
+  Builder.positionAtEnd(Quick);
+  Builder.createStore(Builder.createSub(Remaining, LLContext.getInt32(1)),
+                      Retries);
+  Builder.createBr(Reload);
   Builder.positionAtEnd(Wait);
   auto Left = Builder.createPHI(Int32Ty);
   Left.addIncoming(LLContext.getInt32(Statistics::ExecutionBudget::RetryYields),
-                   From);
+                   Miss);
   Builder.createIntrinsic(LLVM::Core::AArch64Hint, {}, {LLContext.getInt32(1)});
   auto Next = Builder.createSub(Left, LLContext.getInt32(1));
   Left.addIncoming(Next, Wait);
@@ -246,9 +272,13 @@ void Compiler::CompileContext::declareGasCharge() noexcept {
     Func.Fn.addFnAttr(UWTable);
     Func.Fn.addFnAttr(NoInline);
   };
+  const std::array Params{ExecCtxPtrTy, Int128Ty, Int64Ty,
+                          Int64Ty,      Int64Ty,  Int32PtrTy};
+  const auto Arity =
+      Params.size() - (Statistics::ExecutionBudget::ImmediateRetries == 0);
   Declare(ChargeGas,
           LLVM::Type::getFunctionType(
-              VoidTy, {ExecCtxPtrTy, Int128Ty, Int64Ty, Int64Ty, Int64Ty}),
+              VoidTy, Span<const LLVM::Type>(Params).first(Arity)),
           "charge_gas");
   Declare(
       SumGas,
@@ -257,7 +287,7 @@ void Compiler::CompileContext::declareGasCharge() noexcept {
 }
 
 void Compiler::CompileContext::compileGasCharge(
-    bool CountInstructions) noexcept {
+    bool CountInstructions, LLVM::Value NativeCharge) noexcept {
   auto Data = LLVM::Value::getConstArray16(LLContext, GasOps);
   auto Codes = LLModule.get().addGlobal(Data.getType(), true,
                                         LLVMPrivateLinkage, Data, "gas_ops");
@@ -303,6 +333,7 @@ void Compiler::CompileContext::compileGasCharge(
   auto Offset = Sum.getNextParam();
   auto Size = Offset.getNextParam();
   auto Count = Size.getNextParam();
+  auto Retries = Count.getNextParam();
   auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
   auto Retry = LLVM::BasicBlock::create(LLContext, Fn, "retry");
   auto Loop = LLVM::BasicBlock::create(LLContext, Fn, "loop");
@@ -332,7 +363,8 @@ void Compiler::CompileContext::compileGasCharge(
 #endif
   Builder.createBr(Shared);
   Builder.positionAtEnd(Shared);
-  emitSharedCharge(Builder, Fn, Gas, Limit, Sum, Success, Retry);
+  emitSharedCharge(Builder, Fn, Gas, Limit, Sum, Success, Retry, Retries,
+                   NativeCharge);
 
   Builder.positionAtEnd(Retry);
   auto One = LLContext.getInt64(1);
@@ -342,7 +374,8 @@ void Compiler::CompileContext::compileGasCharge(
   Index.addIncoming(LLContext.getInt64(0), Retry);
   auto Cost = LoadCost(Exec, Offset, Index);
   auto Partial = LLVM::BasicBlock::create(LLContext, Fn, "partial");
-  emitSharedCharge(Builder, Fn, Gas, Limit, Cost, Next, Partial);
+  emitSharedCharge(Builder, Fn, Gas, Limit, Cost, Next, Partial, Retries,
+                   NativeCharge);
 
   Builder.positionAtEnd(Next);
   auto Accepted = Builder.createAdd(Index, One);

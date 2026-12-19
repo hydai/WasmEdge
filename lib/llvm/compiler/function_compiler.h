@@ -284,6 +284,7 @@ private:
   std::vector<std::pair<LLVM::Type, LLVM::Value>> Local;
   std::vector<LLVM::Value> Stack;
   LLVM::Value LocalInstrCount = nullptr;
+  LLVM::Value GasRetries = nullptr;
   // Entry-block slot reused by every call that resolves its callee at runtime.
   // Only entry-block allocas become static frame slots; one inside a loop body
   // grows the native stack on every iteration.

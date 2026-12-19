@@ -3,6 +3,7 @@
 
 #include "compiler/function_compiler.h"
 
+#include "common/statistics.h"
 #include "runtime/instance/function.h"
 
 #include <algorithm>
@@ -40,6 +41,9 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
     if (InstructionCounting) {
       LocalInstrCount = Builder.createAlloca(Context.Int64Ty);
     }
+    if (Context.ChargeGas.Fn && Statistics::ExecutionBudget::ImmediateRetries) {
+      GasRetries = Builder.createAlloca(Context.Int32Ty);
+    }
     CalleeCtxSlot = Builder.createAlloca(Context.ModCtxPtrTy);
     TmpValues = Builder.createArray(1, LLVM::kValSize);
     TmpValuesSize = 1;
@@ -60,6 +64,11 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
 
     if (LocalInstrCount) {
       Builder.createStore(LLContext.getInt64(0), LocalInstrCount);
+    }
+    if (GasRetries) {
+      Builder.createStore(
+          LLContext.getInt32(Statistics::ExecutionBudget::ImmediateRetries),
+          GasRetries);
     }
     auto LocalIt = Local.begin();
     for (LLVM::Value Arg = F.Fn.getFirstParam().getNextParam().getNextParam();
@@ -1411,6 +1420,9 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
   } else if (Batch.PrefixSize && !ControlStack.empty() &&
              ControlStack.back().Tail.Cost) {
     Inline = GasInlining::Exclusive;
+  } else if (GasRetries && IsLazyJIT && ControlStack.size() > 1 &&
+             Instrs.size() > 1) {
+    Inline = GasInlining::Exclusive;
   }
   emitMetering(Size, Cost, Offset, Inline);
 }
@@ -1432,11 +1444,18 @@ void FunctionCompiler::emitMetering(LLVM::Value Size, LLVM::Value Cost,
     auto Retry = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_retry");
     Context.emitGasCharge(Builder, F.Fn, Context.getGas(Builder, ExecCtx),
                           Context.getGasLimit(Builder, ExecCtx), Cost, Done,
-                          Retry, Inline == GasInlining::Both);
+                          Retry, Inline == GasInlining::Both, GasRetries);
     Builder.positionAtEnd(Retry);
   }
-  Builder.createCall(Context.ChargeGas, {F.Fn.getFirstParam().getNextParam(),
-                                         Cost, Offset, Size, Count});
+  const std::array Args{F.Fn.getFirstParam().getNextParam(),
+                        Cost,
+                        Offset,
+                        Size,
+                        Count,
+                        GasRetries};
+  Builder.createCall(
+      Context.ChargeGas,
+      Span<const LLVM::Value>(Args).first(Context.ChargeGas.Ty.getNumParams()));
   if (Done) {
     Builder.createBr(Done);
     Builder.positionAtEnd(Done);

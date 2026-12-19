@@ -874,6 +874,8 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //   6.  Reject overflow in the total or in the combined cost.
   //   7.  Check partial charges with a shared counter.
   //   8.  Retry weighted concurrent charges near the maximum total.
+  //   9.  Mix short and long invocations on an exposed counter.
+  //  10.  Keep a wide batch cost intact before the shared charge.
 
   // (module
   //   (global (export "g") (mut i32) (i32.const 0))
@@ -998,29 +1000,36 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     // Concurrent invocations share the exact limit or fall one unit short.
     constexpr uint32_t Iterations = 2048;
     const auto CheckShared = [&](std::string_view Name, uint64_t Count,
-                                 uint64_t Weight = 1) {
+                                 uint64_t Weight = 1, uint32_t ShortCalls = 0) {
       SCOPED_TRACE(Name);
       SCOPED_TRACE(Weight);
+      SCOPED_TRACE(ShortCalls);
       for (const uint64_t Shortfall : {0U, 1U}) {
         std::array<std::thread, 4> Workers;
-        const uint64_t Total = Workers.size() * Count;
+        const uint64_t Total = (Workers.size() - 1) * Count +
+                               (ShortCalls ? ShortCalls * 8U : Count);
         const uint64_t Initial = Weight == 1 ? 0 : UINT64_MAX - Total * Weight;
         Stats.clear();
         Stats.setCostLimit(Initial + Total * Weight - Shortfall);
         ASSERT_TRUE(Stats.addCost(Initial));
         std::atomic<size_t> Ready{0};
         std::atomic<size_t> Failed{0};
-        for (auto &Worker : Workers) {
-          Worker = std::thread([&] {
+        for (size_t Index = 0; Index < Workers.size(); ++Index) {
+          const bool Short = ShortCalls && Index == 0;
+          Workers[Index] = std::thread([&, Short] {
             ++Ready;
             while (Ready.load() < Workers.size()) {
               std::this_thread::yield();
             }
-            auto Result = VM.execute(Name, {ValVariant(Iterations)},
-                                     {ValType(TypeCode::I32)});
-            if (!Result) {
-              EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
-              ++Failed;
+            const uint32_t Calls = Short ? ShortCalls : 1U;
+            for (uint32_t I = 0; I < Calls; ++I) {
+              auto Result = VM.execute(Short ? std::string_view("spin") : Name,
+                                       {ValVariant(Short ? 1U : Iterations)},
+                                       {ValType(TypeCode::I32)});
+              if (!Result) {
+                EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+                ++Failed;
+              }
             }
           });
         }
@@ -1064,6 +1073,18 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     std::fill(Weights.begin(), Weights.end(), 3);
     CheckShared("again", Iterations * 12U + 7U, 3);
     CheckShared("spin", Iterations * 6U + 2U, 3);
+
+    // Each short call charges eight instructions alongside the nested calls.
+    CheckShared("again", Iterations * 12U + 7U, 3, 64);
+
+    // The first batch exceeds 64 bits. Only the loop instruction fits.
+    std::fill(Weights.begin(), Weights.end(), 1);
+    Weights[static_cast<uint16_t>(OpCode::Loop)] = UINT64_MAX;
+    auto Overflow = Run("spin", UINT64_MAX);
+    ASSERT_FALSE(Overflow);
+    EXPECT_EQ(Overflow.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Counter.load(), UINT64_MAX);
+    EXPECT_EQ(Stats.getInstrCount(), 2U);
   }
 }
 

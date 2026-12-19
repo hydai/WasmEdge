@@ -1178,11 +1178,11 @@ private:
 #elif defined(_MSC_VER)
     __forceinline
 #endif
-    bool account(OpCode Code) const noexcept {
+    bool account(OpCode Code, uint32_t *Retries = nullptr) const noexcept {
       if (InstrCount) {
         InstrCount->fetch_add(1, std::memory_order_relaxed);
       }
-      return !Budget || Budget->charge(Budget->getCost(Code));
+      return !Budget || Budget->charge(Budget->getCost(Code), Retries);
     }
 
     std::atomic_uint64_t *InstrCount;
