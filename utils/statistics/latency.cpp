@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The WasmEdge Authors
+
+#include "runner.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+constexpr unsigned Calls = 1024;
+constexpr int LongIterations = 1024;
+
+int64_t nanos(Clock::duration Duration) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(Duration).count();
+}
+
+struct Worker {
+  WasmEdge_VMContext *VM;
+  WasmEdge_ExecutorContext *Executor;
+  WasmEdge_FunctionInstanceContext *Function;
+  Clock::time_point End;
+  std::thread Thread;
+
+  void invoke(int Iterations) const {
+    auto Arg = WasmEdge_ValueGenI32(Iterations);
+    check(WasmEdge_ExecutorInvoke(Executor, Function, &Arg, 1, nullptr, 0));
+  }
+};
+} // namespace
+
+int main(int Argc, char **Argv) {
+  if (Argc != 4 || std::strcmp(WasmEdge_VersionGet(), WASMEDGE_VERSION) != 0) {
+    std::fprintf(stderr,
+                 "Check latency runner arguments and library version\n");
+    return EXIT_FAILURE;
+  }
+  const int ShortIterations = std::atoi(Argv[3]);
+  if (ShortIterations < 1 || ShortIterations >= LongIterations) {
+    return EXIT_FAILURE;
+  }
+  WasmEdge_LogSetCallback(rejectWarning);
+  WasmEdge_LogSetLevel(WasmEdge_LogLevel_Warn);
+  auto *Config = WasmEdge_ConfigureCreate();
+  WasmEdge_ConfigureSetRunMode(Config, runMode(Argv[1]));
+  WasmEdge_ConfigureStatisticsSetCostMeasuring(Config, true);
+  auto *Stats = WasmEdge_StatisticsCreate();
+  const auto Name = WasmEdge_StringWrap("repeat", 6);
+  std::array<Worker, 4> Workers{};
+  for (auto &W : Workers) {
+    W.VM = WasmEdge_VMCreate(Config, nullptr);
+    check(WasmEdge_VMLoadWasmFromFile(W.VM, Argv[2]));
+    check(WasmEdge_VMValidate(W.VM));
+    check(WasmEdge_VMInstantiate(W.VM));
+    auto Arg = WasmEdge_ValueGenI32(32);
+    check(WasmEdge_VMExecute(W.VM, Name, &Arg, 1, nullptr, 0));
+    W.Executor = WasmEdge_ExecutorCreate(Config, Stats);
+    W.Function = WasmEdge_ModuleInstanceFindFunction(
+        WasmEdge_VMGetActiveModule(W.VM), Name);
+    W.invoke(32);
+  }
+
+  for (unsigned Size : {2U, 4U}) {
+    const uint64_t Limit = Calls * ((6ULL * ShortIterations + 2) +
+                                    (Size - 1) * (6ULL * LongIterations + 2));
+    WasmEdge_StatisticsClear(Stats);
+    WasmEdge_StatisticsSetCostLimit(Stats, Limit);
+    std::atomic<unsigned> Ready{0};
+    std::atomic<bool> Go{false};
+    std::array<std::array<int64_t, Calls>, 4> Latency{};
+    for (unsigned I = 0; I < Size; ++I) {
+      Workers[I].Thread = std::thread([&, I] {
+        const int Iterations = I == 0 ? ShortIterations : LongIterations;
+        ++Ready;
+        while (!Go.load()) {
+          std::this_thread::yield();
+        }
+        for (auto &Sample : Latency[I]) {
+          auto Start = Clock::now();
+          Workers[I].invoke(Iterations);
+          Sample = nanos(Clock::now() - Start);
+        }
+        Workers[I].End = Clock::now();
+      });
+    }
+    while (Ready.load() < Size) {
+      std::this_thread::yield();
+    }
+    auto Start = Clock::now();
+    Go = true;
+    auto End = Start;
+    for (unsigned I = 0; I < Size; ++I) {
+      Workers[I].Thread.join();
+      End = std::max(End, Workers[I].End);
+    }
+    if (WasmEdge_StatisticsGetTotalCost(Stats) != Limit) {
+      std::fprintf(stderr, "Unexpected shared gas total\n");
+      return EXIT_FAILURE;
+    }
+    auto &Times = Latency.front();
+    std::sort(Times.begin(), Times.end());
+    std::printf("%u %" PRIu64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64
+                " %" PRId64 " %" PRId64 "\n",
+                Size, Limit, Times[Calls / 2], Times[Calls * 95 / 100],
+                Times[Calls * 99 / 100], Times.back(),
+                nanos(Workers.front().End - Start), nanos(End - Start));
+  }
+
+  for (auto &W : Workers) {
+    WasmEdge_ExecutorDelete(W.Executor);
+    WasmEdge_VMDelete(W.VM);
+  }
+  WasmEdge_StatisticsDelete(Stats);
+  WasmEdge_ConfigureDelete(Config);
+}

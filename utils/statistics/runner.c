@@ -8,7 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define BENCH_CLOCK CLOCK_MONOTONIC
 #endif
-#include <wasmedge/wasmedge.h>
+#include "runner.h"
 
 #include <inttypes.h>
 #ifdef BENCH_WORKERS
@@ -28,25 +28,6 @@ static uint64_t now(void) {
     exit(EXIT_FAILURE);
   }
   return (uint64_t)T.tv_sec * 1000000000 + T.tv_nsec;
-}
-
-static void check(WasmEdge_Result Result) {
-  if (Result.Code != WasmEdge_Result_Success.Code) {
-    fprintf(stderr, "WasmEdge error %s\n", WasmEdge_ResultGetMessage(Result));
-    exit(EXIT_FAILURE);
-  }
-}
-
-static void rejectWarning(const WasmEdge_LogMessage *Log) {
-  const char Alpha[] = "Lazy JIT is an alpha and experimental feature";
-  if (Log->Message.Length >= sizeof(Alpha) - 1 &&
-      memcmp(Log->Message.Buf, Alpha, sizeof(Alpha) - 1) == 0) {
-    return;
-  }
-  if (Log->Level >= WasmEdge_LogLevel_Warn) {
-    fprintf(stderr, "%.*s\n", (int)Log->Message.Length, Log->Message.Buf);
-    exit(EXIT_FAILURE);
-  }
 }
 
 static WasmEdge_Result mix(void *Data,
@@ -71,22 +52,6 @@ static WasmEdge_ModuleInstanceContext *createHost(void) {
   check(WasmEdge_ModuleInstanceAddFunction(Host, WasmEdge_StringWrap("mix", 3),
                                            Func));
   return Host;
-}
-
-static enum WasmEdge_RunMode runMode(const char *Name) {
-  if (strcmp(Name, "interp") == 0) {
-    return WasmEdge_RunMode_Interpreter;
-  }
-  if (strcmp(Name, "jit") == 0) {
-    return WasmEdge_RunMode_JIT;
-  }
-  if (strcmp(Name, "lazy") == 0) {
-    return WasmEdge_RunMode_LazyJIT;
-  }
-  if (strcmp(Name, "aot") == 0) {
-    return WasmEdge_RunMode_AOT;
-  }
-  exit(EXIT_FAILURE);
 }
 
 static void prepareSort(WasmEdge_VMContext *VM, const char *Name,

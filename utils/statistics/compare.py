@@ -121,31 +121,21 @@ def workload_args(cases, engine, flags):
         yield from (name, str(iterations), str(expected), str(repeats))
 
 
-def compile_runner(build, target, snapshot=False, workers=None, shared=False):
+def compile_benchmark(build, target, compiler, source, flags):
     lib = build / "lib/api"
     suffix = "dylib" if sys.platform == "darwin" else "so"
     if not (lib / f"libwasmedge.{suffix}").is_file():
         raise FileNotFoundError(f"Missing shared WasmEdge library under {lib}")
     subprocess.run(
         [
-            os.environ.get("CC", "cc"),
+            compiler,
             "-O2",
-            "-std=c11",
             "-Wall",
             "-Wextra",
-            *(["-DCHECK_SNAPSHOT"] if snapshot else []),
-            *(
-                [
-                    f"-DBENCH_WORKERS={workers}",
-                    f"-DBENCH_SHARED={int(shared)}",
-                    "-pthread",
-                ]
-                if workers
-                else []
-            ),
+            *flags,
             "-I",
             build / "include/api",
-            HERE / "runner.c",
+            HERE / source,
             "-L",
             lib,
             "-lwasmedge",
@@ -159,6 +149,19 @@ def compile_runner(build, target, snapshot=False, workers=None, shared=False):
         **os.environ,
         key: os.pathsep.join(filter(None, [str(lib), os.getenv(key)])),
     }
+
+
+def compile_runner(build, target, snapshot=False, workers=None, shared=False):
+    flags = ["-std=c11"]
+    if snapshot:
+        flags.append("-DCHECK_SNAPSHOT")
+    if workers:
+        flags.extend(
+            [f"-DBENCH_WORKERS={workers}", f"-DBENCH_SHARED={int(shared)}", "-pthread"]
+        )
+    return compile_benchmark(
+        build, target, os.environ.get("CC", "cc"), "runner.c", flags
+    )
 
 
 def compile_aot(build, env, wasm, output, flags):
