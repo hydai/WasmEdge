@@ -84,11 +84,49 @@ static enum WasmEdge_RunMode runMode(const char *Name) {
   exit(EXIT_FAILURE);
 }
 
+static void prepareSort(WasmEdge_VMContext *VM, const char *Name,
+                        uint32_t Size) {
+  const WasmEdge_ModuleInstanceContext *Module = WasmEdge_VMGetActiveModule(VM);
+  WasmEdge_MemoryInstanceContext *Memory = WasmEdge_ModuleInstanceFindMemory(
+      Module, WasmEdge_StringWrap("memory", 6));
+  uint8_t Input[4096 * 4];
+  if (!Memory || Size == 0 || Size > 4096) {
+    exit(EXIT_FAILURE);
+  }
+  uint32_t X = 0;
+  for (uint32_t I = 0; I < Size; ++I) {
+    X = X * 1664525U + 1013904223U;
+    uint32_t Value;
+    if (strncmp(Name, "sort-ascending-", sizeof("sort-ascending-") - 1) == 0) {
+      Value = I;
+    } else if (strncmp(Name, "sort-reverse-", sizeof("sort-reverse-") - 1) ==
+               0) {
+      Value = Size - I - 1;
+    } else if (strncmp(Name, "sort-random-", sizeof("sort-random-") - 1) == 0) {
+      Value = X;
+    } else if (strncmp(Name, "sort-duplicates-",
+                       sizeof("sort-duplicates-") - 1) == 0) {
+      Value = X >> 29;
+    } else {
+      exit(EXIT_FAILURE);
+    }
+    for (unsigned Byte = 0; Byte < 4; ++Byte) {
+      Input[4 * I + Byte] = (uint8_t)(Value >> (8 * Byte));
+    }
+  }
+  check(WasmEdge_MemoryInstanceSetData(Memory, Input, 16384, 4 * Size));
+}
+
 static void measure(WasmEdge_VMContext *VM, char **Args, unsigned Samples,
                     const char *Flags) {
   const char *Name = Args[0];
   WasmEdge_String Func = WasmEdge_StringWrap(Name, (uint32_t)strlen(Name));
-  WasmEdge_Value Arg = WasmEdge_ValueGenI32(atoi(Args[1])), Ret;
+  uint32_t Iterations = (uint32_t)strtoul(Args[1], NULL, 10);
+  if (strncmp(Name, "sort-", 5) == 0) {
+    prepareSort(VM, Name, Iterations);
+    Func = WasmEdge_StringWrap("sort", 4);
+  }
+  WasmEdge_Value Arg = WasmEdge_ValueGenI32((int32_t)Iterations), Ret;
   uint32_t Expected = (uint32_t)strtoul(Args[2], NULL, 10);
   unsigned Repeats = (unsigned)atoi(Args[3]);
   WasmEdge_StatisticsContext *Stats = WasmEdge_VMGetStatisticsContext(VM);
@@ -100,6 +138,12 @@ static void measure(WasmEdge_VMContext *VM, char **Args, unsigned Samples,
   for (unsigned I = 0; I <= Samples; ++I) {
     unsigned N = I == 0 ? 1 : Repeats;
     WasmEdge_StatisticsClear(Stats);
+    if (I && strchr(Flags, 'b')) {
+      if (!Cost || !N || Cost > UINT64_MAX / N) {
+        exit(EXIT_FAILURE);
+      }
+      WasmEdge_StatisticsSetCostLimit(Stats, Cost * N);
+    }
     uint64_t Start = now();
     for (unsigned J = 0; J < N; ++J) {
       check(WasmEdge_VMExecute(VM, Func, &Arg, 1, &Ret, 1));

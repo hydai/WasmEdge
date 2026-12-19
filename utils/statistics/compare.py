@@ -11,6 +11,7 @@ import random
 import subprocess
 import sys
 import time
+from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 from statistics import median, quantiles
@@ -80,11 +81,43 @@ def reference(iterations):
     }
 
 
+def sort_cases(sizes, seen):
+    cases = {}
+    for size in sizes:
+        x = 0
+        values = []
+        for _ in range(size):
+            x = (x * 1664525 + 1013904223) & MASK
+            values.append(x)
+        for pattern, data in (
+            ("ascending", range(size)),
+            ("reverse", reversed(range(size))),
+            ("random", values),
+            ("duplicates", [v >> 29 for v in values]),
+        ):
+            ordered = []
+            shifts = comparisons = 0
+            for value in data:
+                pos = bisect_right(ordered, value)
+                shifts += len(ordered) - pos
+                comparisons += len(ordered) - pos + (pos != 0)
+                ordered.insert(pos, value)
+            digest = 0
+            for value in ordered:
+                digest = (digest * 31 + value) & MASK
+            name = f"sort-{pattern}-{size}"
+            cases[name] = (size, digest)
+            seen[name, "instructions"] = 10 + 37 * size + 8 * comparisons + 12 * shifts
+    return cases
+
+
 def workload_args(cases, engine, flags):
     for name, (iterations, expected) in cases.items():
         repeats = 1
         if engine != "interp" and name != "host":
             repeats = 8 if "g" in flags else 32
+            if name.startswith("sort-") and not name.startswith("sort-ascending-"):
+                repeats = max(1, repeats * 256**2 // max(256, iterations) ** 2)
         yield from (name, str(iterations), str(expected), str(repeats))
 
 
@@ -158,7 +191,7 @@ def check_counters(seen, name, flags, iterations, count, cost):
             raise ValueError(f"{name} {key} ({flags}): {value}, expected {expected}")
 
 
-def run(build, env, runner, wasm, engine, profile, samples, cases, seen):
+def run(build, env, runner, wasm, engine, profile, samples, cases, seen, tight):
     flags = PROFILES[profile]
     if engine == "aot":
         output = runner.with_suffix(f".{profile}.wasm")
@@ -170,7 +203,7 @@ def run(build, env, runner, wasm, engine, profile, samples, cases, seen):
         runner,
         wasm,
         engine,
-        flags,
+        flags + ("b" if tight and "g" in flags else ""),
         str(samples),
         *workload_args(cases, engine, flags),
     ]
@@ -196,7 +229,7 @@ def run(build, env, runner, wasm, engine, profile, samples, cases, seen):
         )
 
 
-def summarize(rows, output, max_ratio):
+def summarize(rows, output, max_ratio, tight):
     regressions = []
     groups = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for engine, profile, rnd, label, phase, name, _, repeats, elapsed, _, _ in rows:
@@ -218,6 +251,7 @@ def summarize(rows, output, max_ratio):
                 "gas_enabled",
                 "instruction_counting",
                 "time_measuring",
+                "tight_limit",
             ]
         )
         for key, rounds in sorted(groups.items()):
@@ -239,6 +273,7 @@ def summarize(rows, output, max_ratio):
                     "g" in flags,
                     "i" in flags,
                     "t" in flags,
+                    tight and "g" in flags,
                 ]
             )
             if key[2] == "steady_ns":
@@ -264,6 +299,18 @@ def main():
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--samples", type=int, default=7)
     parser.add_argument("--iterations", type=int, default=16384)
+    parser.add_argument(
+        "--sort-sizes",
+        nargs="+",
+        type=int,
+        metavar="N",
+        help="Run only insertion sort on four input distributions, with 1 to 4096 elements per size.",
+    )
+    parser.add_argument(
+        "--tight-limit",
+        action="store_true",
+        help="Limit each timed gas sample to the cost of its calls, measured during warm-up.",
+    )
     parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
     parser.add_argument(
         "--profiles",
@@ -282,10 +329,13 @@ def main():
         parser.error("--max-ratio must be finite and positive")
     if args.rounds < 2 or args.samples < 1 or not 8 <= args.iterations <= 2147483647:
         parser.error("Use >= 2 rounds, >= 1 sample and 8 to 2147483647 iterations")
+    if args.sort_sizes and any(not 1 <= n <= 4096 for n in args.sort_sizes):
+        parser.error("Use sort sizes between 1 and 4096")
     output = args.output.resolve()
     output.mkdir(exist_ok=True, parents=True)
     wasm = output / "workloads.wasm"
-    subprocess.run(["wat2wasm", HERE / "workloads.wat", "-o", wasm], check=True)
+    source = "sort.wat" if args.sort_sizes else "workloads.wat"
+    subprocess.run(["wat2wasm", HERE / source, "-o", wasm], check=True)
     builds = {
         "baseline": args.baseline.resolve(),
         "candidate": args.candidate.resolve(),
@@ -294,11 +344,15 @@ def main():
         label: compile_runner(build, output / label, label == "candidate")
         for label, build in builds.items()
     }
-    cases = reference(args.iterations)
+    seen = {}
+    cases = (
+        sort_cases(args.sort_sizes, seen)
+        if args.sort_sizes
+        else reference(args.iterations)
+    )
     print(platform.platform(), builds, cases, flush=True)
     pairs = list(dict.fromkeys((e, p) for e in args.engines for p in args.profiles))
     rng = random.Random(42)
-    seen = {}
 
     def measure(label, engine, profile, samples):
         return run(
@@ -311,6 +365,7 @@ def main():
             samples,
             cases,
             seen if label == "candidate" else None,
+            args.tight_limit,
         )
 
     for engine, profile in pairs:
@@ -350,7 +405,7 @@ def main():
                         rows.append(row)
             file.flush()
     print("Engine Profile   Workload   Base (us)  New (us)  Ratio  [Q1, Q3]")
-    summarize(rows, output, args.max_ratio)
+    summarize(rows, output, args.max_ratio, args.tight_limit)
 
 
 if __name__ == "__main__":
