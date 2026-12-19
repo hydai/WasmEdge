@@ -479,6 +479,25 @@ WASMEDGE_CAPI_EXPORT extern void WasmEdge_ConfigureStatisticsSetTimeMeasuring(
 WASMEDGE_CAPI_EXPORT extern bool WasmEdge_ConfigureStatisticsIsTimeMeasuring(
     const WasmEdge_ConfigureContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
 
+/// Enable or disable automatic statistics reports for an embedding application.
+///
+/// Enabled by default. Reports use the info log level when any statistics
+/// option is enabled. Disabling reports preserves collection and cost limits.
+/// Set this option before creating the VM or executor.
+///
+/// \param Cxt the configuration context.
+/// \param Enable whether to log statistics automatically.
+WASMEDGE_CAPI_EXPORT extern void
+WasmEdge_ConfigureStatisticsSetAutomaticLogging(
+    WasmEdge_ConfigureContext *Cxt, const bool Enable) WASMEDGE_CAPI_NOEXCEPT;
+
+/// Check whether automatic statistics logging is enabled.
+///
+/// \param Cxt the configuration context.
+/// \returns true if enabled, false for a NULL context.
+WASMEDGE_CAPI_EXPORT extern bool WasmEdge_ConfigureStatisticsIsAutomaticLogging(
+    const WasmEdge_ConfigureContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
+
 /// Deletion of the WasmEdge_ConfigureContext.
 ///
 /// After calling this function, the context will be destroyed and should
@@ -493,6 +512,26 @@ WasmEdge_ConfigureDelete(WasmEdge_ConfigureContext *Cxt) WASMEDGE_CAPI_NOEXCEPT;
 // <<<<<<<< WasmEdge configure functions <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
 
 // >>>>>>>> WasmEdge statistics functions >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+
+/// Accumulated counters and completed execution times in nanoseconds.
+typedef struct WasmEdge_StatisticsSnapshot {
+  uint64_t InstrCount;
+  uint64_t TotalCost;
+  uint64_t WasmTimeNs;
+  uint64_t HostTimeNs;
+  uint64_t TotalTimeNs;
+} WasmEdge_StatisticsSnapshot;
+
+/// Read statistics without clearing them or writing a log message.
+///
+/// Read after execution has finished for a consistent result. The fields
+/// are sampled independently during concurrent execution.
+///
+/// \param Cxt the statistics context.
+/// \returns the accumulated values, or all zeros for a NULL context.
+WASMEDGE_CAPI_EXPORT extern WasmEdge_StatisticsSnapshot
+WasmEdge_StatisticsGetSnapshot(const WasmEdge_StatisticsContext *Cxt)
+    WASMEDGE_CAPI_NOEXCEPT;
 
 /// Creation of the WasmEdge_StatisticsContext.
 ///
