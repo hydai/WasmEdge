@@ -2,10 +2,14 @@
 // SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
 #include "common/statistics.h"
+#include "common/configure.h"
 #include "common/enum_ast.hpp"
 
+#include <array>
 #include <cstdint>
 #include <gtest/gtest.h>
+#include <thread>
+#include <utility>
 
 namespace {
 using WasmEdge::OpCode;
@@ -17,6 +21,9 @@ TEST(StatisticsTest, Cost) {
   //   1.  Add cost respects limit.
   //   2.  Sub cost rejects cost at or above total.
   //   3.  Set cost limit.
+  //   4.  Reject a charge that would wrap or exceed a lowered limit.
+  //   5.  Copy a configured limit, including zero.
+  //   6.  Share one cost limit between threads.
 
   // Add cost respects limit.
   {
@@ -50,6 +57,52 @@ TEST(StatisticsTest, Cost) {
     EXPECT_TRUE(S.addCost(5));
     EXPECT_FALSE(S.addCost(1));
   }
+
+  // A rejected charge leaves the previous total intact.
+  {
+    Statistics S;
+    EXPECT_TRUE(S.addCost(UINT64_MAX - 1));
+    EXPECT_FALSE(S.addCost(2));
+    EXPECT_EQ(S.getTotalCost(), UINT64_MAX - 1);
+    EXPECT_TRUE(S.addCost(1));
+    EXPECT_TRUE(S.addCost(0));
+    S.setCostLimit(0);
+    EXPECT_FALSE(S.addCost(1));
+    EXPECT_EQ(S.getTotalCost(), UINT64_MAX);
+  }
+
+  // A copy of the configuration retains the budget.
+  for (uint64_t Limit : {0U, 100U}) {
+    WasmEdge::Configure Conf;
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Conf.getStatisticsConfigure().setCostLimit(Limit);
+    const WasmEdge::Configure Copy(Conf);
+    EXPECT_TRUE(Copy.getStatisticsConfigure().isCostMeasuring());
+    EXPECT_EQ(Copy.getStatisticsConfigure().getCostLimit(), Limit);
+  }
+
+  // All accepted charges contribute to the same total.
+  {
+    Statistics S(1000);
+    std::array<std::thread, 4> Workers;
+    std::array<uint64_t, 4> Accepted{};
+    for (size_t I = 0; I < Workers.size(); ++I) {
+      Workers[I] = std::thread([&S, &Accepted, I] {
+        for (unsigned J = 0; J < 500; ++J) {
+          if (S.addCost(1)) {
+            ++Accepted[I];
+          }
+        }
+      });
+    }
+    uint64_t Total = 0;
+    for (size_t I = 0; I < Workers.size(); ++I) {
+      Workers[I].join();
+      Total += Accepted[I];
+    }
+    EXPECT_EQ(Total, 1000U);
+    EXPECT_EQ(S.getTotalCost(), Total);
+  }
 }
 
 TEST(StatisticsTest, InstructionCounter) {
@@ -66,6 +119,8 @@ TEST(StatisticsTest, CostTable) {
   //
   //   1.  Default cost table charges one per instr.
   //   2.  Custom cost table and sub instr cost.
+  //   3.  Share only the read-only default table.
+  //   4.  Pad a short custom table with zeros and retain it on clear.
 
   // Default cost table charges one per instr.
   {
@@ -88,13 +143,41 @@ TEST(StatisticsTest, CostTable) {
     EXPECT_FALSE(S.subInstrCost(OpCode::Block));
     EXPECT_EQ(S.getTotalCost(), UINT64_C(7));
   }
+
+  // A writable table belongs to a single statistics context.
+  {
+    Statistics A;
+    const Statistics B;
+    EXPECT_EQ(std::as_const(A).getCostTable().data(), B.getCostTable().data());
+    A.getCostTable()[UINT16_MAX] = 9;
+    EXPECT_EQ(std::as_const(A).getCostTable()[UINT16_MAX], 9U);
+    EXPECT_EQ(B.getCostTable()[UINT16_MAX], 1U);
+  }
+
+  // A short table supplies zero for unlisted instructions.
+  {
+    const std::array<uint64_t, 1> Costs{7};
+    Statistics S(Costs, 7);
+    EXPECT_TRUE(S.addInstrCost(OpCode::Unreachable));
+    EXPECT_TRUE(S.addInstrCost(OpCode::Nop));
+    EXPECT_EQ(S.getTotalCost(), 7U);
+    S.clear();
+    EXPECT_TRUE(S.addInstrCost(OpCode::Unreachable));
+    EXPECT_EQ(S.getTotalCost(), 7U);
+    S.setCostTable({});
+    EXPECT_EQ(S.getCostTable().size(), UINT16_MAX + 1U);
+    EXPECT_EQ(S.getCostTable()[0], 0U);
+  }
 }
 
 TEST(StatisticsTest, ClearResetsCountersNotLimit) {
   Statistics S(1000);
   S.incInstrCount();
   EXPECT_TRUE(S.addCost(50));
+  const auto Snapshot = S.getSnapshot();
   S.clear();
+  EXPECT_EQ(Snapshot.InstrCount, 1U);
+  EXPECT_EQ(Snapshot.TotalCost, 50U);
   EXPECT_EQ(S.getInstrCount(), UINT64_C(0));
   EXPECT_EQ(S.getTotalCost(), UINT64_C(0));
   EXPECT_EQ(S.getCostLimit(), UINT64_C(1000));

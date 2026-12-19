@@ -21,55 +21,41 @@
 #include "common/timer.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <vector>
 
 namespace WasmEdge {
 namespace Statistics {
 
-class Statistics {
+class ExecutionBudget {
 public:
-  Statistics(const uint64_t Lim = UINT64_MAX)
-      : CostTab(UINT16_MAX + 1, 1ULL), InstrCnt(0), CostLimit(Lim), CostSum(0) {
-  }
-  Statistics(Span<const uint64_t> Tab, const uint64_t Lim = UINT64_MAX)
-      : CostTab(Tab.begin(), Tab.end()), InstrCnt(0), CostLimit(Lim),
-        CostSum(0) {
-    if (CostTab.size() < UINT16_MAX + 1) {
-      CostTab.resize(UINT16_MAX + 1, 0ULL);
+  explicit ExecutionBudget(uint64_t Limit) noexcept : CostLimit(Limit) {}
+
+  void setCostTable(Span<const uint64_t> Table) {
+    CostTab.assign(Table.begin(), Table.end());
+    if (CostTab.size() < TableSize) {
+      CostTab.resize(TableSize, 0);
     }
   }
-  ~Statistics() = default;
 
-  /// Increment the instruction counter.
-  void incInstrCount() { InstrCnt.fetch_add(1, std::memory_order_relaxed); }
-
-  /// Getter for instruction counter.
-  uint64_t getInstrCount() const {
-    return InstrCnt.load(std::memory_order_relaxed);
-  }
-  std::atomic_uint64_t &getInstrCountRef() { return InstrCnt; }
-
-  /// Getter for instructions per second.
-  double getInstrPerSecond() const {
-    return static_cast<double>(InstrCnt) /
-           std::chrono::duration<double>(getWasmExecTime()).count();
-  }
-
-  /// Setter and getter for the cost table.
-  void setCostTable(Span<const uint64_t> NewTable) {
-    CostTab.assign(NewTable.begin(), NewTable.end());
-    if (unlikely(CostTab.size() < UINT16_MAX + 1)) {
-      CostTab.resize(UINT16_MAX + 1, 0ULL);
+  Span<const uint64_t> getCostTable() const noexcept {
+    if (CostTab.empty()) {
+      static const std::vector<uint64_t> DefaultTable(TableSize, 1);
+      return DefaultTable;
     }
+    return CostTab;
   }
-  Span<const uint64_t> getCostTable() const noexcept { return CostTab; }
-  Span<uint64_t> getCostTable() noexcept { return CostTab; }
 
-  /// Add instruction costs.
-  bool addInstrCost(OpCode Code) { return addCost(CostTab[uint16_t(Code)]); }
+  Span<uint64_t> getCostTable() noexcept {
+    if (CostTab.empty()) {
+      CostTab.resize(TableSize, 1);
+    }
+    return CostTab;
+  }
 
-  /// Subtract instruction costs.
-  bool subInstrCost(OpCode Code) { return subCost(CostTab[uint16_t(Code)]); }
+  bool addInstrCost(OpCode Code) { return addCost(getCost(Code)); }
+  bool subInstrCost(OpCode Code) { return subCost(getCost(Code)); }
 
   /// Getter for total gas cost.
   uint64_t getTotalCost() const {
@@ -83,16 +69,14 @@ public:
 
   /// Add cost and return false if the limit is exceeded.
   bool addCost(uint64_t Cost) {
-    using namespace std::literals;
     const auto Limit = CostLimit;
     uint64_t OldCostSum = CostSum.load(std::memory_order_relaxed);
     uint64_t NewCostSum;
     do {
-      NewCostSum = OldCostSum + Cost;
-      if (unlikely(NewCostSum > Limit)) {
-        spdlog::error("Cost exceeded limit. Force terminate the execution."sv);
+      if (unlikely(OldCostSum > Limit || Cost > Limit - OldCostSum)) {
         return false;
       }
+      NewCostSum = OldCostSum + Cost;
     } while (!CostSum.compare_exchange_weak(OldCostSum, NewCostSum,
                                             std::memory_order_relaxed));
     return true;
@@ -112,11 +96,61 @@ public:
     return true;
   }
 
-  /// Clear measurement data for instructions.
+  void clear() noexcept { CostSum.store(0, std::memory_order_relaxed); }
+
+private:
+  uint64_t getCost(OpCode Code) const noexcept {
+    return CostTab.empty() ? 1 : CostTab[static_cast<uint16_t>(Code)];
+  }
+
+  static constexpr size_t TableSize = UINT16_MAX + 1U;
+  std::vector<uint64_t> CostTab;
+  uint64_t CostLimit;
+  std::atomic_uint64_t CostSum{0};
+};
+
+class Statistics {
+public:
+  Statistics(uint64_t Lim = UINT64_MAX) : Budget(Lim) {}
+  Statistics(Span<const uint64_t> Tab, uint64_t Lim = UINT64_MAX)
+      : Budget(Lim) {
+    Budget.setCostTable(Tab);
+  }
+
+  /// Increment the instruction counter.
+  void incInstrCount() { InstrCnt.fetch_add(1, std::memory_order_relaxed); }
+
+  /// Getter for instruction counter.
+  uint64_t getInstrCount() const {
+    return InstrCnt.load(std::memory_order_relaxed);
+  }
+  std::atomic_uint64_t &getInstrCountRef() { return InstrCnt; }
+
+  /// Getter for instructions per second.
+  double getInstrPerSecond() const {
+    return static_cast<double>(getInstrCount()) /
+           std::chrono::duration<double>(getWasmExecTime()).count();
+  }
+
+  ExecutionBudget &getBudget() noexcept { return Budget; }
+  void setCostTable(Span<const uint64_t> Table) { Budget.setCostTable(Table); }
+  Span<const uint64_t> getCostTable() const noexcept {
+    return Budget.getCostTable();
+  }
+  Span<uint64_t> getCostTable() noexcept { return Budget.getCostTable(); }
+  bool addInstrCost(OpCode Code) { return Budget.addInstrCost(Code); }
+  bool subInstrCost(OpCode Code) { return Budget.subInstrCost(Code); }
+  bool addCost(uint64_t Cost) { return Budget.addCost(Cost); }
+  bool subCost(uint64_t Cost) { return Budget.subCost(Cost); }
+  uint64_t getTotalCost() const { return Budget.getTotalCost(); }
+  std::atomic_uint64_t &getTotalCostRef() { return Budget.getTotalCostRef(); }
+  void setCostLimit(uint64_t Lim) { Budget.setCostLimit(Lim); }
+  uint64_t getCostLimit() const { return Budget.getCostLimit(); }
+
   void clear() noexcept {
     TimeRecorder.reset();
     InstrCnt.store(0, std::memory_order_relaxed);
-    CostSum.store(0, std::memory_order_relaxed);
+    Budget.clear();
   }
 
   /// Start recording wasm time.
@@ -151,47 +185,65 @@ public:
            TimeRecorder.getRecord(Timer::TimerTag::HostFunc);
   }
 
+  struct Snapshot {
+    uint64_t InstrCount;
+    uint64_t TotalCost;
+    uint64_t WasmTimeNs;
+    uint64_t HostTimeNs;
+
+    uint64_t getTotalTimeNs() const noexcept { return WasmTimeNs + HostTimeNs; }
+  };
+
+  Snapshot getSnapshot() const noexcept {
+    const auto Nano = [](auto Duration) {
+      return static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(Duration)
+              .count());
+    };
+    return {getInstrCount(), getTotalCost(), Nano(getWasmExecTime()),
+            Nano(getHostFuncExecTime())};
+  }
+
   void dumpToLog(const Configure &Conf) const noexcept {
     using namespace std::literals;
-    auto Nano = [](auto &&Duration) {
-      return std::chrono::nanoseconds(Duration).count();
-    };
-    const auto &StatConf = Conf.getStatisticsConfigure();
-    if (StatConf.isTimeMeasuring() || StatConf.isInstructionCounting() ||
-        StatConf.isCostMeasuring()) {
-      spdlog::info("====================  Statistics  ===================="sv);
+    const auto &Options = Conf.getStatisticsConfigure();
+    const bool Time = Options.isTimeMeasuring();
+    const bool Count = Options.isInstructionCounting();
+    const bool Cost = Options.isCostMeasuring();
+    if (!Time && !Count && !Cost) {
+      return;
     }
-    if (StatConf.isTimeMeasuring()) {
-      spdlog::info(" Total execution time: {} ns"sv, Nano(getTotalExecTime()));
+    const auto Data = getSnapshot();
+    spdlog::info("====================  Statistics  ===================="sv);
+    if (Time) {
+      spdlog::info(" Total execution time: {} ns"sv, Data.getTotalTimeNs());
       spdlog::info(" Wasm instructions execution time: {} ns"sv,
-                   Nano(getWasmExecTime()));
-      spdlog::info(" Host functions execution time: {} ns"sv,
-                   Nano(getHostFuncExecTime()));
+                   Data.WasmTimeNs);
+      spdlog::info(" Host functions execution time: {} ns"sv, Data.HostTimeNs);
     }
-    if (StatConf.isInstructionCounting()) {
-      spdlog::info(" Executed wasm instructions count: {}"sv, getInstrCount());
+    if (Count) {
+      spdlog::info(" Executed wasm instructions count: {}"sv, Data.InstrCount);
     }
-    if (StatConf.isCostMeasuring()) {
-      spdlog::info(" Gas costs: {}"sv, getTotalCost());
+    if (Cost) {
+      spdlog::info(" Gas costs: {}"sv, Data.TotalCost);
     }
-    if (StatConf.isInstructionCounting() && StatConf.isTimeMeasuring()) {
-      const double IPS = getInstrPerSecond();
-      spdlog::info(" Instructions per second: {}"sv,
-                   likely(!std::isnan(IPS))
-                       ? static_cast<uint64_t>(IPS)
-                       : std::numeric_limits<uint64_t>::max());
+    if (Count && Time) {
+      const double Seconds = static_cast<double>(Data.WasmTimeNs) / 1.0e9;
+      const double IPS =
+          Seconds > 0 ? static_cast<double>(Data.InstrCount) / Seconds : 0;
+      if (Seconds > 0 && IPS < static_cast<double>(UINT64_MAX)) {
+        spdlog::info(" Instructions per second: {}"sv,
+                     static_cast<uint64_t>(IPS));
+      } else {
+        spdlog::info(" Instructions per second: N/A"sv);
+      }
     }
-    if (StatConf.isTimeMeasuring() || StatConf.isInstructionCounting() ||
-        StatConf.isCostMeasuring()) {
-      spdlog::info("=======================   End   ======================"sv);
-    }
+    spdlog::info("=======================   End   ======================"sv);
   }
 
 private:
-  std::vector<uint64_t> CostTab;
-  std::atomic_uint64_t InstrCnt;
-  uint64_t CostLimit;
-  std::atomic_uint64_t CostSum;
+  ExecutionBudget Budget;
+  std::atomic_uint64_t InstrCnt{0};
   Timer::Timer TimeRecorder;
 };
 
