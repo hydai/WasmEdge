@@ -273,8 +273,10 @@ TEST(LLVMRegressionTest, SharedLibraryRequiresAOTMode) {
 }
 
 TEST(LLVMRegressionTest, MeteringRunsWithStatisticsOff) {
-  // Code compiled with instruction counting and gas measuring must run when
-  // the statistics are off at run time (issue #5776).
+  // Test a metered native artifact (issue #5776).
+  //
+  //   1.  Run with each combination of statistics options.
+
   // (module
   //   (func (param i32 i32) (result i32)
   //     (i32.add (local.get 0) (local.get 1)))
@@ -314,22 +316,205 @@ TEST(LLVMRegressionTest, MeteringRunsWithStatisticsOff) {
     ASSERT_TRUE(CodeGen.codegen(Wasm, std::move(*Data), Artifact.get()));
   }
 
-  Configure Conf;
-  Conf.getRuntimeConfigure().setRunMode(RunMode::AOT);
-  VM::VM VM(Conf);
-  ASSERT_TRUE(VM.loadWasm(Artifact.get()));
-  ASSERT_TRUE(VM.validate());
-  ASSERT_TRUE(VM.instantiate());
-  const auto *Func = VM.getActiveModule()->findFuncExports("sum");
-  ASSERT_NE(Func, nullptr);
-  ASSERT_TRUE(Func->isCompiledFunction());
-  auto Res = VM.execute("sum");
-  ASSERT_TRUE(Res);
-  ASSERT_EQ(Res->size(), 1u);
-  EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 45u);
-  EXPECT_EQ(VM.getStatistics().getInstrCount(), 0u);
-  EXPECT_EQ(VM.getStatistics().getTotalCost(), 0u);
-  VM.cleanup();
+  // Ten iterations of 17 instructions, then end, local.get and end.
+  for (unsigned Mask = 0; Mask < 8; ++Mask) {
+    SCOPED_TRACE(Mask);
+    const bool Count = Mask & 1;
+    const bool Cost = Mask & 2;
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(RunMode::AOT);
+    auto &Options = Conf.getStatisticsConfigure();
+    Options.setInstructionCounting(Count);
+    Options.setCostMeasuring(Cost);
+    Options.setTimeMeasuring(Mask & 4);
+    if (!Cost) {
+      Options.setCostLimit(0);
+    }
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.loadWasm(Artifact.get()));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto *Func = VM.getActiveModule()->findFuncExports("sum");
+    ASSERT_NE(Func, nullptr);
+    ASSERT_TRUE(Func->isCompiledFunction());
+    auto Res = VM.execute("sum");
+    ASSERT_TRUE(Res);
+    ASSERT_EQ(Res->size(), 1u);
+    EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 45u);
+    EXPECT_EQ(VM.getStatistics().getInstrCount(), Count ? 173U : 0U);
+    EXPECT_EQ(VM.getStatistics().getTotalCost(), Cost ? 173U : 0U);
+  }
+}
+
+TEST(LLVMRegressionTest, BranchMetering) {
+  // Test control flow and gas limits in each execution engine.
+  //
+  //   1.  Charge the executed branch and its delimiters once.
+  //   2.  Charge loop headers and branch targets on each visit.
+  //   3.  Stop before charging an instruction that exceeds the limit.
+  //   4.  Commit only the effects of instructions within the budget.
+  //   5.  Use the configured weights even at the uint64_t boundary.
+  //   6.  Recompute loop costs between invocations and retry a partial batch.
+
+  // (module
+  //   (func (export "choose") (param i32) (result i32)
+  //     local.get 0
+  //     if (result i32) i32.const 1 else i32.const 2 end)
+  //   (func (export "skip") (param i32)
+  //     local.get 0 if nop end)
+  //   (func (export "repeat") (param i32)
+  //     loop
+  //       local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+  //     end)
+  //   (func (export "jump")
+  //     block br 0 unreachable end)
+  //   (func (export "early")
+  //     return unreachable)
+  //   (func (export "fail")
+  //     nop unreachable)
+  //   (global (export "g") (mut i32) (i32.const 0))
+  //   (func (export "write") i32.const 1 global.set 0))
+  const std::array<Byte, 169> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03, 0x60,
+      0x01, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00, 0x00, 0x03,
+      0x08, 0x07, 0x00, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x06, 0x06, 0x01,
+      0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07, 0x3c, 0x08, 0x06, 0x63, 0x68, 0x6f,
+      0x6f, 0x73, 0x65, 0x00, 0x00, 0x04, 0x73, 0x6b, 0x69, 0x70, 0x00, 0x01,
+      0x06, 0x72, 0x65, 0x70, 0x65, 0x61, 0x74, 0x00, 0x02, 0x04, 0x6a, 0x75,
+      0x6d, 0x70, 0x00, 0x03, 0x05, 0x65, 0x61, 0x72, 0x6c, 0x79, 0x00, 0x04,
+      0x04, 0x66, 0x61, 0x69, 0x6c, 0x00, 0x05, 0x01, 0x67, 0x03, 0x00, 0x05,
+      0x77, 0x72, 0x69, 0x74, 0x65, 0x00, 0x06, 0x0a, 0x40, 0x07, 0x0c, 0x00,
+      0x20, 0x00, 0x04, 0x7f, 0x41, 0x01, 0x05, 0x41, 0x02, 0x0b, 0x0b, 0x08,
+      0x00, 0x20, 0x00, 0x04, 0x40, 0x01, 0x0b, 0x0b, 0x0e, 0x00, 0x03, 0x40,
+      0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x08,
+      0x00, 0x02, 0x40, 0x0c, 0x00, 0x00, 0x0b, 0x0b, 0x04, 0x00, 0x0f, 0x00,
+      0x0b, 0x04, 0x00, 0x01, 0x00, 0x0b, 0x06, 0x00, 0x41, 0x01, 0x24, 0x00,
+      0x0b};
+
+  for (auto Mode : {RunMode::Interpreter, RunMode::JIT, RunMode::LazyJIT}) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    Conf.getStatisticsConfigure().setInstructionCounting(true);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    const auto Run = [&](std::string_view Name, uint32_t Arg) {
+      Stats.clear();
+      return VM.execute(Name, {ValVariant(Arg)}, {ValType(TypeCode::I32)});
+    };
+
+    // Both arms visit else and end. An implicit else has only an end.
+    for (uint32_t Cond : {0U, 1U}) {
+      auto Result = Run("choose", Cond);
+      ASSERT_TRUE(Result);
+      ASSERT_EQ(Result->size(), 1U);
+      EXPECT_EQ((*Result)[0].first.get<uint32_t>(), Cond ? 1U : 2U);
+      EXPECT_EQ(Stats.getInstrCount(), 6U);
+      EXPECT_EQ(Stats.getTotalCost(), 6U);
+      ASSERT_TRUE(Run("skip", Cond));
+      EXPECT_EQ(Stats.getInstrCount(), 4U + Cond);
+      EXPECT_EQ(Stats.getTotalCost(), 4U + Cond);
+    }
+    if (Mode != RunMode::Interpreter) {
+      const auto *Func = VM.getActiveModule()->findFuncExports("choose");
+      ASSERT_NE(Func, nullptr);
+      EXPECT_TRUE(Func->isCompiledFunction());
+    }
+
+    // A branch visits its target. An explicit return skips the final end.
+    ASSERT_TRUE(Run("repeat", 2));
+    EXPECT_EQ(Stats.getInstrCount(), 14U);
+    EXPECT_EQ(Stats.getTotalCost(), 14U);
+    Stats.clear();
+    ASSERT_TRUE(VM.execute("jump"));
+    EXPECT_EQ(Stats.getTotalCost(), 4U);
+    ASSERT_TRUE(VM.execute("early"));
+    EXPECT_EQ(Stats.getTotalCost(), 5U);
+
+    // Rejected charges do not change the total, including the trap path.
+    for (uint64_t Limit : {0U, 4U, 5U, 6U, 7U}) {
+      Stats.setCostLimit(Limit);
+      auto Result = Run("choose", 0);
+      if (Limit < 6) {
+        ASSERT_FALSE(Result);
+        EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+        EXPECT_EQ(Stats.getInstrCount(), Limit + 1);
+        EXPECT_EQ(Stats.getTotalCost(), Limit);
+      } else {
+        EXPECT_TRUE(Result);
+        EXPECT_EQ(Stats.getTotalCost(), 6U);
+      }
+    }
+    Stats.clear();
+    Stats.setCostLimit(2);
+    auto Trap = VM.execute("fail");
+    ASSERT_FALSE(Trap);
+    EXPECT_EQ(Trap.error(), ErrCode::Value::Unreachable);
+    EXPECT_EQ(Stats.getTotalCost(), 2U);
+
+    // A refused global.set leaves the global unchanged. A refused end keeps the
+    // write.
+    const auto *Global = VM.getActiveModule()->findGlobalExports("g");
+    ASSERT_NE(Global, nullptr);
+    for (uint64_t Limit : {1U, 2U}) {
+      Stats.clear();
+      Stats.setCostLimit(Limit);
+      auto Write = VM.execute("write");
+      ASSERT_FALSE(Write);
+      EXPECT_EQ(Write.error(), ErrCode::Value::CostLimitExceeded);
+      EXPECT_EQ(Stats.getTotalCost(), Limit);
+      EXPECT_EQ(Global->getValue().get<uint32_t>(), Limit - 1);
+    }
+
+    // A costly else and zero-cost instructions exercise both branch paths.
+    Stats.setCostTable({});
+    auto Table = Stats.getCostTable();
+    Table[static_cast<uint16_t>(OpCode::Else)] = 7;
+    Table[static_cast<uint16_t>(OpCode::End)] = 3;
+    Stats.setCostLimit(13);
+    for (uint32_t Cond : {0U, 1U}) {
+      EXPECT_TRUE(Run("choose", Cond));
+      EXPECT_EQ(Stats.getTotalCost(), 13U);
+    }
+    Stats.setCostLimit(UINT64_MAX);
+    Table[static_cast<uint16_t>(OpCode::Else)] = UINT64_MAX;
+    auto Overflow = Run("choose", 0);
+    ASSERT_FALSE(Overflow);
+    EXPECT_EQ(Overflow.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX);
+    auto Next = VM.execute("jump");
+    ASSERT_FALSE(Next);
+    EXPECT_EQ(Next.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX);
+
+    // The first two costs exceed uint64_t when accumulated together.
+    Table[static_cast<uint16_t>(OpCode::Local__get)] = UINT64_MAX - 1;
+    Table[static_cast<uint16_t>(OpCode::If)] = 2;
+    auto Batch = Run("choose", 1);
+    ASSERT_FALSE(Batch);
+    EXPECT_EQ(Batch.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getInstrCount(), 2U);
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX - 1);
+
+    // Reuse the same compiled loop with different costs on each invocation.
+    Stats.setCostTable({});
+    Table = Stats.getCostTable();
+    Table[static_cast<uint16_t>(OpCode::Loop)] = 5;
+    Table[static_cast<uint16_t>(OpCode::Local__get)] = 7;
+    Stats.setCostLimit(24);
+    ASSERT_TRUE(Run("repeat", 2));
+    EXPECT_EQ(Stats.getTotalCost(), 24U);
+    Table[static_cast<uint16_t>(OpCode::Local__get)] = 8;
+    auto Partial = Run("repeat", 2);
+    ASSERT_FALSE(Partial);
+    EXPECT_EQ(Partial.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getInstrCount(), 8U);
+    EXPECT_EQ(Stats.getTotalCost(), 18U);
+  }
 }
 
 // Only the Linux link keeps an undefined symbol; lld rejects it on the others.

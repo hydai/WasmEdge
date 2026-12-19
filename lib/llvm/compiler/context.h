@@ -114,6 +114,8 @@ struct Compiler::CompileContext {
   std::vector<uint32_t> Tags;
   LLVM::Value IntrinsicsTable;
   LLVM::FunctionCallee Trap;
+  LLVM::FunctionCallee ChargeGas;
+  void compileChargeGas() noexcept;
   CompileContext(LLVM::Context C, LLVM::Module &M,
                  bool IsGenericBinary) noexcept;
   LLVM::Value getMemory(LLVM::Builder &Builder, LLVM::Value ModCtx,

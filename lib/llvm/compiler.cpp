@@ -568,6 +568,9 @@ void Compiler::compile(const AST::TagSection &TagSec) noexcept {
 
 void Compiler::compileSections(const AST::Module &Module,
                                bool DeclarationsOnly) noexcept {
+  if (Conf.getStatisticsConfigure().isCostMeasuring()) {
+    Context->compileChargeGas();
+  }
   // Compile Function Types
   compile(Module.getTypeSection(), DeclarationsOnly);
   // Compile ImportSection
@@ -675,7 +678,6 @@ Expect<void> Compiler::compileFunctionBody(uint32_t LocalFuncIndex) noexcept {
   FunctionCompiler FC(*Context, F, Locals, Type.second.size(),
                       Conf.getCompilerConfigure().isInterruptible(),
                       Conf.getStatisticsConfigure().isInstructionCounting(),
-                      Conf.getStatisticsConfigure().isCostMeasuring(),
                       Conf.getRuntimeConfigure().getRunMode() ==
                           RunMode::LazyJIT,
                       !IsSmallLeaf);

@@ -17,8 +17,8 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
                                    LLVM::FunctionCallee F,
                                    Span<const ValType> Locals,
                                    size_t ReturnArity, bool Interruptible,
-                                   bool InstructionCounting, bool GasMeasuring,
-                                   bool IsLazyJIT, bool StackCheck) noexcept
+                                   bool InstructionCounting, bool IsLazyJIT,
+                                   bool StackCheck) noexcept
     : Context(Context), LLContext(Context.LLContext), ReturnArity(ReturnArity),
       Interruptible(Interruptible), IsLazyJIT(IsLazyJIT), F(F),
       Builder(LLContext) {
@@ -40,9 +40,6 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
     if (InstructionCounting) {
       LocalInstrCount = Builder.createAlloca(Context.Int64Ty);
     }
-    if (GasMeasuring) {
-      LocalGas = Builder.createAlloca(Context.Int64Ty);
-    }
     CalleeCtxSlot = Builder.createAlloca(Context.ModCtxPtrTy);
     TmpValues = Builder.createArray(1, LLVM::kValSize);
     TmpValuesSize = 1;
@@ -63,9 +60,6 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
 
     if (LocalInstrCount) {
       Builder.createStore(LLContext.getInt64(0), LocalInstrCount);
-    }
-    if (LocalGas) {
-      Builder.createStore(LLContext.getInt64(0), LocalGas);
     }
     auto LocalIt = Local.begin();
     for (LLVM::Value Arg = F.Fn.getFirstParam().getNextParam().getNextParam();
@@ -121,8 +115,9 @@ Expect<void> FunctionCompiler::compile(
 
   for (auto &[Error, BB] : TrapBB) {
     Builder.positionAtEnd(BB);
-    updateInstrCount();
-    updateGasAtTrap();
+    if (Error != ErrCode::Value::CallStackExhausted) {
+      updateInstrCount();
+    }
     auto CallTrap = Builder.createCall(
         Context.Trap, {LLContext.getInt32(static_cast<uint32_t>(Error))});
     CallTrap.addCallSiteAttribute(Context.NoReturn);
@@ -134,7 +129,6 @@ Expect<void> FunctionCompiler::compile(
     // set; the caller never reads the results.
     Builder.positionAtEnd(UnwindBB);
     updateInstrCount();
-    updateGasAtTrap();
     auto Ty = F.Ty.getReturnType();
     if (Ty.isVoidTy()) {
       Builder.createRetVoid();
@@ -143,6 +137,37 @@ Expect<void> FunctionCompiler::compile(
     }
   }
   return {};
+}
+
+static bool isBranchTarget(OpCode Code) noexcept {
+  return Code == OpCode::Loop || Code == OpCode::End;
+}
+
+static bool canContinueGasBatch(OpCode Code) noexcept {
+  switch (Code) {
+  case OpCode::Loop:
+  case OpCode::End:
+  case OpCode::Nop:
+  case OpCode::Drop:
+  case OpCode::Select:
+  case OpCode::Select_t:
+  case OpCode::Local__get:
+  case OpCode::Local__set:
+  case OpCode::Local__tee:
+  case OpCode::I32__const:
+  case OpCode::I64__const:
+  case OpCode::F32__const:
+  case OpCode::F64__const:
+  case OpCode::I32__add:
+  case OpCode::I32__sub:
+  case OpCode::I32__mul:
+  case OpCode::I64__add:
+  case OpCode::I64__sub:
+  case OpCode::I64__mul:
+    return true;
+  default:
+    return false;
+  }
 }
 
 Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
@@ -171,7 +196,6 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       }
       enterBlock(EndBlock, {}, {}, std::move(Args), std::move(Type));
       checkStop();
-      updateGas();
       return {};
     }
     case OpCode::Loop: {
@@ -202,8 +226,6 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
         }
       }
       enterBlock(Loop, EndLoop, {}, std::move(Args), std::move(Type));
-      checkStop();
-      updateGas();
       return {};
     }
     case OpCode::If: {
@@ -254,6 +276,8 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
     case OpCode::Else: {
       auto Entry = leaveBlock();
       Builder.positionAtEnd(Entry.ElseBlock);
+      const AST::InstrView Else{&Instr, 1};
+      accountInstructions(Else, batchCost(Else));
       enterBlock(Entry.JumpBlock, {}, {}, std::move(Entry.Args),
                  std::move(Entry.Type), std::move(Entry.ReturnPHI));
       return {};
@@ -278,12 +302,10 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       break;
     case OpCode::Throw:
       updateInstrCount();
-      updateGas();
       compileThrowOp(Instr.getTargetIndex());
       break;
     case OpCode::Throw_ref:
       updateInstrCount();
-      updateGas();
       compileThrowRefOp();
       break;
     case OpCode::Br: {
@@ -387,17 +409,14 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       break;
     case OpCode::Call:
       updateInstrCount();
-      updateGas();
       compileCallOp(Instr.getTargetIndex());
       break;
     case OpCode::Call_indirect:
       updateInstrCount();
-      updateGas();
       compileIndirectCallOp(Instr.getSourceIndex(), Instr.getTargetIndex());
       break;
     case OpCode::Return_call:
       updateInstrCount();
-      updateGas();
       compileReturnCallOp(Instr.getTargetIndex());
       setUnreachable();
       Builder.positionAtEnd(
@@ -405,7 +424,6 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       break;
     case OpCode::Return_call_indirect:
       updateInstrCount();
-      updateGas();
       compileReturnIndirectCallOp(Instr.getSourceIndex(),
                                   Instr.getTargetIndex());
       setUnreachable();
@@ -414,12 +432,10 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
       break;
     case OpCode::Call_ref:
       updateInstrCount();
-      updateGas();
       compileCallRefOp(Instr.getTargetIndex());
       break;
     case OpCode::Return_call_ref:
       updateInstrCount();
-      updateGas();
       compileReturnCallRefOp(Instr.getTargetIndex());
       setUnreachable();
       Builder.positionAtEnd(
@@ -1115,35 +1131,105 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
     return {};
   };
 
-  for (const auto &Instr : Instrs) {
-    // Update instruction count
-    if (LocalInstrCount) {
-      Builder.createStore(Builder.createAdd(Builder.createLoad(Context.Int64Ty,
-                                                               LocalInstrCount),
-                                            LLContext.getInt64(1)),
-                          LocalInstrCount);
+  while (!Instrs.empty()) {
+    const auto Code = Instrs.front().getOpCode();
+    if (Code == OpCode::End) {
+      EXPECTED_TRY(Dispatch(Instrs.front()));
     }
-    if (LocalGas) {
-      auto NewGas = Builder.createAdd(
-          Builder.createLoad(Context.Int64Ty, LocalGas),
-          Builder.createLoad(
-              Context.Int64Ty,
-              Builder.createConstInBoundsGEP2_64(
-                  LLVM::Type::getArrayType(Context.Int64Ty, UINT16_MAX + 1),
-                  Context.getCostTable(Builder, ExecCtx), 0,
-                  uint16_t(Instr.getOpCode()))));
-      Builder.createStore(NewGas, LocalGas);
+    size_t Size = 1;
+    if (Context.ChargeGas.Fn && !(Code == OpCode::Loop && Interruptible)) {
+      constexpr size_t MaxBatchSize = 16;
+      while (Size < Instrs.size() && Size < MaxBatchSize &&
+             canContinueGasBatch(Instrs[Size - 1].getOpCode()) &&
+             !isBranchTarget(Instrs[Size].getOpCode())) {
+        ++Size;
+      }
     }
-
-    // Make the instruction node according to Code.
-    EXPECTED_TRY(Dispatch(Instr));
+    const auto Batch = Instrs.first(Size);
+    const auto Cost = batchCost(Batch);
+    if (Code == OpCode::Loop) {
+      EXPECTED_TRY(Dispatch(Instrs.front()));
+    }
+    accountInstructions(Batch, Cost);
+    if (Code == OpCode::Loop) {
+      checkStop();
+    }
+    for (size_t I = isBranchTarget(Code) ? 1 : 0; I < Size; ++I) {
+      EXPECTED_TRY(Dispatch(Instrs[I]));
+    }
+    Instrs = Instrs.subspan(Size);
   }
   return {};
 }
 
+LLVM::Value FunctionCompiler::instructionCost(OpCode Code) noexcept {
+  auto Table = Context.getCostTable(Builder, ExecCtx);
+  auto Ptr = Builder.createConstInBoundsGEP2_64(
+      LLVM::Type::getArrayType(Context.Int64Ty, UINT16_MAX + 1), Table, 0,
+      static_cast<uint16_t>(Code));
+  return Builder.createZExt(Builder.createLoad(Context.Int64Ty, Ptr),
+                            Context.Int128Ty);
+}
+
+LLVM::Value FunctionCompiler::batchCost(AST::InstrView Instrs) noexcept {
+  if (!Context.ChargeGas.Fn) {
+    return {};
+  }
+  auto Sum = instructionCost(Instrs.front().getOpCode());
+  for (const auto &Instr : Instrs.subspan(1)) {
+    Sum = Builder.createAdd(Sum, instructionCost(Instr.getOpCode()));
+  }
+  return Sum;
+}
+
+void FunctionCompiler::accountInstructions(AST::InstrView Instrs,
+                                           LLVM::Value Cost) noexcept {
+  LLVM::Value Count;
+  if (LocalInstrCount) {
+    Count = Builder.createLoad(Context.Int64Ty, LocalInstrCount);
+  }
+  const auto Record = [&](size_t N) {
+    if (Count) {
+      Builder.createStore(Builder.createAdd(Count, LLContext.getInt64(N)),
+                          LocalInstrCount);
+    }
+  };
+  if (!Cost) {
+    Record(Instrs.size());
+    return;
+  }
+
+  auto Gas = Context.getGas(Builder, ExecCtx);
+  auto Limit = Context.getGasLimit(Builder, ExecCtx);
+  const auto Charge = [&](LLVM::Value Amount) {
+    return Builder.createLikely(
+        Builder.createCall(Context.ChargeGas, {Gas, Limit, Amount}));
+  };
+
+  LLVM::BasicBlock Done;
+  if (Instrs.size() > 1) {
+    Done = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_done");
+    auto Retry = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_retry");
+    Builder.createCondBr(Charge(Cost), Done, Retry);
+    Builder.positionAtEnd(Retry);
+  }
+  for (size_t I = 0; I < Instrs.size(); ++I) {
+    Record(I + 1);
+    auto Next = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_ok");
+    auto Amount = Done ? instructionCost(Instrs[I].getOpCode()) : Cost;
+    Builder.createCondBr(Charge(Amount), Next,
+                         getTrapBB(ErrCode::Value::CostLimitExceeded));
+    Builder.positionAtEnd(Next);
+  }
+  if (Done) {
+    Builder.createBr(Done);
+    Builder.positionAtEnd(Done);
+    Record(Instrs.size());
+  }
+}
+
 void FunctionCompiler::compileReturn() noexcept {
   updateInstrCount();
-  updateGas();
   if (ReturnArity == 0) {
     Builder.createRetVoid();
   } else if (ReturnArity > 1) {
@@ -1187,64 +1273,6 @@ void FunctionCompiler::updateInstrCount() noexcept {
   }
 }
 
-void FunctionCompiler::updateGas() noexcept {
-  if (LocalGas) {
-    auto CurrBB = Builder.getInsertBlock();
-    auto CheckBB = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_check");
-    auto OkBB = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_ok");
-    auto EndBB = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_end");
-
-    auto Cost = Builder.createLoad(Context.Int64Ty, LocalGas);
-    Cost.setAlignment(64);
-    auto GasPtr = Context.getGas(Builder, ExecCtx);
-    auto GasLimit = Context.getGasLimit(Builder, ExecCtx);
-    auto Gas = Builder.createLoad(Context.Int64Ty, GasPtr);
-    Gas.setAlignment(64);
-    Gas.setOrdering(LLVMAtomicOrderingMonotonic);
-    Builder.createBr(CheckBB);
-    Builder.positionAtEnd(CheckBB);
-
-    auto PHIOldGas = Builder.createPHI(Context.Int64Ty);
-    auto NewGas = Builder.createAdd(PHIOldGas, Cost);
-    auto IsGasRemain =
-        Builder.createLikely(Builder.createICmpULE(NewGas, GasLimit));
-    Builder.createCondBr(IsGasRemain, OkBB,
-                         getTrapBB(ErrCode::Value::CostLimitExceeded));
-    Builder.positionAtEnd(OkBB);
-
-    auto RGasAndSucceed = Builder.createAtomicCmpXchg(
-        GasPtr, PHIOldGas, NewGas, LLVMAtomicOrderingMonotonic,
-        LLVMAtomicOrderingMonotonic);
-#if LLVM_VERSION_MAJOR < 13
-#else
-    RGasAndSucceed.setAlignment(8);
-#endif
-    RGasAndSucceed.setWeak(true);
-    auto RGas = Builder.createExtractValue(RGasAndSucceed, 0);
-    auto Succeed = Builder.createExtractValue(RGasAndSucceed, 1);
-    Builder.createCondBr(Builder.createLikely(Succeed), EndBB, CheckBB);
-    Builder.positionAtEnd(EndBB);
-
-    Builder.createStore(LLContext.getInt64(0), LocalGas);
-
-    PHIOldGas.addIncoming(Gas, CurrBB);
-    PHIOldGas.addIncoming(RGas, OkBB);
-  }
-}
-
-void FunctionCompiler::updateGasAtTrap() noexcept {
-  if (LocalGas) {
-    auto Update [[maybe_unused]] = Builder.createAtomicRMW(
-        LLVMAtomicRMWBinOpAdd, Context.getGas(Builder, ExecCtx),
-        Builder.createLoad(Context.Int64Ty, LocalGas),
-        LLVMAtomicOrderingMonotonic);
-#if LLVM_VERSION_MAJOR < 13
-#else
-    Update.setAlignment(8);
-#endif
-  }
-}
-
 void FunctionCompiler::compileTryTableOp(
     const AST::Instruction &Instr) noexcept {
   const auto &TryDesc = Instr.getTryCatch();
@@ -1266,7 +1294,6 @@ void FunctionCompiler::compileTryTableOp(
     Builder.positionAtEnd(Block);
     enterBlock(EndBlock, {}, {}, std::move(Args), std::move(Type));
     checkStop();
-    updateGas();
     return;
   }
 
@@ -1363,7 +1390,6 @@ void FunctionCompiler::compileTryTableOp(
   enterBlock(EndBlock, {}, {}, std::move(Args), std::move(Type));
   ControlStack.back().TryDispatchBB = DispatchBB;
   checkStop();
-  updateGas();
 }
 
 void FunctionCompiler::compileThrowOp(const uint32_t TagIndex) noexcept {

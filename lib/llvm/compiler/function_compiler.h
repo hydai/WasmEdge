@@ -19,7 +19,7 @@ public:
   FunctionCompiler(LLVM::Compiler::CompileContext &Context,
                    LLVM::FunctionCallee F, Span<const ValType> Locals,
                    size_t ReturnArity, bool Interruptible,
-                   bool InstructionCounting, bool GasMeasuring, bool IsLazyJIT,
+                   bool InstructionCounting, bool IsLazyJIT,
                    bool StackCheck) noexcept;
 
   LLVM::BasicBlock getTrapBB(ErrCode::Value Error) noexcept;
@@ -69,11 +69,11 @@ public:
 
   void updateInstrCount() noexcept;
 
-  void updateGas() noexcept;
-
-  void updateGasAtTrap() noexcept;
-
 private:
+  LLVM::Value instructionCost(OpCode Code) noexcept;
+  LLVM::Value batchCost(AST::InstrView Instrs) noexcept;
+  void accountInstructions(AST::InstrView Instrs, LLVM::Value Cost) noexcept;
+
   void compileTryTableOp(const AST::Instruction &Instr) noexcept;
 
   void compileThrowOp(const uint32_t TagIndex) noexcept;
@@ -257,7 +257,6 @@ private:
   std::vector<std::pair<LLVM::Type, LLVM::Value>> Local;
   std::vector<LLVM::Value> Stack;
   LLVM::Value LocalInstrCount = nullptr;
-  LLVM::Value LocalGas = nullptr;
   // Entry-block slot reused by every call that resolves its callee at runtime.
   // Only entry-block allocas become static frame slots; one inside a loop body
   // grows the native stack on every iteration.

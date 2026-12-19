@@ -137,6 +137,59 @@ Compiler::CompileContext::CompileContext(LLVM::Context C, LLVM::Module &M,
   compileTrap();
 }
 
+void Compiler::CompileContext::compileChargeGas() noexcept {
+  ChargeGas.Ty = LLVM::Type::getFunctionType(LLContext.getInt1Ty(),
+                                             {Int64PtrTy, Int64Ty, Int128Ty});
+  auto Fn = LLModule.get().addFunction(ChargeGas.Ty, LLVMPrivateLinkage,
+                                       "charge_gas");
+  ChargeGas.Fn = Fn;
+  Fn.setDSOLocal(true);
+  Fn.addFnAttr(NoStackArgProbe);
+  Fn.addFnAttr(StrictFP);
+  Fn.addFnAttr(UWTable);
+  Fn.addFnAttr(NoInline);
+
+  auto Total = Fn.getFirstParam();
+  auto Limit = Total.getNextParam();
+  auto Cost = Limit.getNextParam();
+  auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
+  auto Check = LLVM::BasicBlock::create(LLContext, Fn, "check");
+  auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "commit");
+  auto Success = LLVM::BasicBlock::create(LLContext, Fn, "success");
+  auto Fail = LLVM::BasicBlock::create(LLContext, Fn, "fail");
+  LLVM::Builder Builder(LLContext);
+  Builder.positionAtEnd(Entry);
+  auto Initial = Builder.createLoad(Int64Ty, Total);
+  Initial.setAlignment(8);
+  Initial.setOrdering(LLVMAtomicOrderingMonotonic);
+  Builder.createBr(Check);
+
+  Builder.positionAtEnd(Check);
+  auto Old = Builder.createPHI(Int64Ty);
+  Old.addIncoming(Initial, Entry);
+  auto New = Builder.createAdd(Builder.createZExt(Old, Int128Ty), Cost);
+  auto Fits = Builder.createICmpULE(New, Builder.createZExt(Limit, Int128Ty));
+  Builder.createCondBr(Builder.createLikely(Fits), Commit, Fail);
+
+  Builder.positionAtEnd(Commit);
+  auto Updated = Builder.createAtomicCmpXchg(
+      Total, Old, Builder.createTrunc(New, Int64Ty),
+      LLVMAtomicOrderingMonotonic, LLVMAtomicOrderingMonotonic);
+#if LLVM_VERSION_MAJOR >= 13
+  Updated.setAlignment(8);
+#endif
+  Updated.setWeak(true);
+  Old.addIncoming(Builder.createExtractValue(Updated, 0), Commit);
+  Builder.createCondBr(
+      Builder.createLikely(Builder.createExtractValue(Updated, 1)), Success,
+      Check);
+
+  Builder.positionAtEnd(Success);
+  Builder.createRet(LLContext.getTrue());
+  Builder.positionAtEnd(Fail);
+  Builder.createRet(LLContext.getFalse());
+}
+
 bool isVoidReturn(Span<const ValType> ValTypes) noexcept {
   return ValTypes.empty();
 }
