@@ -582,6 +582,7 @@ Expect<void *> Executor::proxyTableGetFuncSymbol(
     return nullptr;
   }
   if (FuncInst->getModule() != ModInst) {
+    EXPECTED_TRY(Meter.check(FuncInst->getSymbol().getExecutable()));
     *CalleeCtxOut =
         &const_cast<Runtime::Instance::ModuleInstance *>(FuncInst->getModule())
              ->ModCtx;
@@ -596,20 +597,15 @@ Expect<void *> Executor::proxyRefGetFuncSymbol(
   *CalleeCtxOut = nullptr;
   const auto *FuncInst = retrieveFuncRef(Ref);
   assuming(FuncInst);
-  if (likely(FuncInst->isCompiledFunction())) {
-    if (FuncInst->getModule() != ModInst) {
-      *CalleeCtxOut = &const_cast<Runtime::Instance::ModuleInstance *>(
-                           FuncInst->getModule())
-                           ->ModCtx;
-    }
-    return FuncInst->getSymbol().get();
+  if (unlikely(!FuncInst->isCompiledFunction())) {
+    EXPECTED_TRY(checkLazyCompilation(FuncInst));
   }
-  EXPECTED_TRY(checkLazyCompilation(FuncInst));
 
   if (unlikely(!FuncInst->isCompiledFunction())) {
     return nullptr;
   }
   if (FuncInst->getModule() != ModInst) {
+    EXPECTED_TRY(Meter.check(FuncInst->getSymbol().getExecutable()));
     *CalleeCtxOut =
         &const_cast<Runtime::Instance::ModuleInstance *>(FuncInst->getModule())
              ->ModCtx;
@@ -622,14 +618,13 @@ Expect<void *> Executor::proxyFuncGetFuncSymbol(
     const uint32_t FuncIdx) noexcept {
   const auto *FuncInst = getFuncInstByIdx(ModInst, FuncIdx);
   assuming(FuncInst);
-  if (likely(FuncInst->isCompiledFunction())) {
-    return FuncInst->getSymbol().get();
-  }
-  EXPECTED_TRY(checkLazyCompilation(FuncInst));
-
   if (unlikely(!FuncInst->isCompiledFunction())) {
-    return nullptr;
+    EXPECTED_TRY(checkLazyCompilation(FuncInst));
+    if (!FuncInst->isCompiledFunction()) {
+      return nullptr;
+    }
   }
+  EXPECTED_TRY(Meter.check(FuncInst->getSymbol().getExecutable()));
   return FuncInst->getSymbol().get();
 }
 

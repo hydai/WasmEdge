@@ -78,9 +78,9 @@ static WasmEdge::Expect<LLVM::OrcLLJIT> createTunedLazyLLJIT() noexcept {
 
 namespace WasmEdge::LLVM {
 
-JITLibrary::JITLibrary(std::shared_ptr<LLVM::OrcLLJIT> JIT,
-                       bool IsLazy) noexcept
-    : J(std::move(JIT)), IsLazy(IsLazy) {}
+JITLibrary::JITLibrary(std::shared_ptr<LLVM::OrcLLJIT> JIT, bool IsLazy,
+                       AOT::Metering M) noexcept
+    : Executable(M), J(std::move(JIT)), IsLazy(IsLazy) {}
 
 JITLibrary::~JITLibrary() noexcept {}
 
@@ -191,12 +191,16 @@ Expect<std::shared_ptr<Executable>> JIT::loadImpl(Data &D,
   }
 
   return std::make_shared<JITLibrary>(
-      std::make_shared<OrcLLJIT>(std::move(LLJITInstance)), IsLazy);
+      std::make_shared<OrcLLJIT>(std::move(LLJITInstance)), IsLazy,
+      D.extract().Metering);
 }
 
 Expect<std::vector<WasmFunctionCodeAddress>>
 JIT::add(JITLibrary &Lib, Data &D,
          Span<const uint32_t> GlobalFuncIndices) noexcept {
+  if (D.extract().Metering.encode() != Lib.getMetering().encode()) {
+    return Unexpect(ErrCode::Value::InvalidAOTConfigure);
+  }
   if (GlobalFuncIndices.empty()) {
     spdlog::error("JIT::add: empty function index list"sv);
     return Unexpect(ErrCode::Value::LazyCompilationError);

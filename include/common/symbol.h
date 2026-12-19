@@ -47,6 +47,7 @@ public:
     return Pointer(std::forward<ArgT>(Args)...);
   }
 
+  const Executable *getExecutable() const noexcept { return Library.get(); }
   auto get() const noexcept { return Pointer; }
   auto deref() & { return Symbol<std::remove_pointer_t<T>>(Library, *Pointer); }
   auto deref() && {

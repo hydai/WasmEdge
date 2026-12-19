@@ -386,6 +386,13 @@ Expect<void> Loader::loadSection(FileMgr &VecMgr, AST::AOTSection &Sec) {
     }));
     std::get<3>(Section) = std::move(Data);
   }
+  if (VecMgr.getRemainSize() != 0) {
+    EXPECTED_TRY(auto Word, VecMgr.readU32());
+    if (VecMgr.getRemainSize() != 0) {
+      return Unexpect(ErrCode::Value::MalformedSection);
+    }
+    Sec.setMetering(AOT::Metering(Word));
+  }
   return {};
 }
 

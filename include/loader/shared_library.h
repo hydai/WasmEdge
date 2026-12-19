@@ -75,6 +75,11 @@ public:
     return Result;
   }
 
+  void loadMetering() noexcept {
+    const auto Word = get<const uint32_t>("wasmedge.metering");
+    Metering = AOT::Metering(Word ? *Word : 0);
+  }
+
   /// Read embedded Wasm binary.
   Expect<std::vector<Byte>> getWasm() noexcept {
     const auto Size = get<uint32_t>("wasm.size");

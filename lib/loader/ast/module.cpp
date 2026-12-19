@@ -234,7 +234,7 @@ Expect<void> Loader::loadModuleAOT(AST::AOTSection &AOTSection) {
   // This loop checks whether the input is a universal WASM.
   // Therefore, if the configuration is set to force interpreter mode, skip
   // this.
-  while (WASMType != InputType::SharedLibrary) {
+  while (true) {
     // This loop only scans custom sections and reads the AOT section.
     // For other general errors, break and handle them in the sequential
     // parsing below.

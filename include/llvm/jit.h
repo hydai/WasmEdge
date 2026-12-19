@@ -33,7 +33,8 @@ class OrcLLJIT;
 
 class JITLibrary : public Executable {
 public:
-  JITLibrary(std::shared_ptr<OrcLLJIT> JIT, bool IsLazy = false) noexcept;
+  JITLibrary(std::shared_ptr<OrcLLJIT> JIT, bool IsLazy = false,
+             AOT::Metering M = {}) noexcept;
   ~JITLibrary() noexcept override;
 
   Symbol<const IntrinsicsTable *> getIntrinsics() noexcept override;

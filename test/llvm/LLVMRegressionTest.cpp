@@ -346,6 +346,120 @@ TEST(LLVMRegressionTest, MeteringRunsWithStatisticsOff) {
   }
 }
 
+TEST(LLVMRegressionTest, MeteringCapabilities) {
+  // Test matching compiled instrumentation to the executor.
+  //
+  //   1.  Use native code only when it covers the requested counters.
+  //   2.  Ignore unfamiliar charging rules in a universal artifact.
+  //   3.  Reject incompatible code passed to a separate executor.
+  //   4.  Reject calls into an unmetered instance from a metered one.
+
+  // The global initializer and the read function each cost two.
+  for (const auto Format : {CompilerConfigure::OutputFormat::Wasm,
+                            CompilerConfigure::OutputFormat::Native}) {
+    for (unsigned Built = 0; Built < 4; ++Built) {
+      SCOPED_TRACE(Built);
+      const ScopedTempFile File("MeteringCapabilities",
+                                Format == CompilerConfigure::OutputFormat::Wasm
+                                    ? ".wasm"
+                                    : WASMEDGE_LIB_EXTENSION);
+      Configure Build;
+      Build.getStatisticsConfigure().setInstructionCounting(Built & 1);
+      Build.getStatisticsConfigure().setCostMeasuring(Built & 2);
+      auto Mod = Loader::Loader(Build).parseModule(CrossModuleCalleeWasm);
+      ASSERT_TRUE(Mod);
+      ASSERT_TRUE(Validator::Validator(Build).validate(**Mod));
+      auto Data = LLVM::Compiler(Build).compile(**Mod);
+      ASSERT_TRUE(Data);
+      Configure Output;
+      Output.getCompilerConfigure().setOutputFormat(Format);
+      ASSERT_TRUE(LLVM::CodeGen(Output).codegen(CrossModuleCalleeWasm,
+                                                std::move(*Data), File.get()));
+
+      for (unsigned Requested = 0; Requested < 4; ++Requested) {
+        SCOPED_TRACE(Requested);
+        Configure Run;
+        Run.getRuntimeConfigure().setRunMode(RunMode::AOT);
+        auto &Options = Run.getStatisticsConfigure();
+        Options.setInstructionCounting(Requested & 1);
+        Options.setCostMeasuring(Requested & 2);
+        Options.setCostLimit(3);
+        Options.setTimeMeasuring(true);
+        VM::VM VM(Run);
+        ASSERT_TRUE(VM.loadWasm(File.get()));
+        ASSERT_TRUE(VM.validate());
+        ASSERT_TRUE(VM.instantiate());
+        const auto *Func = VM.getActiveModule()->findFuncExports("read");
+        ASSERT_NE(Func, nullptr);
+        EXPECT_EQ(Func->isCompiledFunction(), (Built & Requested) == Requested);
+        auto Res = VM.execute("read");
+        if (Requested & 2) {
+          ASSERT_FALSE(Res);
+          EXPECT_EQ(Res.error(), ErrCode::Value::CostLimitExceeded);
+        } else {
+          ASSERT_TRUE(Res);
+          ASSERT_EQ(Res->size(), 1u);
+          EXPECT_EQ((*Res)[0].first.get<uint32_t>(), 187u);
+        }
+        EXPECT_EQ(VM.getStatistics().getInstrCount(), Requested & 1 ? 4U : 0U);
+        EXPECT_EQ(VM.getStatistics().getTotalCost(), Requested & 2 ? 3U : 0U);
+      }
+
+      // Change the version in the final ULEB128 word, retaining both flags.
+      if (Format == CompilerConfigure::OutputFormat::Wasm && Built == 3) {
+        auto Bytes = Loader::Loader::loadFile(File.get());
+        ASSERT_TRUE(Bytes);
+        ASSERT_FALSE(Bytes->empty());
+        Bytes->back() ^= 0x40U;
+        Build.getRuntimeConfigure().setRunMode(RunMode::AOT);
+        VM::VM VM(Build);
+        ASSERT_TRUE(VM.loadWasm(*Bytes));
+        ASSERT_TRUE(VM.validate());
+        ASSERT_TRUE(VM.instantiate());
+        const auto *Func = VM.getActiveModule()->findFuncExports("read");
+        ASSERT_NE(Func, nullptr);
+        EXPECT_TRUE(Func->isWasmFunction());
+      }
+    }
+  }
+
+  // Hand an unmetered AST and its compiled function to another executor.
+  Configure Plain;
+  auto Callee = compileToJIT(Plain, CrossModuleCalleeWasm);
+  ASSERT_NE(Callee, nullptr);
+  Configure Metered;
+  Metered.getStatisticsConfigure().setCostMeasuring(true);
+  Statistics::Statistics Stats;
+  Executor::Executor Exec(Metered, &Stats);
+  Runtime::StoreManager Store;
+  auto Rejected = Exec.instantiateModule(Store, *Callee);
+  ASSERT_FALSE(Rejected);
+  EXPECT_EQ(Rejected.error(), ErrCode::Value::InvalidAOTConfigure);
+  Executor::Executor Owner(Plain);
+  auto Instance = Owner.registerModule(Store, *Callee, "callee");
+  ASSERT_TRUE(Instance);
+  const auto *Read = (*Instance)->findFuncExports("read");
+  ASSERT_NE(Read, nullptr);
+  auto Res = Exec.invoke(Read, {}, {});
+  ASSERT_FALSE(Res);
+  EXPECT_EQ(Res.error(), ErrCode::Value::InvalidAOTConfigure);
+  EXPECT_EQ(Stats.getTotalCost(), 0U);
+
+  // Cross-module calls can also enter compiled code through the intrinsics.
+  auto Caller = compileToJIT(Metered, CrossModuleCallerWasm);
+  ASSERT_NE(Caller, nullptr);
+  auto Mod = Exec.instantiateModule(Store, *Caller);
+  ASSERT_TRUE(Mod);
+  for (const auto Name : {"run_direct", "run_indirect", "run_ref"}) {
+    SCOPED_TRACE(Name);
+    const auto *Func = (*Mod)->findFuncExports(Name);
+    ASSERT_NE(Func, nullptr);
+    auto Result = Exec.invoke(Func, {}, {});
+    ASSERT_FALSE(Result);
+    EXPECT_EQ(Result.error(), ErrCode::Value::InvalidAOTConfigure);
+  }
+}
+
 TEST(LLVMRegressionTest, BranchMetering) {
   // Test control flow and gas limits in each execution engine.
   //

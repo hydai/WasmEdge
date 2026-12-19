@@ -18,6 +18,10 @@ Expect<void>
 Executor::instantiateModule(const CoreModuleFinder &ModuleFinder,
                             Runtime::Instance::ModuleInstance &ModInst,
                             const AST::Module &Mod) {
+  if (Mod.getSymbol()) {
+    EXPECTED_TRY(Meter.check(Mod.getSymbol().getExecutable()));
+  }
+
   // Create the stack manager.
   Runtime::StackManager StackMgr;
 

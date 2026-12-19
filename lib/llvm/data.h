@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 #pragma once
 
+#include "aot/version.h"
 #include "llvm.h"
 #include "llvm/data.h"
 
@@ -16,6 +17,7 @@ struct WasmEdge::LLVM::Data::DataContext {
   LLVM::Context getLLContext() noexcept { return LLContext; }
   LLVM::OrcThreadSafeContext &getTSContext() noexcept { return TSContext; }
 #endif
+  AOT::Metering Metering;
   LLVM::Module LLModule;
   LLVM::TargetMachine TM;
   DataContext() noexcept : LLModule(getLLContext(), "wasm") {}

@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include "aot/version.h"
 #include "common/defines.h"
 #include "common/symbol.h"
 #include "common/types.h"
@@ -32,7 +33,8 @@ class Executable : public std::enable_shared_from_this<Executable> {
   Executable &operator=(Executable &&) = delete;
 
 public:
-  Executable() noexcept = default;
+  explicit Executable(AOT::Metering M = {}) noexcept : Metering(M) {}
+  AOT::Metering getMetering() const noexcept { return Metering; }
   virtual ~Executable() noexcept = default;
 
   /// Function type wrapper for symbols.
@@ -90,6 +92,8 @@ public:
                                              size_t Size) noexcept = 0;
 
 protected:
+  AOT::Metering Metering;
+
   template <typename T> Symbol<T> createSymbol(T *Pointer) const noexcept {
     return Symbol<T>(shared_from_this(), Pointer);
   }

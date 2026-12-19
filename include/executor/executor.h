@@ -1162,6 +1162,17 @@ private:
       }
     }
 
+    Expect<void> check(const Executable *Exec) const noexcept {
+      if (!InstrCount && !Budget) {
+        return {};
+      }
+      if (unlikely(!Exec || !Exec->getMetering().supports(InstrCount != nullptr,
+                                                          Budget != nullptr))) {
+        return Unexpect(ErrCode::Value::InvalidAOTConfigure);
+      }
+      return {};
+    }
+
     bool account(OpCode Code) const noexcept {
       if (InstrCount) {
         InstrCount->fetch_add(1, std::memory_order_relaxed);

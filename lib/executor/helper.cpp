@@ -228,6 +228,7 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     const AST::InstrView::iterator Continuation = StackMgr.popFrame();
     return IsTailCall ? Continuation + 1 : Continuation;
   } else if (Func.isCompiledFunction()) {
+    EXPECTED_TRY(Meter.check(Func.getSymbol().getExecutable()));
     // Compiled function case: Execute the function and jump to the
     // continuation.
 

@@ -324,7 +324,7 @@ private:
   // Load component or module unit.
   Expect<std::variant<std::unique_ptr<AST::Component::Component>,
                       std::unique_ptr<AST::Module>>>
-  loadUnit();
+  loadUnit(std::shared_ptr<SharedLibrary> Library = {});
 
   // Load magic header or preamble.
   Expect<std::pair<std::vector<Byte>, std::vector<Byte>>> loadPreamble();

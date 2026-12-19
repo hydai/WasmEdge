@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include "aot/version.h"
 #include "ast/description.h"
 #include "ast/segment.h"
 
@@ -249,6 +250,9 @@ public:
   uint32_t getVersion() const noexcept { return Version; }
   void setVersion(uint32_t Ver) noexcept { Version = Ver; }
 
+  AOT::Metering getMetering() const noexcept { return Metering; }
+  void setMetering(AOT::Metering M) noexcept { Metering = M; }
+
   /// Getter and setter for OS type.
   uint8_t getOSType() const noexcept { return OSType; }
   void setOSType(uint8_t Type) noexcept { OSType = Type; }
@@ -287,6 +291,7 @@ private:
   /// \name Data of AOTSection.
   /// @{
   uint32_t Version = 0;
+  AOT::Metering Metering;
   uint8_t OSType = 0;
   uint8_t ArchType = 0;
   uint64_t VersionAddress = 0;
