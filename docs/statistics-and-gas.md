@@ -265,16 +265,26 @@ concurrent changes to the table, timer or configuration. Rebuild C++
 callers that embed an execution budget or statistics object because the
 additional word changes their size. C callers use opaque handles.
 
-On macOS arm64 the shared path starts with a strong compare-and-exchange.
-Each interpreter dispatch loop starts with eight immediate retries.
-Each gas-metered compiled function starts with four because a single
-charge can cover several instructions. A charge consumes one retry
-only when another write changes the expected value on the first
-exchange. Once the allowance runs out, the first collision on each
-subsequent charge issues 6,144 Arm `YIELD` hints. Direct charges
-outside these loops keep the previous delay of 4,096 hints. The
-allowance lives on the stack, so a long call cannot spend the
-allowance of another call.
+On macOS arm64 a shared charge starts with a strong compare-and-exchange.
+Only a failed first exchange counts as a collision. Each interpreter
+dispatch loop and each gas-metered compiled function keeps its own
+countdown on the stack. A compiled charge can cover several instructions,
+so it reaches the longer delay in fewer collisions.
+
+| Action | Interpreter collision number | Compiled collision number |
+| --- | ---: | ---: |
+| Retry immediately | 1–4 | 1–2 |
+| Short wait | 5–8 | 3–4 |
+| Sustained contention | 9 onward | 5 onward |
+
+The short wait issues 4,096 Arm `YIELD` hints in the interpreter and
+2,048 in compiled code. Once the countdown reaches zero, each further
+collision uses 6,144 hints for at most two active writers or
+8,192 for three or more. The writer count excludes the ownership and
+exposure flags. It can change during a wait and affects only the
+number of hints. Successful charges leave the countdown unchanged.
+Direct charges outside these loops retain their fixed delay of 4,096
+hints.
 
 After a collision, reload the total and recheck the limit. Later attempts
 on the same charge use the value returned by the failed exchange without
@@ -596,7 +606,7 @@ count down from 1,024. A call with `n` iterations costs `6 * n + 2`
 units. The group must exhaust the exact shared limit.
 
 ```sh
-python3 utils/statistics/latency.py build/statistics-before-round6 build \
+python3 utils/statistics/latency.py build/statistics-before-round7 build \
   --rounds 16 --output build/mixed-calls
 ```
 
@@ -604,13 +614,18 @@ Use `--short-iterations` for the first worker and `--long-iterations` for
 the others. Use the same value for both to measure equal-length calls.
 For example, repeat the command with
 `--short-iterations 32 --long-iterations 32 --output build/equal-calls`.
-Each round runs both builds in alternating order. The script prints the
-median of the first worker's per-round p99 values in microseconds.
+Each round runs both builds in alternating order. The script prints two
+medians across rounds, the first worker's p99 and the highest p99 among
+the workers in each group. In a mixed run the second number can come from
+a worker doing more work. Use equal lengths to compare workers directly.
 `samples.csv` records p50, p95, p99, maximum call time, the first
 worker's completion time and group completion time in nanoseconds.
-The last two include scheduling after release. Each worker issues its
-next call as soon as the last one finishes. These measurements exclude
-queueing before invocation and give no upper bound on request latency.
+`workers.csv` gives the same call percentiles, maximum call time and
+completion time for each worker. Worker zero runs the short loop.
+The group finishes when the last worker finishes. Completion times
+include scheduling after release. Each worker issues its next call as
+soon as the last one finishes. These measurements exclude queueing before
+invocation and give no upper bound on request latency.
 
 #### Local workload results before optimization
 
@@ -1537,15 +1552,176 @@ passed 50 repetitions. We checked 3,168 version and flag combinations,
 the affected runtime sources with the Apple-specific branches disabled
 in a syntax-only check. Native measurements here cover macOS arm64.
 
+#### Adaptive delays on shared gas charges
+
+We compared `10261a72b` with `0321ba513` on the same macOS arm64
+host using Apple Clang 21 and LLVM 23.1.7 in Release mode without LTO.
+The previous runtime retried the first eight interpreter collisions
+or four compiled collisions immediately, then issued 6,144 hints for
+each contested charge. Both builds use the same charging rules. We
+checked the library and source hashes and compiled AOT modules for each
+build separately.
+
+We tried increasing delays exponentially, polling the counter between
+short waits, counting executed instructions and waiting on consecutive
+failed exchanges. In short trials, waiting earlier often reduced p99
+for equal calls but also delayed a short call running alongside long
+ones. Polling could increase the time for the group to finish.
+
+The first version, `c7fc88a67`, added an intermediate delay and used
+8,192 hints for sustained contention. With four workers each running
+32 iterations, group time fell 6–11% across engines. With two workers
+and 1,024 iterations the first worker's p99 rose from 33.40 to 43.38
+microseconds on JIT and from 34.87 to 42.96 on AOT. In a six-round
+trial on the JIT workload, limiting the delay to 4,096 hints with two
+writers reduced the highest worker p99 by 31% but increased group time
+by 13%. We chose 6,144 for at most two writers and kept 8,192 for
+larger groups. The policy reads the existing writer count after a
+collision and adds no shared state or clock reads.
+
+For the final comparison we used `c70464092` to record all workers.
+Each made 1,024 calls. We alternated build order for 16 rounds at
+each of three equal lengths (32, 128 and 1,024) and two mixed lengths
+(1 or 32 against 1,024). We ran eight rounds each for one iteration
+per worker and for eight against 1,024. All 1,536 groups exhausted
+the exact budget across 4,718,592 calls. Each ratio below is the
+median of paired candidate times divided by baseline times. Smaller
+values indicate less time.
+
+For equal calls, each pair of columns shows the highest per-worker
+p99 in the group and the time until the last worker finished. The first
+three pairs use four workers. The last uses two.
+
+| Engine | 32 p99 | Group | 128 p99 | Group | 1,024 p99 | Group | 1,024 p99 (two) | Group |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 0.99 | 0.91 | 0.78 | 0.94 | 0.97 | 0.92 | 0.81 | 0.86 |
+| JIT | 1.05 | 0.97 | 0.92 | 1.01 | 1.12 | 0.93 | 0.84 | 0.98 |
+| AOT | 1.03 | 0.92 | 0.87 | 1.01 | 1.14 | 0.95 | 0.81 | 0.95 |
+| LazyJIT | 1.20 | 0.97 | 0.93 | 0.98 | 1.18 | 0.97 | 0.96 | 1.01 |
+
+With two workers running 1,024 iterations, the highest p99 fell
+from 40.27 to 33.19 microseconds on JIT and from 36.90 to 30.52 on
+AOT. The interquartile ranges of the paired ratios were 0.75–1.08
+and 0.75–0.85 respectively. With four workers, the compiled engines
+finished the group sooner but had a higher p99 at that length.
+
+The mixed runs below used four workers. Worker zero ran one or 32
+iterations per call and the other three ran 1,024. Each set of three
+columns shows worker zero's p99, the highest p99 and group time.
+
+| Engine | 1 short | Highest | Group | 32 short | Highest | Group |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 0.98 | 0.97 | 0.94 | 1.13 | 1.00 | 0.96 |
+| JIT | 1.09 | 1.08 | 0.93 | 0.78 | 1.13 | 0.95 |
+| AOT | 1.03 | 1.05 | 0.94 | 0.77 | 1.16 | 0.93 |
+| LazyJIT | 0.96 | 1.21 | 0.95 | 0.88 | 1.21 | 0.96 |
+
+The cost to long calls was clearest on LazyJIT. With four workers
+and short calls of one, eight and 32 iterations, the highest p99
+ratios were 1.21, 1.23 and 1.21. Their lower quartiles were 1.17,
+1.19 and 1.15. For equal calls of 1,024 iterations, the highest p99
+rose from 75.98 to 89.58 microseconds.
+
+A separate run used a single runner with the previous library and
+two runs of the new library. We rotated through the six orders twice
+for equal lengths of 32, 128 and 1,024 and for 32 against 1,024.
+All 1,152 groups matched their budgets. With two workers running 1,024
+iterations, the highest p99 ratios were 0.81 on JIT and 0.83 on AOT.
+With four workers running 32 against 1,024 the highest p99 rose again,
+to 1.21 on JIT, 1.19 on AOT and 1.18 on LazyJIT. Their same-build
+controls were 0.93, 0.91 and 1.04. Deployments sensitive to the
+latency of the longest calls should measure it separately from group
+throughput.
+
+We repeated the six-export, four-worker comparison at 4,096 iterations
+with five profiles including custom weights. We ran six rounds of six
+samples per build with a shared budget and four rounds of four samples
+with private budgets. All 8,640 shared and 3,840 private samples passed
+the result and counter checks. None of the 120 shared cases had a
+lower quartile above 1.10 relative to `0321ba513`. The table gives
+median ratios across the six exports.
+
+| Engine | Shared gas | Shared gas and statistics | Shared custom weights | Private gas |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 0.87 | 1.01 | 0.95 | 1.01 |
+| JIT | 0.93 | 0.88 | 0.91 | 1.03 |
+| AOT | 0.91 | 0.91 | 0.92 | 1.03 |
+| LazyJIT | 0.92 | 0.92 | 0.93 | 1.00 |
+
+With a single worker we compared against the original runtime
+`eaa304d3f` for 12 rounds of seven samples, against `0321ba513` for
+ten rounds of seven and against the same build for six rounds of five.
+The table gives median steady-state ratios against the original runtime.
+
+| Engine | Neither | Statistics | Gas | Gas and statistics |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 0.99 | 0.98 | 0.72 | 0.78 |
+| JIT | 1.00 | 1.00 | 0.76 | 0.91 |
+| AOT | 1.01 | 1.00 | 0.80 | 0.93 |
+| LazyJIT | 1.00 | 1.00 | 0.53 | 0.77 |
+
+With both features enabled, sorting still took 1.15 times as long
+on JIT and 1.65 times as long on AOT as the original runtime. JIT
+setup took 1.47 times as long with gas alone and 1.44 with both
+features. Relative to `0321ba513`, the AOT modules grew from 12,349
+to 12,573 bytes with gas and from 12,785 to 13,045 with both features.
+The modules without gas were byte-identical across those builds.
+
+Against `0321ba513`, each of the 16 single-worker medians across
+exports was within 1% of parity. One of the 96 cases crossed the
+lower-quartile threshold, the AOT branch with gas and statistics
+at 1.14. No case crossed the threshold in the same-build control,
+the 72 extra profile cases or the 96 longer workloads.
+
+With private budgets, AOT memory access with both features disabled
+and LazyJIT host calls with custom weights measured 1.12 and 1.23.
+We repeated these two exports and the AOT branch separately using a
+single runner per layout. Each of 18 rounds took nine samples per
+build, rotating through all six orders of one previous build and two
+runs on the new build. The three ratios were 0.95, 1.07 and 1.08.
+The same-build controls measured 1.01, 0.93 and 1.00 respectively.
+The AOT branch remains worth checking in the full sequence.
+
+We repeated the AOT branch with both compilers and both runtimes
+using one runner, seven samples per combination and all 24 orderings.
+We tested the complete export sequence and the branch alone. In the
+full sequence, changing the compiler while keeping the old or new
+runtime fixed gave ratios of 1.065 and 1.048. Changing only the runtime
+gave 1.002 with the previous module and 1.006 with the new one.
+Changing both gave 1.083 in the full sequence and 1.039 on the branch
+alone. This suggests a contribution from the generated code, with
+substantial run-to-run variation. The original 1.14 ratio did not
+repeat consistently.
+
+All 320 sort cases passed the counter and result checks, including the
+independent calculation for weighted gas. The statistics-only LazyJIT
+case with 1,024 ascending values measured 1.16. A repeat of 12 rounds
+with seven samples gave 0.97 and the same-build control gave 1.01.
+
+The final runtime passed 14 affected CTest targets with LLVM and seven
+without. We ran 480 selected spec cases in six modes. `Cost`,
+`ChargeBackoff`, `BudgetHandoff` and `LoopTailMetering` passed 50
+repetitions each. The additional checks covered 3,168 version and
+flag combinations, 1,000 mixed groups, 400 cross-thread callbacks and
+48,264 budget comparisons across 120 AOT compiler configurations.
+
+We inspected the countdown module's LLVM IR at all six optimization
+levels with each combination of instruction counting and gas. The
+46 retry sites in the metered outputs masked the writer flags,
+selected the three delays and reloaded the total. There were no
+delay hints in the other outputs. We compiled the affected runtime
+sources with the Apple-specific branches disabled for a syntax check.
+The native measurements cover macOS arm64.
+
 ### Regression coverage
 
 | Existing test | What to verify |
 | --- | --- |
-| [StatisticsTest](../test/common/StatisticsTest.cpp) | Limit copies, overflow, shared charges, concurrent overflow checks, table isolation and clear |
+| [StatisticsTest](../test/common/StatisticsTest.cpp) | Limit copies, overflow, shared charges, concurrent overflow checks, delay transitions, writer flags, table isolation and clear |
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
-| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, concurrent single-batch loops, shared limits, mixed call lengths, partial charges and wide weighted batches near overflow across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, concurrent single-batch loops, shared limits, mixed and repeated equal-length calls, partial charges and wide weighted batches near overflow across all four engines |
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
