@@ -27,11 +27,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=16)
     parser.add_argument("--short-iterations", type=int, default=1)
+    parser.add_argument("--long-iterations", type=int, default=1024)
     args = parser.parse_args()
     if args.rounds < 2 or args.rounds % 2:
         parser.error("Use an even number of rounds >= 2")
-    if not 1 <= args.short_iterations < 1024:
-        parser.error("Use 1 to 1023 iterations for short calls")
+    if not 1 <= args.short_iterations <= args.long_iterations <= 2147483647:
+        parser.error("Use 1 <= short iterations <= long iterations <= 2147483647")
 
     output = args.output.resolve()
     output.mkdir(exist_ok=True, parents=True)
@@ -61,6 +62,7 @@ def main():
                 "build",
                 "engine",
                 "short_iterations",
+                "long_iterations",
                 "workers",
                 "gas",
                 "p50_ns",
@@ -76,7 +78,13 @@ def main():
                 for label in labels[::-1] if block % 2 else labels:
                     module = output / f"{label}.wasm" if engine == "aot" else wasm
                     rows = subprocess.check_output(
-                        [output / label, engine, module, str(args.short_iterations)],
+                        [
+                            output / label,
+                            engine,
+                            module,
+                            str(args.short_iterations),
+                            str(args.long_iterations),
+                        ],
                         env=env[label],
                         text=True,
                     ).splitlines()
@@ -88,7 +96,7 @@ def main():
                         expected = 1024 * (
                             6 * args.short_iterations
                             + 2
-                            + (workers - 1) * (6 * 1024 + 2)
+                            + (workers - 1) * (6 * args.long_iterations + 2)
                         )
                         if (
                             size != workers
@@ -100,12 +108,19 @@ def main():
                                 f"Invalid sample for {engine} {label} {row}"
                             )
                         writer.writerow(
-                            [block, label, engine, args.short_iterations, *values]
+                            [
+                                block,
+                                label,
+                                engine,
+                                args.short_iterations,
+                                args.long_iterations,
+                                *values,
+                            ]
                         )
                         p99[engine, workers, label].append(times[2])
             stream.flush()
 
-    print("Median short-call p99 in microseconds")
+    print("Median p99 for the first worker in microseconds")
     print("Engine  Workers  Baseline  Candidate")
     for engine in ENGINES:
         for workers in (2, 4):

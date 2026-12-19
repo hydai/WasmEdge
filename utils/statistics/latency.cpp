@@ -16,7 +16,6 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr unsigned Calls = 1024;
-constexpr int LongIterations = 1024;
 
 int64_t nanos(Clock::duration Duration) {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(Duration).count();
@@ -37,13 +36,14 @@ struct Worker {
 } // namespace
 
 int main(int Argc, char **Argv) {
-  if (Argc != 4 || std::strcmp(WasmEdge_VersionGet(), WASMEDGE_VERSION) != 0) {
+  if (Argc != 5 || std::strcmp(WasmEdge_VersionGet(), WASMEDGE_VERSION) != 0) {
     std::fprintf(stderr,
                  "Check latency runner arguments and library version\n");
     return EXIT_FAILURE;
   }
   const int ShortIterations = std::atoi(Argv[3]);
-  if (ShortIterations < 1 || ShortIterations >= LongIterations) {
+  const int LongIterations = std::atoi(Argv[4]);
+  if (ShortIterations < 1 || ShortIterations > LongIterations) {
     return EXIT_FAILURE;
   }
   WasmEdge_LogSetCallback(rejectWarning);
