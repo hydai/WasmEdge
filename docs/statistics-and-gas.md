@@ -177,13 +177,12 @@ global write or call, or starting at the `end` of an inner block.
 
 The compiler computes the header and tail weights before entering the
 loop. A private helper sums sequences of four or more weights there to
-reduce generated code size. Short sums use inline loads. The atomic
-debit runs inside the loop. Other groups call the module's private debit
-helper. The sum of up to 32 weights and the previous total fits in 128
-bits. A successful limit check allows an atomic compare-and-exchange on
-the 64-bit total. Contention retries with the observed total. Keep the
-weights and table storage stable throughout execution. The next invocation
-reads the table again.
+reduce generated code size. Short sums use inline loads. The debit runs
+inside the loop. The sum of up to 32 weights and the previous total fits
+in 128 bits. After a successful limit check the writer publishes the
+64-bit total according to the ownership rules below. Keep weights and
+table storage stable throughout execution. The next invocation reads
+the table again.
 
 On rejection, the helper retries individual charges in program order.
 It publishes the outstanding instruction count, including the rejected
@@ -220,6 +219,46 @@ counts through each branch and skips individual bounds checks. Otherwise
 the original checks preserve earlier writes and count the exact faulting
 instruction. A conservative rejection near the last byte is safe. No
 budget check moves across a memory access in this optimization.
+
+### Single-writer gas accounting
+
+The [budget](../include/common/statistics.h) owns the writer state. Two
+executors using the same statistics context therefore coordinate through
+one counter. The first 64-bit word holds the accepted cost. The next
+word uses the low 62 bits to count registered writers. Bit 63 denotes
+exclusive access. Bit 62 records that a caller obtained a mutable
+reference to the total. None of these bits reduce the range of gas values.
+
+| Event | Transition |
+| --- | --- |
+| Compiled entry with handoff support | Compare an idle state with zero and atomically claim one exclusive writer. Otherwise register a shared writer. |
+| Interpreter, earlier compiled code or direct charge | Increment the writer count. If an owner is active, wait for it to drop bit 63 before touching the total. |
+| Successful exclusive charge | Check for exactly one exclusive writer, add in 128 bits, check the limit and publish the accepted total with a relaxed atomic store. |
+| Another writer arrives | The owner observes the request at a charge, clears bit 63 with release ordering and switches to compare-and-exchange. Waiting writers use an acquire load. |
+| Runtime call | Drop ownership before the call. Resume only if the returning caller previously owned the budget and the state still shows one unexposed writer. |
+| Function address lookup | Stay shared because the returned function could contain older code without a handoff check. |
+| Mutable total reference | Set bit 62 and wait for any owner to release. The reference can outlive a call or a clear, so the budget stays shared for its lifetime. |
+| Return or trap | Unregister the writer and release any remaining ownership. A fault releases ownership before collecting the stack trace. |
+
+A writer arriving between the owner's state check and store must wait.
+The owner's release publishes that store before the new writer proceeds.
+A registered writer prevents a new exclusive claim. A callback can enter
+the same executor, another executor or another thread while the original
+caller remains registered. No lock spans the callback. A caller waiting
+for handoff depends on the owner being scheduled. This protocol does
+not guarantee a bound on the wait.
+
+[LLVM](../lib/llvm/compiler/context.cpp) emits the exclusive check inline
+at loop headers and selected conditional batches in loops with a combined
+tail. The module helper handles other charges and retries. The shared path
+uses atomic compare-and-exchange. A failed batch still retries individual
+operations in order. A read-only snapshot can observe published charges
+during execution. The timing data and instruction count can be updated
+at different points.
+
+Change the limit or cost table and clear statistics between executions.
+The protocol coordinates charges and refunds. It does not synchronize
+concurrent changes to the table, timer or configuration.
 
 ### Ownership and output
 
@@ -269,13 +308,31 @@ option. The three new functions leave existing C signatures intact.
 
 ### AOT compatibility
 
-Keep AOT binary version 4 and the layout of both compiled contexts.
-Version the charging rules separately. The compiler records the options
-that produced the code, even if the code generator has a different
-configuration. A native library exports a 32-bit `wasmedge.metering`
-constant. A universal artifact appends the same word as unsigned LEB128
-after the last section payload in the `wasmedge` custom section. Older
-readers can ignore the addition. Only a new runtime checks these rules.
+Both compiled contexts retain their field order and size. The gas pointer
+now addresses two adjacent 64-bit words. Version 4 code uses only the
+first. New code with gas checks reads both, even when a particular caller
+disables gas. The runtime supplies a thread-local counter and zero weights
+for that case. The compiler uses binary version 5 for code with gas checks
+and continues to emit version 4 for other code.
+
+| Artifact | Runtime through `f6f7e1f34` | Runtime at `67fdb29a0` |
+| --- | --- | --- |
+| Version 4, supported metering | Compiled | Compiled with shared gas updates |
+| Version 5, universal Wasm | Interpret the embedded Wasm | Compiled with handoff support |
+| Version 5, native library | Reject the binary version | Compiled with handoff support |
+
+Deploy the runtime first when upgrading native artifacts. Keep version 4
+artifacts for hosts that still use the earlier runtime. A version 5
+artifact cannot safely assume the extra counter word on such a host.
+The binary version describes the storage contract. The charging rules
+retain their own version because the weights and accounting order are
+unchanged.
+
+The compiler records the options that produced the code, even if the
+code generator has a different configuration. A native library exports
+a 32-bit `wasmedge.metering` constant. A universal artifact appends
+the same word as unsigned LEB128 after the last section payload in the
+`wasmedge` custom section.
 
 | Field | Meaning |
 | --- | --- |
@@ -827,11 +884,10 @@ candidate.
 
 Four concurrent calls to `again(2048)` require 98,332 units. In one
 single-writer trial the recorded total was 35,906. All four calls also
-succeeded with a limit of 98,331. The committed code keeps atomic
+succeeded with a limit of 98,331. Revision `f6f7e1f34` retained atomic
 compare-and-exchange. The regression test verifies the exact total and
-requires one failure when one unit is missing on every engine. A future
-single-writer path would need to enforce exclusive access for the entire
-execution, including host re-entry and other executors sharing the budget.
+requires one failure when one unit is missing on every engine. This
+failure motivated the ownership protocol in the next revision.
 
 Fixed weights reduced setup time and artifact size but would ignore a
 custom table. A specialization must bind to a known table and handle
@@ -865,6 +921,110 @@ executors. The countdown performs very little work between debits. These
 ratios do not predict application throughput. Separate budgets also
 change the limit seen by each caller and cannot enforce a shared cap.
 
+#### Single-writer measurements
+
+Revision `67fdb29a0` used the same macOS arm64 host, Apple Clang 21,
+LLVM 23.1.7 and Release flags. The runtime reports the configure-time
+revision `a54d22693`. The original is `eaa304d3f` and the previous
+build matches `f6f7e1f34`. Each build used its own AOT compiler.
+
+```sh
+python3 utils/statistics/compare.py build/baseline build \
+  --rounds 12 --samples 7 --output build/statistics-round4
+python3 utils/statistics/compare.py build/statistics-before-round4 build \
+  --rounds 8 --samples 5 --output build/statistics-vsround3
+```
+
+The first two numeric columns are medians from the direct comparison
+with the previous build. The ratios use paired rounds, with the final
+column from the comparison with the original. Lower values are better.
+
+| Measurement | Previous | Candidate | Candidate / previous | Candidate / original |
+| --- | ---: | ---: | ---: | ---: |
+| JIT `gas` sort, µs | 55.54 | 26.20 | 0.47 | 0.87 |
+| JIT `all` sort, µs | 58.84 | 35.10 | 0.60 | 1.20 |
+| AOT `gas` sort, µs | 55.47 | 27.07 | 0.49 | 0.93 |
+| AOT `all` sort, µs | 56.46 | 46.70 | 0.83 | 1.64 |
+| LazyJIT `gas` sort, µs | 163.21 | 72.68 | 0.44 | 0.57 |
+| LazyJIT `all` sort, µs | 216.46 | 105.48 | 0.49 | 0.87 |
+| JIT `gas` branch, µs | 141.95 | 95.71 | 0.67 | 0.53 |
+| JIT `gas` SIMD, µs | 26.41 | 19.09 | 0.72 | 0.69 |
+| JIT `all` memory, µs | 28.11 | 25.27 | 0.90 | 0.91 |
+| JIT `all` indirect, µs | 95.69 | 92.93 | 0.97 | 0.98 |
+| JIT `gas` setup, ms | 21.73 | 25.54 | 1.18 | 1.36 |
+| JIT `all` setup, ms | 23.45 | 27.43 | 1.16 | 1.37 |
+| AOT `all` compile, ms | 46.73 | 47.16 | 1.03 | 1.12 |
+| AOT `gas` bytes | 11,021 | 11,781 | 1.07 | 1.29 |
+| AOT `all` bytes | 11,753 | 12,201 | 1.04 | 1.27 |
+
+Gas-only JIT sorting saved about 29 µs per invocation at a cost of
+3.81 ms in setup for the six-export module. A VM that only calls this
+export needs roughly 130 calls to recover the difference. Include setup
+in measurements of short-lived processes. The interpreter continued
+using compare-and-exchange. Its measured timings also changed, so the
+comparison between builds cannot isolate the cost of a single CPU
+instruction.
+
+The main run covered 96 cases and 16,128 steady-state samples across the
+two builds. No case exceeded 1.10 at the lower quartile against the
+previous build. Against the original, two cases exceeded the threshold,
+down from six. Both were sorts with gas and statistics enabled. The
+interquartile ranges were 1.18 to 1.22 for JIT and 1.61 to 1.65 for AOT.
+The run with `--iterations 65536` reproduced both cases. That option
+keeps the sort at 256 elements. The six-round comparisons with five
+samples per process found no cases over the threshold with counting,
+timing or weighted gas alone, or in the same-build control. The original
+still recorded disabled counters in six cases in the main run. The
+candidate passed the counter and result checks in all profiles.
+
+The separate sort runs repeated the sizes, distributions, profiles, exact
+limits and sample counts from the preceding revision. All 320 cases
+passed, including an independent calculation of the weighted cost. Across
+the 16 inputs, the median ratios to the previous build were as follows.
+
+| Engine | Gas only | Weighted gas | Gas and statistics |
+| --- | ---: | ---: | ---: |
+| JIT | 0.48 | 0.47 | 0.59 |
+| AOT | 0.46 | 0.46 | 0.82 |
+| LazyJIT | 0.42 | 0.43 | 0.47 |
+
+Against the original, 55 of the 320 cases crossed the threshold. Of
+those, 32 had gas and statistics enabled. The other 23 used ascending
+input. With 4,096 random elements JIT and AOT used 0.88 and 0.91 times
+the original time with gas alone, and 1.16 and 1.60 with gas and statistics.
+Ascending input with gas alone took 1.12 and 1.17 times the original
+time. Measure both distributions when changing the inner scan.
+
+Only one of the 240 compiled cases exceeded the threshold against the
+previous build. LazyJIT with `stats` on 1,024 ascending values measured
+1.17. A repeat with 16 paired rounds and seven samples measured 0.99
+with an interquartile range of 0.90 to 1.05. It measured 1.00 in the
+same-build control and 1.77 against the original. The difference from
+the original is reproducible.
+
+#### Cost of sharing the budget
+
+Both concurrent countdown tests above passed all 2,304 samples. A second
+run repeated the separate-executor test in six blocks, rotating the
+engines and alternating the order of the builds for each engine. All
+6,912 samples passed the total checks. The table gives median times in
+microseconds for unit weights and a limit of 2^48. Each block used the
+median of 12 repetitions. The last column gives the median of the six
+paired ratios with a shared budget.
+
+| Engine | One worker, previous | One worker, candidate | Four private, candidate | Four shared, previous | Four shared, candidate | Shared ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 283 | 188 | 190 | 14,864 | 17,413 | 1.17 |
+| JIT | 118 | 92 | 89 | 7,937 | 12,146 | 1.52 |
+| AOT | 118 | 92 | 89 | 7,848 | 12,205 | 1.55 |
+| LazyJIT | 273 | 121 | 118 | 3,012 | 4,028 | 1.34 |
+
+All four engines lost throughput on the shared countdown. The paired
+interquartile ranges for JIT and AOT were 1.51 to 1.56 and 1.52 to 1.56.
+This test includes both the transfer of ownership and the subsequent
+contended updates. It cannot separate those costs. The interpreter uses
+shared updates throughout.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -874,6 +1034,7 @@ change the limit seen by each caller and cannot enforce a shared cap.
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
 | [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, block exits, leaf calls, write boundaries, shared limits and overflow across all four engines |
+| [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
 | [LLVMRegressionTest.MeteringRunsWithStatisticsOff](../test/llvm/LLVMRegressionTest.cpp) | One metered native artifact under all eight run-time combinations |
@@ -945,6 +1106,31 @@ in both builds.
 The macOS library retained 742 exported symbols and added the three C
 functions above.
 
+A further 320 combinations paired the previous and current compilers
+and runtimes with native and universal output, four sets of compiled
+options and four runtime profiles. The runs covered limits 0, 4, 5 and 6
+when gas was active. All 114 compiled selections, 186 interpreter
+selections and 20 native version rejections matched expectations.
+
+Two concurrency tests passed 50 consecutive repetitions. A second executor
+had to signal a spinning Wasm loop through shared memory. Direct debits,
+refunds and a retained atomic reference were also exercised during
+execution. The host re-entry test passed on the interpreter, JIT and
+LazyJIT at both the exact limit and one unit below it. Another local
+test made a host function spawn a thread, invoke a second export on the
+same executor from that thread and wait for its return. All four engines
+completed 50 pairs of calls. Each outer call succeeded with 14 units
+and failed at the final `end` with 13 units.
+
+A local test used four executors with one statistics context. Each group
+ran version 4 AOT, version 5 AOT, the interpreter and either JIT or
+LazyJIT concurrently. It exercised native and universal artifacts and
+changed all opcode weights between groups. Each worker ran a countdown
+with 4,096 iterations. The 600 exact-budget groups, including 200 with
+zero weights and zero limit, all succeeded. Each of the 400 groups one
+unit short had exactly one failure. All 1,000 totals and instruction
+counts matched the reference.
+
 ### Further evaluation
 
 - Preserve the disabled interpreter path from
@@ -953,9 +1139,10 @@ functions above.
   store. Preserve the exact debit and fault order. Measure JIT setup and
   short scans on ascending inputs. Repeat on native Linux x86-64 before
   generalizing the arm64 results.
-- Define a protocol for exclusive budget access before specializing the
-  debit operation. Test concurrent entry, nested callbacks, changes to
-  weights between invocations and transfers back to a shared budget.
+- Measure shared writer contention under different levels of CPU load
+  and oversubscription. Check the time to hand off the budget when an
+  owner is descheduled. Keep host re-entry and version 4 calls in the
+  concurrency tests.
 - Check nested host timing, shared contexts, component transitions and
   concurrent reconfiguration. Specify which operations require a quiescent
   context. Verify the precedence of an explicit context limit.
@@ -970,6 +1157,7 @@ functions above.
 
 | Topic | Prior discussion | Decision or evidence needed |
 | --- | --- | --- |
+| Gas ownership | [Writer transitions](#single-writer-gas-accounting), [binary compatibility](#aot-compatibility) | Reproduce with one and four writers. Record the AOT binary version, shared context, exact limit, accepted total and attempted count. |
 | Budget arithmetic | [#5228](https://github.com/WasmEdge/WasmEdge/issues/5228), [#5242](https://github.com/WasmEdge/WasmEdge/issues/5242) | Check whether embedders rely on refunds. Existing tests reject a full refund. |
 | Partial instrumentation | [#5246](https://github.com/WasmEdge/WasmEdge/pull/5246), [#5779](https://github.com/WasmEdge/WasmEdge/pull/5779) | Review interpreter fallback at load time and rejection after binding compiled code. |
 | C API limits | [#5209](https://github.com/WasmEdge/WasmEdge/issues/5209#issuecomment-5204528432), [#5215](https://github.com/WasmEdge/WasmEdge/issues/5215) | Decide precedence between an explicit context limit and executor configuration before adding setters. |
