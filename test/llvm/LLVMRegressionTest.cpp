@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -859,7 +860,8 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //   1.  Distinguish an early back edge from the one following a write.
   //   2.  Check a call, its callee's final end and an unconditional back edge.
   //   3.  Join two paths at the end of a block before the back edge.
-  //   4.  Reject overflow in the total or in the combined cost.
+  //   4.  Share a budget across concurrent loop invocations.
+  //   5.  Reject overflow in the total or in the combined cost.
 
   // (module
   //   (global (export "g") (mut i32) (i32.const 0))
@@ -972,6 +974,37 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     // One iteration branches to the end of the inner block.
     Check("join", 42);
 
+    // Concurrent invocations share the exact limit or fall one unit short.
+    for (const uint64_t Shortfall : {0U, 1U}) {
+      constexpr uint32_t Iterations = 2048;
+      std::array<std::thread, 4> Workers;
+      const uint64_t Total = Workers.size() * (Iterations * 12U + 7U);
+      Stats.clear();
+      Stats.setCostLimit(Total - Shortfall);
+      std::atomic<size_t> Ready{0};
+      std::atomic<size_t> Failed{0};
+      for (auto &Worker : Workers) {
+        Worker = std::thread([&] {
+          ++Ready;
+          while (Ready.load() < Workers.size()) {
+            std::this_thread::yield();
+          }
+          auto Result = VM.execute("again", {ValVariant(Iterations)},
+                                   {ValType(TypeCode::I32)});
+          if (!Result) {
+            EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+            ++Failed;
+          }
+        });
+      }
+      for (auto &Worker : Workers) {
+        Worker.join();
+      }
+      EXPECT_EQ(Failed.load(), Shortfall);
+      EXPECT_EQ(Stats.getTotalCost(), Total - Shortfall);
+      EXPECT_EQ(Stats.getInstrCount(), Total);
+    }
+
     // The first header fits. The next one overflows after the back edge.
     Stats.setCostTable({});
     auto Weights = Stats.getCostTable();
@@ -990,6 +1023,126 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
     EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX - 1);
     EXPECT_EQ(Stats.getInstrCount(), 13U);
+  }
+}
+
+TEST(LLVMRegressionTest, CountedMemoryLoops) {
+  // Test memory bounds and counts in non-interruptible loops.
+  //
+  //   1.  Scan a valid range, including the empty range.
+  //   2.  Preserve a write before an address wraps below zero.
+  //   3.  Check the last byte of a wide store with a static offset.
+  //   4.  Observe memory growth inside and between loops.
+
+  // (module
+  //   (memory (export "mem") 1 2)
+  //   (func (export "scan") (param i32)
+  //     block
+  //       loop
+  //         local.get 0 i32.eqz br_if 1
+  //         local.get 0 local.get 0 i32.store
+  //         local.get 0 i32.const 4 i32.sub i32.load drop
+  //         local.get 0 i32.const 4 i32.sub local.set 0 br 0
+  //       end
+  //     end)
+  //   (func (export "grow")
+  //     loop
+  //       i32.const 1 memory.grow drop
+  //       i32.const 65536 i32.const 7 i32.store
+  //     end)
+  //   (func (export "cross") (param i32)
+  //     block
+  //       loop
+  //         local.get 0 i32.eqz br_if 1
+  //         local.get 0 i64.const 1 i64.store offset=5
+  //         local.get 0 i32.const 4 i32.sub local.set 0 br 0
+  //       end
+  //     end))
+  const std::array<Byte, 153> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+      0x01, 0x7f, 0x00, 0x60, 0x00, 0x00, 0x03, 0x04, 0x03, 0x00, 0x01, 0x00,
+      0x05, 0x04, 0x01, 0x01, 0x01, 0x02, 0x07, 0x1d, 0x04, 0x03, 0x6d, 0x65,
+      0x6d, 0x02, 0x00, 0x04, 0x73, 0x63, 0x61, 0x6e, 0x00, 0x00, 0x04, 0x67,
+      0x72, 0x6f, 0x77, 0x00, 0x01, 0x05, 0x63, 0x72, 0x6f, 0x73, 0x73, 0x00,
+      0x02, 0x0a, 0x5a, 0x03, 0x26, 0x00, 0x02, 0x40, 0x03, 0x40, 0x20, 0x00,
+      0x45, 0x0d, 0x01, 0x20, 0x00, 0x20, 0x00, 0x36, 0x02, 0x00, 0x20, 0x00,
+      0x41, 0x04, 0x6b, 0x28, 0x02, 0x00, 0x1a, 0x20, 0x00, 0x41, 0x04, 0x6b,
+      0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x0b, 0x13, 0x00, 0x03, 0x40, 0x41,
+      0x01, 0x40, 0x00, 0x1a, 0x41, 0x80, 0x80, 0x04, 0x41, 0x07, 0x36, 0x02,
+      0x00, 0x0b, 0x0b, 0x1d, 0x00, 0x02, 0x40, 0x03, 0x40, 0x20, 0x00, 0x45,
+      0x0d, 0x01, 0x20, 0x00, 0x42, 0x01, 0x37, 0x03, 0x05, 0x20, 0x00, 0x41,
+      0x04, 0x6b, 0x21, 0x00, 0x0c, 0x00, 0x0b, 0x0b, 0x0b};
+
+  Configure Conf;
+  Conf.getStatisticsConfigure().setInstructionCounting(true);
+  Conf.getCompilerConfigure().setOutputFormat(
+      CompilerConfigure::OutputFormat::Wasm);
+  const ScopedTempFile Artifact("CountedMemoryLoops", ".wasm");
+  auto Mod = Loader::Loader(Conf).parseModule(Wasm);
+  ASSERT_TRUE(Mod);
+  ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+  auto Data = LLVM::Compiler(Conf).compile(**Mod);
+  ASSERT_TRUE(Data);
+  ASSERT_TRUE(
+      LLVM::CodeGen(Conf).codegen(Wasm, std::move(*Data), Artifact.get()));
+
+  for (const auto Mode :
+       {RunMode::Interpreter, RunMode::JIT, RunMode::LazyJIT, RunMode::AOT}) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    VM::VM VM(Conf);
+    if (Mode == RunMode::AOT) {
+      ASSERT_TRUE(VM.loadWasm(Artifact.get()));
+    } else {
+      ASSERT_TRUE(VM.loadWasm(Wasm));
+    }
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    auto *Mem = VM.getActiveModule()->findMemoryExports("mem");
+    ASSERT_NE(Mem, nullptr);
+    const auto Run = [&](std::string_view Name, uint32_t Index) {
+      Stats.clear();
+      return VM.execute(Name, {ValVariant(Index)}, {ValType(TypeCode::I32)});
+    };
+
+    // A matching stride includes each loop header and each taken branch.
+    ASSERT_TRUE(Run("scan", 0));
+    EXPECT_EQ(Stats.getInstrCount(), 7U);
+    ASSERT_TRUE(Run("scan", 8));
+    EXPECT_EQ(Stats.getInstrCount(), 41U);
+    EXPECT_EQ(Mem->getDataPtr()[4], 4U);
+    EXPECT_EQ(Mem->getDataPtr()[8], 8U);
+    const auto *Func = VM.getActiveModule()->findFuncExports("scan");
+    ASSERT_NE(Func, nullptr);
+    EXPECT_EQ(Func->isCompiledFunction(), Mode != RunMode::Interpreter);
+
+    // The first store succeeds. The following load wraps and traps.
+    {
+      auto Result = Run("scan", 1);
+      ASSERT_FALSE(Result);
+      EXPECT_EQ(Result.error(), ErrCode::Value::MemoryOutOfBounds);
+      EXPECT_EQ(Stats.getInstrCount(), 12U);
+      EXPECT_EQ(Mem->getDataPtr()[1], 1U);
+    }
+
+    // A store starting at 65529 crosses the first page by one byte.
+    {
+      auto Result = Run("cross", 65524);
+      ASSERT_FALSE(Result);
+      EXPECT_EQ(Result.error(), ErrCode::Value::MemoryOutOfBounds);
+      EXPECT_EQ(Stats.getInstrCount(), 8U);
+      EXPECT_EQ(Mem->getDataPtr()[65529], 0U);
+    }
+
+    // Grow before the store, then enter the same scan with a larger range.
+    Stats.clear();
+    ASSERT_TRUE(VM.execute("grow"));
+    EXPECT_EQ(Stats.getInstrCount(), 9U);
+    EXPECT_EQ(Mem->getDataPtr()[65536], 7U);
+    ASSERT_TRUE(Run("scan", 65536));
+    EXPECT_EQ(Stats.getInstrCount(), 7U + 16384U * 17U);
+    EXPECT_EQ(Stats.getTotalCost(), 0U);
   }
 }
 

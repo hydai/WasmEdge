@@ -3,6 +3,7 @@
 
 #include "compiler/function_compiler.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace WasmEdge {
@@ -188,17 +189,94 @@ Expect<void> FunctionCompiler::compileMemoryOp(const AST::Instruction &Instr,
   return {};
 }
 
+LLVM::Value FunctionCompiler::descendingLoopGuard(AST::InstrView Body,
+                                                  LLVM::Value Pages) noexcept {
+  if (Body.size() < 10 || !Body.front().getBlockType().isEmpty() ||
+      Body[1].getOpCode() != OpCode::Local__get ||
+      Body[2].getOpCode() != OpCode::I32__eqz ||
+      Body[3].getOpCode() != OpCode::Br_if || !Body[3].getJump().TargetIndex) {
+    return {};
+  }
+  const auto Index = Body[1].getTargetIndex();
+  const auto Tail = Body.last(5);
+  if (Tail[0].getOpCode() != OpCode::Local__get ||
+      Tail[0].getTargetIndex() != Index ||
+      Tail[1].getOpCode() != OpCode::I32__const ||
+      Tail[2].getOpCode() != OpCode::I32__sub ||
+      Tail[3].getOpCode() != OpCode::Local__set ||
+      Tail[3].getTargetIndex() != Index || Tail[4].getOpCode() != OpCode::Br ||
+      Tail[4].getJump().TargetIndex) {
+    return {};
+  }
+  const auto Step = Tail[1].getNum().get<uint32_t>();
+  if (!Step || (Step & (Step - 1))) {
+    return {};
+  }
+  uint64_t MaxOffset = 0;
+  for (size_t I = 4; I < Body.size() - Tail.size(); ++I) {
+    const auto &Instr = Body[I];
+    const auto Op = Instr.getOpCode();
+    if (Op == OpCode::Br ||
+        (Op == OpCode::Br_if && !Instr.getJump().TargetIndex) ||
+        ((Op == OpCode::Local__set || Op == OpCode::Local__tee) &&
+         Instr.getTargetIndex() == Index)) {
+      return {};
+    }
+    if (Op < OpCode::I32__load || Op > OpCode::I64__store32) {
+      continue;
+    }
+    if (Instr.getMemoryOffset() > UINT32_MAX) {
+      return {};
+    }
+    size_t Pos = I;
+    if (Op >= OpCode::I32__store) {
+      const auto Value = Body[--Pos].getOpCode();
+      if (Value != OpCode::Local__get && Value != OpCode::I32__const &&
+          Value != OpCode::I64__const && Value != OpCode::F32__const &&
+          Value != OpCode::F64__const) {
+        return {};
+      }
+    }
+    if (Body[Pos - 1].getOpCode() == OpCode::I32__sub &&
+        Body[Pos - 2].getOpCode() == OpCode::I32__const &&
+        Body[Pos - 2].getNum().get<uint32_t>() <= Step) {
+      Pos -= 2;
+    }
+    if (Body[Pos - 1].getOpCode() != OpCode::Local__get ||
+        Body[Pos - 1].getTargetIndex() != Index) {
+      return {};
+    }
+    MaxOffset = std::max<uint64_t>(MaxOffset, Instr.getMemoryOffset());
+  }
+  auto Start = Builder.createLoad(Context.Int32Ty, Local[Index].second);
+  auto Aligned = Builder.createICmpEQ(
+      Builder.createAnd(Start, LLContext.getInt32(Step - 1)),
+      LLContext.getInt32(0));
+  auto Last =
+      Builder.createAdd(Builder.createZExt(Start, Context.Int64Ty),
+                        LLContext.getInt64(MaxOffset + sizeof(uint64_t) - 1));
+  auto Page = Builder.createLShr(Last, LLContext.getInt64(16));
+  return Builder.createAnd(Aligned, Builder.createICmpULT(Page, Pages));
+}
+
 void FunctionCompiler::boundsCheckMemory(unsigned MemoryIndex, LLVM::Value Addr,
                                          uint64_t Offset, uint64_t AccessSize,
                                          const GasBatch *Batch) noexcept {
   const bool IsMemory64 =
       Context.MemoryAddrTypes[MemoryIndex].getIntegerBitWidth() == 64;
-  if (!Batch && !LocalInstrCount && !IsMemory64) {
+  const auto *Loop = MemoryIndex == 0 && !ControlStack.empty()
+                         ? &ControlStack.back()
+                         : nullptr;
+  if (!Batch && !IsMemory64 &&
+      (!LocalInstrCount ||
+       (Loop && Loop->MemoryChecked && AccessSize <= sizeof(uint64_t)))) {
     return;
   }
   auto InBounds = LLContext.getFalse();
   if (Offset <= std::numeric_limits<uint64_t>::max() - AccessSize) {
-    auto Pages = Context.getMemorySize(Builder, ModCtx, MemoryIndex);
+    auto Pages = Loop && Loop->MemoryPages
+                     ? Loop->MemoryPages
+                     : Context.getMemorySize(Builder, ModCtx, MemoryIndex);
     const uint64_t Last = Offset + AccessSize - 1;
     if (!IsMemory64 && Last <= UINT64_MAX - UINT32_MAX) {
       auto End = Builder.createAdd(Addr, LLContext.getInt64(Last));

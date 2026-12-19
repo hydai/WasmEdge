@@ -83,6 +83,9 @@ public:
   void updateInstrCount() noexcept;
 
 private:
+  LLVM::Value loopMemoryPages(AST::InstrView Instrs) noexcept;
+  LLVM::Value descendingLoopGuard(AST::InstrView Instrs,
+                                  LLVM::Value Pages) noexcept;
   GasBatch makeGasBatch(AST::InstrView Instrs) noexcept;
   LLVM::Value instructionCost(OpCode Code) noexcept;
   LLVM::Value recordGasOps(AST::InstrView Instrs) noexcept;
@@ -299,6 +302,8 @@ private:
     LLVM::BasicBlock ElseBlock;
     LLVM::BasicBlock TryDispatchBB;
     LoopTail Tail{};
+    LLVM::Value MemoryPages;
+    bool MemoryChecked = false;
     std::vector<LLVM::Value> Args;
     std::pair<std::vector<ValType>, std::vector<ValType>> Type;
     std::vector<std::tuple<std::vector<LLVM::Value>, LLVM::BasicBlock>>

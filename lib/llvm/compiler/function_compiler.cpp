@@ -210,6 +210,30 @@ static AST::InstrView findLoopTail(AST::InstrView Instrs,
   return {};
 }
 
+LLVM::Value FunctionCompiler::loopMemoryPages(AST::InstrView Instrs) noexcept {
+  constexpr size_t MaxLoopSize = 64;
+  const auto End = Instrs.front().getJumpEnd();
+  if (!End || End > MaxLoopSize || End >= Instrs.size() ||
+      Instrs[End].getOpCode() != OpCode::End || Context.MemoryShared.empty() ||
+      Context.MemoryShared[0] ||
+      Context.MemoryAddrTypes[0].getIntegerBitWidth() != 32) {
+    return {};
+  }
+  bool HasAccess = false;
+  for (const auto &Instr : Instrs.subspan(1, End - 1)) {
+    const auto Op = Instr.getOpCode();
+    if (Op >= OpCode::I32__load && Op <= OpCode::I64__store32) {
+      if (Instr.getTargetIndex() != 0) {
+        return {};
+      }
+      HasAccess = true;
+    } else if (Op != OpCode::Br_if && Op != OpCode::Br && !canDeferCharge(Op)) {
+      return {};
+    }
+  }
+  return HasAccess ? Context.getMemorySize(Builder, ModCtx, 0) : LLVM::Value{};
+}
+
 Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
   auto Dispatch = [this](const AST::Instruction &Instr,
                          bool FromTail = false) -> Expect<void> {
@@ -1189,6 +1213,35 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
 
   while (!Instrs.empty()) {
     const auto Code = Instrs.front().getOpCode();
+    LLVM::Value Pages;
+    if (Code == OpCode::Loop && LocalInstrCount && !Context.ChargeGas.Fn &&
+        !Interruptible && !isUnreachable()) {
+      Pages = loopMemoryPages(Instrs);
+      if (Pages) {
+        const auto Body = Instrs.first(Instrs.front().getJumpEnd());
+        if (auto Guard = descendingLoopGuard(Body, Pages)) {
+          auto Fast = LLVM::BasicBlock::create(LLContext, F.Fn, "loop.fast");
+          auto Slow = LLVM::BasicBlock::create(LLContext, F.Fn, "loop.checked");
+          Builder.createCondBr(Builder.createLikely(Guard), Fast, Slow);
+          Builder.positionAtEnd(Fast);
+          EXPECTED_TRY(Dispatch(Body.front()));
+          ControlStack.back().MemoryChecked = true;
+          uint64_t Count = 1;
+          for (const auto &Instr : Body.subspan(1)) {
+            ++Count;
+            const auto Op = Instr.getOpCode();
+            if (Op == OpCode::Br_if || Op == OpCode::Br) {
+              emitMetering(LLContext.getInt64(Count), {}, {}, false);
+              Count = 0;
+            }
+            EXPECTED_TRY(Dispatch(Instr));
+          }
+          EXPECTED_TRY(Dispatch(Instrs[Body.size()]));
+          Builder.createUnreachable();
+          Builder.positionAtEnd(Slow);
+        }
+      }
+    }
     if (Code == OpCode::End) {
       EXPECTED_TRY(Dispatch(Instrs.front()));
     }
@@ -1213,6 +1266,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
     if (Code == OpCode::Loop) {
       auto Preheader = Builder.getInsertBlock();
       EXPECTED_TRY(Dispatch(Instrs.front()));
+      ControlStack.back().MemoryPages = Pages;
       if (Batch.Tail.Cost) {
         Batch.Tail.Backedge = Builder.createPHI(LLContext.getInt1Ty());
         Batch.Tail.Backedge.addIncoming(LLContext.getFalse(), Preheader);
