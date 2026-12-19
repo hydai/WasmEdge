@@ -119,6 +119,8 @@ struct Compiler::CompileContext {
   LLVM::FunctionCallee SumGas;
   std::vector<uint16_t> GasOps;
   void declareGasCharge() noexcept;
+  LLVM::Value loadGasWriters(LLVM::Builder &Builder,
+                             LLVM::Value Total) noexcept;
   LLVM::Value emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn,
                             LLVM::Value Total, LLVM::Value Limit,
                             LLVM::Value Cost, LLVM::BasicBlock Success,

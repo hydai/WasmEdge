@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace WasmEdge {
@@ -46,10 +47,15 @@ namespace Statistics {
 class ExecutionBudget {
   friend class Executor::Executor;
   friend class LLVM::Compiler;
+  static constexpr uint64_t Exposed = UINT64_C(1) << 62;
 
 public:
   static constexpr uint64_t Exclusive = UINT64_C(1) << 63;
   static constexpr uint64_t SoleWriter = Exclusive | 1;
+  static constexpr uint64_t WriterMask = ~(Exclusive | Exposed);
+  static constexpr uint32_t PairYields = 6144;
+  static constexpr uint32_t MaxYields = 8192;
+
   struct Backoff {
     uint32_t Immediate;
     uint32_t Delayed;
@@ -57,15 +63,16 @@ public:
 
     constexpr uint32_t retries() const noexcept { return Immediate + Delayed; }
 
-    constexpr uint32_t delay(uint32_t &Remaining) const noexcept {
-      if (Remaining == 0) {
-        return MaxYields;
+    uint32_t delay(uint32_t &Remaining,
+                   const std::atomic_uint64_t &Writers) const noexcept {
+      if (Remaining) {
+        return --Remaining < Delayed ? Yields : 0;
       }
-      return --Remaining < Delayed ? Yields : 0;
+      const auto Count = Writers.load(std::memory_order_relaxed) & WriterMask;
+      return Count <= 2 ? PairYields : MaxYields;
     }
   };
 
-  static constexpr uint32_t MaxYields = 8192;
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
   static constexpr Backoff InterpreterBackoff{4, 4, 4096};
   static constexpr Backoff CompiledBackoff{2, 2, 2048};
@@ -143,11 +150,12 @@ public:
   }
 
 private:
-  static constexpr uint64_t Exposed = UINT64_C(1) << 62;
   struct alignas(8) Counter {
     std::atomic_uint64_t Total{0};
     std::atomic_uint64_t Writers{0};
   };
+  static_assert(std::is_standard_layout_v<Counter>);
+  static_assert(offsetof(Counter, Total) == 0);
   static_assert(offsetof(Counter, Writers) == sizeof(uint64_t));
 
   void waitForHandoff() const noexcept {
@@ -210,34 +218,36 @@ private:
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
   [[gnu::always_inline]] bool charge(uint64_t Cost,
                                      uint32_t *Retries = nullptr) noexcept {
-    return chargeCounter<InterpreterBackoff>(&Gas.Total, CostLimit, Cost,
-                                             Retries) != 0;
+    return chargeCounter<InterpreterBackoff>(&Gas, CostLimit, Cost, Retries) !=
+           0;
   }
 
   template <const Backoff &Policy>
   [[gnu::always_inline]] static uint32_t
-  chargeCounter(std::atomic_uint64_t *Sum, uint64_t Limit, uint64_t Cost,
+  chargeCounter(Counter *Shared, uint64_t Limit, uint64_t Cost,
                 uint32_t *Retries) noexcept {
-    uint64_t Total = Sum->load(std::memory_order_relaxed);
+    auto &Sum = Shared->Total;
+    uint64_t Total = Sum.load(std::memory_order_relaxed);
     if (unlikely(!fits(Total, Cost, Limit))) {
       return 0;
     }
-    if (likely(Sum->compare_exchange_strong(Total, Total + Cost,
-                                            std::memory_order_relaxed))) {
+    if (likely(Sum.compare_exchange_strong(Total, Total + Cost,
+                                           std::memory_order_relaxed))) {
       return 1;
     }
-    return retryCharge<Policy>(*Sum, Limit, Cost, Retries);
+    return retryCharge<Policy>(*Shared, Limit, Cost, Retries);
   }
 
   template <const Backoff &Policy>
   [[gnu::cold, gnu::noinline]] static bool
-  retryCharge(std::atomic_uint64_t &Sum, uint64_t Limit, uint64_t Cost,
+  retryCharge(Counter &Shared, uint64_t Limit, uint64_t Cost,
               uint32_t *Retries) noexcept {
-    const uint32_t Delay = Retries ? Policy.delay(*Retries) : 4096;
+    const uint32_t Delay =
+        Retries ? Policy.delay(*Retries, Shared.Writers) : 4096;
     for (uint32_t I = 0; I < Delay; ++I) {
       __yield();
     }
-    return chargeShared(Sum, Limit, Cost);
+    return chargeShared(Shared.Total, Limit, Cost);
   }
 #else
   bool charge(uint64_t Cost, uint32_t * = nullptr) noexcept {

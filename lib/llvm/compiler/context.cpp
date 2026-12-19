@@ -138,15 +138,22 @@ Compiler::CompileContext::CompileContext(LLVM::Context C, LLVM::Module &M,
   compileTrap();
 }
 
+LLVM::Value
+Compiler::CompileContext::loadGasWriters(LLVM::Builder &Builder,
+                                         LLVM::Value Total) noexcept {
+  auto State = Builder.createLoad(
+      Int64Ty, Builder.createConstInBoundsGEP1_64(Int64Ty, Total, 1));
+  State.setAlignment(8);
+  State.setOrdering(LLVMAtomicOrderingMonotonic);
+  return State;
+}
+
 LLVM::Value Compiler::CompileContext::emitGasCharge(
     LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
     LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
     LLVM::BasicBlock Fail, bool InlineShared, LLVM::Value Retries) noexcept {
   using Budget = Statistics::ExecutionBudget;
-  auto State = Builder.createLoad(
-      Int64Ty, Builder.createConstInBoundsGEP1_64(Int64Ty, Total, 1));
-  State.setAlignment(8);
-  State.setOrdering(LLVMAtomicOrderingMonotonic);
+  auto State = loadGasWriters(Builder, Total);
   if (InlineShared) {
     auto Owned = LLVM::BasicBlock::create(LLContext, Fn, "gas_owner");
     auto Shared = LLVM::BasicBlock::create(LLContext, Fn, "gas_shared");
@@ -231,9 +238,14 @@ void Compiler::CompileContext::emitSharedCharge(
   constexpr auto Policy = Budget::CompiledBackoff;
   auto Remaining = Builder.createLoad(Int32Ty, Retries);
   auto Exhausted = Builder.createIsNull(Remaining);
-  auto Delay =
-      Builder.createSelect(Exhausted, LLContext.getInt32(Budget::MaxYields),
-                           LLContext.getInt32(Policy.Yields));
+  auto Writers = Builder.createAnd(loadGasWriters(Builder, Total),
+                                   LLContext.getInt64(Budget::WriterMask));
+  auto Pair = Builder.createICmpULE(Writers, LLContext.getInt64(2));
+  auto Sustained =
+      Builder.createSelect(Pair, LLContext.getInt32(Budget::PairYields),
+                           LLContext.getInt32(Budget::MaxYields));
+  auto Delay = Builder.createSelect(Exhausted, Sustained,
+                                    LLContext.getInt32(Policy.Yields));
   auto Decreased = Builder.createSub(Remaining, LLContext.getInt32(1));
   Builder.createStore(Builder.createSelect(Exhausted, Remaining, Decreased),
                       Retries);
