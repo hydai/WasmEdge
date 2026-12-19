@@ -18,14 +18,27 @@
 namespace WasmEdge {
 namespace AOT {
 
-static inline constexpr const uint32_t kBinaryVersion [[maybe_unused]] = 4;
+inline constexpr uint32_t kLegacyBinaryVersion = 4;
+inline constexpr uint32_t kBinaryVersion = 5;
+
+constexpr bool supportsBinaryVersion(uint32_t Version) noexcept {
+  return Version == kLegacyBinaryVersion || Version == kBinaryVersion;
+}
 
 class Metering {
 public:
   constexpr Metering() noexcept = default;
-  constexpr explicit Metering(uint32_t Value) noexcept : Word(Value) {}
+  constexpr explicit Metering(uint32_t Value,
+                              uint32_t Binary = kLegacyBinaryVersion) noexcept
+      : Word(Value), BinaryVersion(Binary) {}
   constexpr Metering(bool Count, bool Cost) noexcept
-      : Word(Version | flags(Count, Cost)) {}
+      : Word(Version | flags(Count, Cost)),
+        BinaryVersion(Cost ? kBinaryVersion : kLegacyBinaryVersion) {}
+
+  constexpr uint32_t getBinaryVersion() const noexcept { return BinaryVersion; }
+  constexpr bool supportsExclusiveGas() const noexcept {
+    return BinaryVersion == kBinaryVersion && supports(false, true);
+  }
 
   constexpr uint32_t encode() const noexcept { return Word; }
   constexpr bool supports(bool Count, bool Cost) const noexcept {
@@ -44,6 +57,7 @@ private:
   }
 
   uint32_t Word = 0;
+  uint32_t BinaryVersion = kLegacyBinaryVersion;
 };
 
 } // namespace AOT

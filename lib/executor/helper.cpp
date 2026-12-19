@@ -45,13 +45,13 @@ Executor::SavedThreadLocal::SavedThreadLocal(
       Ex.Meter.InstrCount ? Ex.Meter.InstrCount : &UnusedInstrCount;
   if (auto *Budget = Ex.Meter.Budget) {
     ExecutionContext.CostTable = std::as_const(*Budget).getCostTable().data();
-    ExecutionContext.Gas = &Budget->getTotalCostRef();
+    ExecutionContext.Gas = &Budget->Gas.Total;
     ExecutionContext.GasLimit = Budget->getCostLimit();
   } else {
-    static thread_local std::atomic_uint64_t UnusedGas{0};
+    static thread_local Statistics::ExecutionBudget::Counter UnusedGas;
     static std::array<uint64_t, UINT16_MAX + 1> ZeroCostTable{};
     ExecutionContext.CostTable = ZeroCostTable.data();
-    ExecutionContext.Gas = &UnusedGas;
+    ExecutionContext.Gas = &UnusedGas.Total;
     ExecutionContext.GasLimit = UINT64_MAX;
   }
   // Native stack limit: this entry's budget, raised to the thread's stack
@@ -228,7 +228,8 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     const AST::InstrView::iterator Continuation = StackMgr.popFrame();
     return IsTailCall ? Continuation + 1 : Continuation;
   } else if (Func.isCompiledFunction()) {
-    EXPECTED_TRY(Meter.check(Func.getSymbol().getExecutable()));
+    const auto *Exec = Func.getSymbol().getExecutable();
+    EXPECTED_TRY(Meter.check(Exec));
     // Compiled function case: Execute the function and jump to the
     // continuation.
 
@@ -250,8 +251,14 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     try {
       // Get symbol and execute the function.
       Fault FaultHandler;
+      Statistics::ExecutionBudget::Writer Access(
+          Meter.Budget,
+          Meter.Budget && Exec->getMetering().supportsExclusiveGas());
       uint32_t Code = PREPARE_FAULT(FaultHandler);
       if (Code != 0) {
+        if (Meter.Budget) {
+          Meter.Budget->releaseExclusive();
+        }
         auto InnerStackTrace = FaultHandler.stacktrace();
         {
           std::array<void *, 256> Buffer;

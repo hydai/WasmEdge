@@ -251,7 +251,7 @@ Expect<Data> Compiler::compile(const AST::Module &Module) noexcept {
   CompileContext NewContext(LLContext, LLModule,
                             Conf.getCompilerConfigure().isGenericBinary());
   RAIICleanup Cleanup(Context, &NewContext);
-  Context->addVersionGlobal();
+  Context->addVersionGlobal(D.extract().Metering.getBinaryVersion());
 
   // Compile all sections and the function declarations.
   compileSections(Module, false);
@@ -715,7 +715,7 @@ LLVM::Compiler::compileInfrastructure(const AST::Module &Module) noexcept {
   CompileContext NewContext(LLContext, LLModule,
                             Conf.getCompilerConfigure().isGenericBinary());
   RAIICleanup Cleanup(Context, &NewContext);
-  Context->addVersionGlobal();
+  Context->addVersionGlobal(D.extract().Metering.getBinaryVersion());
 
   // Compile all sections and the function declarations without bodies.
   compileSections(Module, false);

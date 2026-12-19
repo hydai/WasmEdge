@@ -120,7 +120,7 @@ Loader::parseWasmUnit(const std::filesystem::path &FilePath) {
     std::shared_ptr<SharedLibrary> Library = std::make_shared<SharedLibrary>();
     EXPECTED_TRY(Library->load(FilePath).map_error(ReportError));
     EXPECTED_TRY(auto Version, Library->getVersion().map_error(ReportError));
-    if (Version != AOT::kBinaryVersion) {
+    if (!AOT::supportsBinaryVersion(Version)) {
       spdlog::error(ErrInfo::InfoMismatch(AOT::kBinaryVersion, Version));
       spdlog::error(ErrInfo::InfoFile(FilePath));
       return Unexpect(ErrCode::Value::MalformedVersion);
@@ -128,7 +128,7 @@ Loader::parseWasmUnit(const std::filesystem::path &FilePath) {
 
     EXPECTED_TRY(auto Code, Library->getWasm().map_error(ReportError));
 
-    Library->loadMetering();
+    Library->loadMetering(Version);
     EXPECTED_TRY(FMgr.setCode(Code).map_error(ReportError));
     return loadUnit(std::move(Library)).map_error(ReportError);
   }

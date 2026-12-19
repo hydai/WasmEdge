@@ -119,9 +119,14 @@ struct Compiler::CompileContext {
   LLVM::FunctionCallee SumGas;
   std::vector<uint16_t> GasOps;
   void declareGasCharge() noexcept;
-  void emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
-                     LLVM::Value Limit, LLVM::Value Cost,
-                     LLVM::BasicBlock Success, LLVM::BasicBlock Fail) noexcept;
+  LLVM::Value emitExclusiveCharge(LLVM::Builder &Builder, LLVM::Value Fn,
+                                  LLVM::Value Total, LLVM::Value Limit,
+                                  LLVM::Value Cost, LLVM::BasicBlock Success,
+                                  LLVM::BasicBlock Fail) noexcept;
+  void emitSharedCharge(LLVM::Builder &Builder, LLVM::Value Fn,
+                        LLVM::Value Total, LLVM::Value Limit, LLVM::Value Cost,
+                        LLVM::BasicBlock Success,
+                        LLVM::BasicBlock Fail) noexcept;
   void compileGasCharge(bool CountInstructions) noexcept;
   CompileContext(LLVM::Context C, LLVM::Module &M,
                  bool IsGenericBinary) noexcept;
@@ -260,10 +265,10 @@ struct Compiler::CompileContext {
     CallTrap.addCallSiteAttribute(NoReturn);
     Builder.createUnreachable();
   }
-  void addVersionGlobal() noexcept {
-    LLModule.get().addGlobal(
-        Int32Ty, true, LLVMExternalLinkage,
-        LLVM::Value::getConstInt(Int32Ty, AOT::kBinaryVersion), "version");
+  void addVersionGlobal(uint32_t Version) noexcept {
+    LLModule.get().addGlobal(Int32Ty, true, LLVMExternalLinkage,
+                             LLVM::Value::getConstInt(Int32Ty, Version),
+                             "version");
   }
   void finalizeIntrinsicsTable() noexcept {
     if (auto Table = LLModule.get().getNamedGlobal("intrinsics")) {

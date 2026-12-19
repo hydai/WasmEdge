@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
 #include "compiler/context.h"
+#include "common/statistics.h"
 
 #include <array>
 #include <cstdint>
@@ -137,12 +138,37 @@ Compiler::CompileContext::CompileContext(LLVM::Context C, LLVM::Module &M,
   compileTrap();
 }
 
-void Compiler::CompileContext::emitGasCharge(LLVM::Builder &Builder,
-                                             LLVM::Value Fn, LLVM::Value Total,
-                                             LLVM::Value Limit,
-                                             LLVM::Value Cost,
-                                             LLVM::BasicBlock Success,
-                                             LLVM::BasicBlock Fail) noexcept {
+LLVM::Value Compiler::CompileContext::emitExclusiveCharge(
+    LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
+    LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
+    LLVM::BasicBlock Fail) noexcept {
+  using Budget = Statistics::ExecutionBudget;
+  auto State = Builder.createLoad(
+      Int64Ty, Builder.createConstInBoundsGEP1_64(Int64Ty, Total, 1));
+  State.setAlignment(8);
+  State.setOrdering(LLVMAtomicOrderingMonotonic);
+  auto Alone =
+      Builder.createICmpEQ(State, LLContext.getInt64(Budget::SoleWriter));
+  auto Old = Builder.createLoad(Int64Ty, Total);
+  Old.setAlignment(8);
+  Old.setOrdering(LLVMAtomicOrderingMonotonic);
+  auto New = Builder.createAdd(Builder.createZExt(Old, Int128Ty), Cost);
+  auto Fits = Builder.createICmpULE(New, Builder.createZExt(Limit, Int128Ty));
+  auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_owned");
+  Builder.createCondBr(Builder.createLikely(Builder.createAnd(Alone, Fits)),
+                       Commit, Fail);
+  Builder.positionAtEnd(Commit);
+  auto Store = Builder.createStore(Builder.createTrunc(New, Int64Ty), Total);
+  Store.setAlignment(8);
+  Store.setOrdering(LLVMAtomicOrderingMonotonic);
+  Builder.createBr(Success);
+  return State;
+}
+
+void Compiler::CompileContext::emitSharedCharge(
+    LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
+    LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
+    LLVM::BasicBlock Fail) noexcept {
   auto Entry = Builder.getInsertBlock();
   auto Check = LLVM::BasicBlock::create(LLContext, Fn, "gas_check");
   auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_commit");
@@ -250,7 +276,27 @@ void Compiler::CompileContext::compileGasCharge(
   auto Exec = Builder.createLoad(ExecCtxTy, Ctx);
   auto Gas = getGas(Builder, Exec);
   auto Limit = getGasLimit(Builder, Exec);
-  emitGasCharge(Builder, Fn, Gas, Limit, Sum, Success, Retry);
+  using Budget = Statistics::ExecutionBudget;
+  auto Check = LLVM::BasicBlock::create(LLContext, Fn, "gas_check_owner");
+  auto State =
+      emitExclusiveCharge(Builder, Fn, Gas, Limit, Sum, Success, Check);
+  Builder.positionAtEnd(Check);
+  auto Pending =
+      Builder.createICmpUGT(State, LLContext.getInt64(Budget::SoleWriter));
+  auto Release = LLVM::BasicBlock::create(LLContext, Fn, "gas_release");
+  auto Shared = LLVM::BasicBlock::create(LLContext, Fn, "gas_shared");
+  Builder.createCondBr(Pending, Release, Shared);
+  Builder.positionAtEnd(Release);
+  auto Writers = Builder.createConstInBoundsGEP1_64(Int64Ty, Gas, 1);
+  auto Handoff [[maybe_unused]] = Builder.createAtomicRMW(
+      LLVMAtomicRMWBinOpAnd, Writers, LLContext.getInt64(~Budget::Exclusive),
+      LLVMAtomicOrderingRelease);
+#if LLVM_VERSION_MAJOR >= 13
+  Handoff.setAlignment(8);
+#endif
+  Builder.createBr(Shared);
+  Builder.positionAtEnd(Shared);
+  emitSharedCharge(Builder, Fn, Gas, Limit, Sum, Success, Retry);
 
   Builder.positionAtEnd(Retry);
   auto One = LLContext.getInt64(1);
@@ -260,7 +306,7 @@ void Compiler::CompileContext::compileGasCharge(
   Index.addIncoming(LLContext.getInt64(0), Retry);
   auto Cost = LoadCost(Exec, Offset, Index);
   auto Partial = LLVM::BasicBlock::create(LLContext, Fn, "partial");
-  emitGasCharge(Builder, Fn, Gas, Limit, Cost, Next, Partial);
+  emitSharedCharge(Builder, Fn, Gas, Limit, Cost, Next, Partial);
 
   Builder.positionAtEnd(Next);
   auto Accepted = Builder.createAdd(Index, One);

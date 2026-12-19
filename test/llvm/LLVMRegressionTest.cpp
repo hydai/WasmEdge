@@ -393,6 +393,14 @@ TEST(LLVMRegressionTest, MeteringCapabilities) {
         const auto *Func = VM.getActiveModule()->findFuncExports("read");
         ASSERT_NE(Func, nullptr);
         EXPECT_EQ(Func->isCompiledFunction(), (Built & Requested) == Requested);
+        if (Func->isCompiledFunction()) {
+          const auto Capabilities =
+              Func->getSymbol().getExecutable()->getMetering();
+          EXPECT_EQ(Capabilities.supportsExclusiveGas(), bool(Built & 2));
+          EXPECT_EQ(Capabilities.getBinaryVersion(),
+                    Built & 2 ? AOT::kBinaryVersion
+                              : AOT::kLegacyBinaryVersion);
+        }
         auto Res = VM.execute("read");
         if (Requested & 2) {
           ASSERT_FALSE(Res);
@@ -1024,6 +1032,98 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX - 1);
     EXPECT_EQ(Stats.getInstrCount(), 13U);
   }
+}
+
+TEST(LLVMRegressionTest, BudgetHandoff) {
+  // Test concurrent writes while a compiled loop waits for a signal.
+  //
+  //   1.  Let a different executor run the function that ends the loop.
+  //   2.  Charge and refund through the statistics API during the loop.
+  //   3.  Expose the atomic total and retain it across a clear.
+
+  // (module
+  //   (memory 1 1 shared)
+  //   (func (export "spin")
+  //     loop
+  //       i32.const 0 i32.atomic.load i32.eqz br_if 0
+  //     end)
+  //   (func (export "set") (param i32)
+  //     i32.const 0 local.get 0 i32.atomic.store))
+  const std::array<Byte, 74> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02,
+      0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x03, 0x02, 0x00,
+      0x01, 0x05, 0x04, 0x01, 0x03, 0x01, 0x01, 0x07, 0x0e, 0x02, 0x04,
+      0x73, 0x70, 0x69, 0x6e, 0x00, 0x00, 0x03, 0x73, 0x65, 0x74, 0x00,
+      0x01, 0x0a, 0x1b, 0x02, 0x0e, 0x00, 0x03, 0x40, 0x41, 0x00, 0xfe,
+      0x10, 0x02, 0x00, 0x45, 0x0d, 0x00, 0x0b, 0x0b, 0x0a, 0x00, 0x41,
+      0x00, 0x20, 0x00, 0xfe, 0x17, 0x02, 0x00, 0x0b};
+
+  Configure Conf;
+  Conf.addProposal(Proposal::Threads);
+  Conf.getStatisticsConfigure().setCostMeasuring(true);
+  Conf.getStatisticsConfigure().setInstructionCounting(true);
+  Conf.getStatisticsConfigure().setCostLimit(UINT64_C(1) << 32);
+  auto Mod = compileToJIT(Conf, Wasm);
+  ASSERT_NE(Mod, nullptr);
+  Statistics::Statistics Stats;
+  Executor::Executor First(Conf, &Stats);
+  Executor::Executor Second(Conf, &Stats);
+  Runtime::StoreManager Store;
+  auto Instance = First.instantiateModule(Store, *Mod);
+  ASSERT_TRUE(Instance);
+  const auto *Spin = (*Instance)->findFuncExports("spin");
+  const auto *Set = (*Instance)->findFuncExports("set");
+  ASSERT_NE(Spin, nullptr);
+  ASSERT_NE(Set, nullptr);
+  ASSERT_TRUE(Spin->isCompiledFunction());
+  ASSERT_TRUE(Set->isCompiledFunction());
+  const auto Signal = [&](uint32_t Value) {
+    return Second.invoke(Set, {ValVariant(Value)}, {ValType(TypeCode::I32)});
+  };
+  const auto Run = [&](auto During, uint64_t Extra) {
+    ASSERT_TRUE(Signal(0));
+    Stats.clear();
+    std::atomic<bool> Done{false};
+    std::thread Worker([&] {
+      EXPECT_TRUE(First.invoke(Spin, {}, {}));
+      Done.store(true);
+    });
+    while (Stats.getTotalCost() == 0 && !Done.load()) {
+      std::this_thread::yield();
+    }
+    During();
+    EXPECT_TRUE(Signal(1));
+    Worker.join();
+    EXPECT_EQ(Stats.getTotalCost(), Stats.getInstrCount() + Extra);
+  };
+
+  // The spinning function cannot finish until the other executor runs.
+  Run([] {}, 0);
+
+  // Direct debits and refunds participate in the same handoff.
+  Run(
+      [&] {
+        EXPECT_TRUE(Stats.addCost(17));
+        EXPECT_TRUE(Stats.subCost(4));
+      },
+      13);
+
+  // A retained reference may still write during the next invocation.
+  std::atomic_uint64_t *Total = nullptr;
+  Run(
+      [&] {
+        Total = &Stats.getTotalCostRef();
+        Total->fetch_add(7);
+      },
+      7);
+  ASSERT_NE(Total, nullptr);
+  Run(
+      [&] {
+        for (unsigned I = 0; I < 2048; ++I) {
+          Total->fetch_add(1);
+        }
+      },
+      2048);
 }
 
 TEST(LLVMRegressionTest, CountedMemoryLoops) {

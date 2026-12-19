@@ -1182,7 +1182,7 @@ private:
       if (InstrCount) {
         InstrCount->fetch_add(1, std::memory_order_relaxed);
       }
-      return !Budget || Budget->addInstrCost(Code);
+      return !Budget || Budget->charge(Budget->getCost(Code));
     }
 
     std::atomic_uint64_t *InstrCount;

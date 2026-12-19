@@ -690,7 +690,13 @@ TEST(ExecutorRegressionTest, CostLimit) {
   }
 
   // The call and callback fit, but the caller's final end exceeds the limit.
-  {
+  std::vector<RunMode> Modes{RunMode::Interpreter};
+#ifdef WASMEDGE_USE_LLVM
+  Modes.push_back(RunMode::JIT);
+  Modes.push_back(RunMode::LazyJIT);
+#endif
+  for (const auto Mode : Modes) {
+    SCOPED_TRACE(static_cast<int>(Mode));
     class Reenter : public Runtime::HostFunction<Reenter> {
     public:
       Reenter() : HostFunction(10) {}
@@ -702,6 +708,7 @@ TEST(ExecutorRegressionTest, CostLimit) {
       }
     };
     Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(Mode);
     Conf.getStatisticsConfigure().setCostMeasuring(true);
     Conf.getStatisticsConfigure().setCostLimit(17);
     Runtime::Instance::ModuleInstance HostMod("host");

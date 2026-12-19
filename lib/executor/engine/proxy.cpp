@@ -45,6 +45,8 @@ struct Executor::ProxyHelper<Expect<RetT> (Executor::*)(Runtime::StackManager &,
   template <Expect<RetT> (Executor::*Func)(Runtime::StackManager &,
                                            ArgsT...) noexcept>
   static auto proxy(ArgsT... Args) {
+    auto *Budget = This->Meter.Budget;
+    const bool Owned = Budget && Budget->releaseExclusive();
 #if defined(__s390x__)
     // Required on s390x: materializing args prevents runtime failures in
     // release builds.
@@ -63,6 +65,11 @@ struct Executor::ProxyHelper<Expect<RetT> (Executor::*)(Runtime::StackManager &,
 #endif
     if (unlikely(!Res)) {
       Fault::emitFault(Res.error());
+    }
+    if constexpr (!std::is_same_v<RetT, void *>) {
+      if (Owned) {
+        Budget->tryResumeExclusive();
+      }
     }
     if constexpr (std::is_same_v<RetT, RefVariant>) {
       return (*Res).getRawData();

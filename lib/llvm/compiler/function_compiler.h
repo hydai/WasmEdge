@@ -90,7 +90,7 @@ private:
   LLVM::Value instructionCost(OpCode Code) noexcept;
   LLVM::Value recordGasOps(AST::InstrView Instrs) noexcept;
   void emitMetering(LLVM::Value Size, LLVM::Value Cost, LLVM::Value Offset,
-                    bool Loop) noexcept;
+                    bool InlineCharge) noexcept;
   LLVM::Value batchCost(AST::InstrView Instrs) noexcept;
   void accountInstructions(const GasBatch &Batch,
                            LLVM::Value UsePrefix = {}) noexcept;

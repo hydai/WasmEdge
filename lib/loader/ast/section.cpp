@@ -205,10 +205,6 @@ Expect<void> Loader::loadSection(AST::TagSection &Sec) {
 
 namespace {
 
-inline constexpr uint32_t HostVersion() noexcept {
-  return WasmEdge::AOT::kBinaryVersion;
-}
-
 inline constexpr uint8_t HostOSType() noexcept {
 #if WASMEDGE_OS_LINUX
   return UINT8_C(1);
@@ -250,7 +246,7 @@ Expect<void> Loader::loadSection(FileMgr &VecMgr, AST::AOTSection &Sec) {
     return E;
   }));
   Sec.setVersion(Version);
-  if (unlikely(Sec.getVersion() != HostVersion())) {
+  if (unlikely(!AOT::supportsBinaryVersion(Sec.getVersion()))) {
     spdlog::error(ErrCode::Value::MalformedSection);
     spdlog::error("    AOT binary version unmatched."sv);
     return Unexpect(ErrCode::Value::MalformedSection);
@@ -391,7 +387,7 @@ Expect<void> Loader::loadSection(FileMgr &VecMgr, AST::AOTSection &Sec) {
     if (VecMgr.getRemainSize() != 0) {
       return Unexpect(ErrCode::Value::MalformedSection);
     }
-    Sec.setMetering(AOT::Metering(Word));
+    Sec.setMetering(AOT::Metering(Word, Version));
   }
   return {};
 }

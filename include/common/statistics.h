@@ -22,14 +22,25 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 namespace WasmEdge {
+namespace Executor {
+class Executor;
+} // namespace Executor
+
 namespace Statistics {
 
 class ExecutionBudget {
+  friend class Executor::Executor;
+
 public:
+  static constexpr uint64_t Exclusive = UINT64_C(1) << 63;
+  static constexpr uint64_t SoleWriter = Exclusive | 1;
+
   explicit ExecutionBudget(uint64_t Limit) noexcept : CostLimit(Limit) {}
 
   void setCostTable(Span<const uint64_t> Table) {
@@ -59,9 +70,14 @@ public:
 
   /// Getter for total gas cost.
   uint64_t getTotalCost() const {
-    return CostSum.load(std::memory_order_relaxed);
+    return Gas.Total.load(std::memory_order_relaxed);
   }
-  std::atomic_uint64_t &getTotalCostRef() { return CostSum; }
+  std::atomic_uint64_t &getTotalCostRef() {
+    if (Gas.Writers.fetch_or(Exposed, std::memory_order_acquire) & Exclusive) {
+      waitForHandoff();
+    }
+    return Gas.Total;
+  }
 
   /// Getter and setter for cost limit.
   void setCostLimit(uint64_t Lim) { CostLimit = Lim; }
@@ -69,36 +85,105 @@ public:
 
   /// Add cost and return false if the limit is exceeded.
   bool addCost(uint64_t Cost) {
-    const auto Limit = CostLimit;
-    uint64_t OldCostSum = CostSum.load(std::memory_order_relaxed);
-    uint64_t NewCostSum;
-    do {
-      if (unlikely(OldCostSum > Limit || Cost > Limit - OldCostSum)) {
-        return false;
-      }
-      NewCostSum = OldCostSum + Cost;
-    } while (!CostSum.compare_exchange_weak(OldCostSum, NewCostSum,
-                                            std::memory_order_relaxed));
-    return true;
+    Writer Access(this);
+    return charge(Cost);
   }
 
   /// Return cost back.
   bool subCost(uint64_t Cost) {
-    uint64_t OldCostSum = CostSum.load(std::memory_order_relaxed);
+    Writer Access(this);
+    uint64_t OldCostSum = Gas.Total.load(std::memory_order_relaxed);
     uint64_t NewCostSum;
     do {
       if (unlikely(OldCostSum <= Cost)) {
         return false;
       }
       NewCostSum = OldCostSum - Cost;
-    } while (!CostSum.compare_exchange_weak(OldCostSum, NewCostSum,
-                                            std::memory_order_relaxed));
+    } while (!Gas.Total.compare_exchange_weak(OldCostSum, NewCostSum,
+                                              std::memory_order_relaxed));
     return true;
   }
 
-  void clear() noexcept { CostSum.store(0, std::memory_order_relaxed); }
+  void clear() noexcept {
+    Writer Access(this);
+    Gas.Total.store(0, std::memory_order_relaxed);
+  }
 
 private:
+  static constexpr uint64_t Exposed = UINT64_C(1) << 62;
+  struct alignas(8) Counter {
+    std::atomic_uint64_t Total{0};
+    std::atomic_uint64_t Writers{0};
+  };
+  static_assert(offsetof(Counter, Writers) == sizeof(uint64_t));
+
+  void waitForHandoff() const noexcept {
+    while (Gas.Writers.load(std::memory_order_acquire) & Exclusive) {
+      std::this_thread::yield();
+    }
+  }
+
+  bool releaseExclusive() noexcept {
+    if (Gas.Writers.load(std::memory_order_relaxed) & Exclusive) {
+      Gas.Writers.fetch_and(~Exclusive, std::memory_order_release);
+      return true;
+    }
+    return false;
+  }
+
+  void tryResumeExclusive() noexcept {
+    uint64_t Single = 1;
+    Gas.Writers.compare_exchange_strong(Single, SoleWriter,
+                                        std::memory_order_acquire);
+  }
+
+  class Writer {
+  public:
+    explicit Writer(ExecutionBudget *B, bool CanOwn = false) noexcept
+        : Budget(B) {
+      if (!Budget) {
+        return;
+      }
+      auto &Writers = Budget->Gas.Writers;
+      uint64_t Idle = 0;
+      if (CanOwn && Writers.compare_exchange_strong(
+                        Idle, SoleWriter, std::memory_order_acquire)) {
+        return;
+      }
+      if (Writers.fetch_add(1, std::memory_order_acquire) & Exclusive) {
+        Budget->waitForHandoff();
+      }
+    }
+
+    Writer(const Writer &) = delete;
+    Writer &operator=(const Writer &) = delete;
+
+    ~Writer() noexcept {
+      if (Budget) {
+        auto &Writers = Budget->Gas.Writers;
+        const auto Owner = Writers.load(std::memory_order_relaxed) & Exclusive;
+        Writers.fetch_sub(Owner + 1, std::memory_order_release);
+      }
+    }
+
+  private:
+    ExecutionBudget *const Budget;
+  };
+
+  bool charge(uint64_t Cost) noexcept {
+    const auto Limit = CostLimit;
+    uint64_t OldCostSum = Gas.Total.load(std::memory_order_relaxed);
+    uint64_t NewCostSum;
+    do {
+      if (unlikely(OldCostSum > Limit || Cost > Limit - OldCostSum)) {
+        return false;
+      }
+      NewCostSum = OldCostSum + Cost;
+    } while (!Gas.Total.compare_exchange_weak(OldCostSum, NewCostSum,
+                                              std::memory_order_relaxed));
+    return true;
+  }
+
   uint64_t getCost(OpCode Code) const noexcept {
     return CostTab.empty() ? 1 : CostTab[static_cast<uint16_t>(Code)];
   }
@@ -106,7 +191,7 @@ private:
   static constexpr size_t TableSize = UINT16_MAX + 1U;
   std::vector<uint64_t> CostTab;
   uint64_t CostLimit;
-  std::atomic_uint64_t CostSum{0};
+  Counter Gas;
 };
 
 class Statistics {

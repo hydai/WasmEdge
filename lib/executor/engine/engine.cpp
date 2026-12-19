@@ -2220,6 +2220,8 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
 
   const auto LocalMeter = Meter;
   const bool Metered = LocalMeter.InstrCount || LocalMeter.Budget;
+  Statistics::ExecutionBudget::Writer Access(PC != PCEnd ? LocalMeter.Budget
+                                                         : nullptr);
   while (PC != PCEnd) {
     if (unlikely(Metered) && unlikely(!LocalMeter.account(PC->getOpCode()))) {
       spdlog::error(ErrCode::Value::CostLimitExceeded);
