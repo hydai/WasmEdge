@@ -1173,6 +1173,11 @@ private:
       return {};
     }
 
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((always_inline))
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
     bool account(OpCode Code) const noexcept {
       if (InstrCount) {
         InstrCount->fetch_add(1, std::memory_order_relaxed);
