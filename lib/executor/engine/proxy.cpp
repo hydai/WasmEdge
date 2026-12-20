@@ -5,6 +5,7 @@
 #include "system/fault.h"
 
 #include <cstdint>
+#include <deque>
 
 namespace WasmEdge {
 namespace Executor {
@@ -15,8 +16,19 @@ thread_local Executor::ExecutorContext Executor::ExecutionContext;
 thread_local Executor::PendingExnStruct Executor::PendingExn;
 thread_local std::array<StackTraceEntry, 256> Executor::StackTrace;
 thread_local size_t Executor::StackTraceSize = 0;
+thread_local Statistics::ExecutionBudget::Lease *Executor::TopLease = nullptr;
+thread_local size_t Executor::LeaseDepth = 0;
 
 namespace {
+
+/// Gas cells of the thread. A deque keeps the address of a cell, and a cell
+/// that an activation left is used again.
+using LeaseStack = std::deque<Statistics::ExecutionBudget::Lease>;
+
+/// The pointer and the flag have no destructor: a call that runs after the
+/// thread-local destructors of its thread finds no cells and makes new ones.
+thread_local LeaseStack *ThreadLeases = nullptr;
+thread_local bool ThreadEnded = false;
 
 /// Helper for the call proxies: keep an escaped exception pending for the
 /// post-call check in the compiled caller and skip the results.
@@ -45,8 +57,6 @@ struct Executor::ProxyHelper<Expect<RetT> (Executor::*)(Runtime::StackManager &,
   template <Expect<RetT> (Executor::*Func)(Runtime::StackManager &,
                                            ArgsT...) noexcept>
   static auto proxy(ArgsT... Args) {
-    auto *Budget = This->Meter.Budget;
-    const bool Owned = Budget && Budget->releaseExclusive();
 #if defined(__s390x__)
     // Required on s390x: materializing args prevents runtime failures in
     // release builds.
@@ -66,11 +76,6 @@ struct Executor::ProxyHelper<Expect<RetT> (Executor::*)(Runtime::StackManager &,
     if (unlikely(!Res)) {
       Fault::emitFault(Res.error());
     }
-    if constexpr (!std::is_same_v<RetT, void *>) {
-      if (Owned) {
-        Budget->tryResumeExclusive();
-      }
-    }
     if constexpr (std::is_same_v<RetT, RefVariant>) {
       return (*Res).getRawData();
     } else if constexpr (!std::is_void_v<RetT>) {
@@ -78,6 +83,56 @@ struct Executor::ProxyHelper<Expect<RetT> (Executor::*)(Runtime::StackManager &,
     }
   }
 };
+
+void Executor::giveBackGas() noexcept {
+  // Only the top cell of a thread can hold a part.
+  if (TopLease && TopLease->holdsPart()) {
+    TopLease->budget()->giveBack(*TopLease);
+  }
+}
+
+Statistics::ExecutionBudget::Lease &
+Executor::pushLease(Statistics::ExecutionBudget &Budget) noexcept {
+  if (unlikely(!ThreadLeases)) {
+    // Frees the cells when the thread ends. Cells in use stay, because their
+    // budgets still point at them.
+    struct Keeper {
+      ~Keeper() noexcept {
+        ThreadEnded = true;
+        if (LeaseDepth == 0) {
+          delete ThreadLeases;
+          ThreadLeases = nullptr;
+        }
+      }
+    };
+    if (!ThreadEnded) {
+      thread_local Keeper AtThreadExit;
+    }
+    ThreadLeases = new LeaseStack;
+  }
+  auto &Cells = *ThreadLeases;
+  if (LeaseDepth == Cells.size()) {
+    Cells.emplace_back();
+  }
+  auto &Cell = Cells[LeaseDepth++];
+  Budget.enroll(Cell);
+  TopLease = &Cell;
+  return Cell;
+}
+
+void Executor::popLeases(size_t Depth) noexcept {
+  auto &Cells = *ThreadLeases;
+  while (LeaseDepth > Depth) {
+    auto &Cell = Cells[--LeaseDepth];
+    Cell.budget()->withdraw(Cell);
+  }
+  TopLease = Depth ? &Cells[Depth - 1] : nullptr;
+  // An ended thread has no destructor left that frees the cells.
+  if (unlikely(ThreadEnded) && Depth == 0) {
+    delete ThreadLeases;
+    ThreadLeases = nullptr;
+  }
+}
 
 #if defined(__clang_major__) && __clang_major__ >= 10
 #pragma clang diagnostic push
@@ -690,10 +745,10 @@ Executor::proxyCatchPop(Runtime::StackManager &,
 
 Expect<uint32_t> Executor::proxyChargeGas(Runtime::StackManager &,
                                           const uint64_t Cost) noexcept {
-  return Statistics::ExecutionBudget::chargeShared(
-             *ExecutionContext.Gas, ExecutionContext.GasLimit, Cost)
-             ? 1U
-             : 0U;
+  if (!Meter.Budget) {
+    return 1U;
+  }
+  return TopLease->charge(Cost) ? 1U : 0U;
 }
 
 } // namespace Executor

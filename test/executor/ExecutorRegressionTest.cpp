@@ -587,6 +587,8 @@ TEST(ExecutorRegressionTest, CostLimit) {
   //   4.  Each measurement is independent at branches and host calls.
   //   5.  A host callback re-enters Wasm on the same budget.
   //   6.  A host function invoked without a Wasm frame is charged its cost.
+  //   7.  A host function changes the limit during the call.
+  //   8.  A thread-local destructor runs Wasm when its thread ends.
 
   // Host function with a cost of 10.
   class Costly : public Runtime::HostFunction<Costly> {
@@ -756,6 +758,94 @@ TEST(ExecutorRegressionTest, CostLimit) {
     EXPECT_EQ(Res.error(), ErrCode::Value::CostLimitExceeded);
     EXPECT_EQ(Stats.getTotalCost(), 0U);
   }
+
+  // The new limit applies to the next charge of the caller.
+  for (const auto Mode : Modes) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    struct Change {
+      Statistics::Statistics *Stats;
+      bool Raise;
+    };
+    class Relimit : public Runtime::HostFunction<Relimit> {
+    public:
+      explicit Relimit(const Change *Target)
+          : HostFunction(10), State(Target) {}
+      Expect<void> body(const Runtime::CallingFrame &) {
+        State->Stats->setCostLimit(State->Raise ? 12
+                                                : State->Stats->getTotalCost());
+        return {};
+      }
+
+    private:
+      const Change *State;
+    };
+    Change State{nullptr, true};
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Conf.getStatisticsConfigure().setCostLimit(11);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Relimit>(&State));
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    State.Stats = &Stats;
+    // The limit covers the call and the host function. The host function
+    // raises it for the final end.
+    State.Raise = true;
+    EXPECT_TRUE(VM.execute("host"));
+    EXPECT_EQ(Stats.getTotalCost(), 12U);
+    // The host function lowers the limit to the total. The final end does not
+    // fit.
+    Stats.clear();
+    Stats.setCostLimit(100);
+    State.Raise = false;
+    const auto Res = VM.execute("host");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), 11U);
+  }
+
+  // The object is made before the first call of the thread, so its destructor
+  // runs after the thread-local data of the executor is gone.
+  {
+    struct AtExit {
+      std::function<void()> Run;
+      ~AtExit() {
+        if (Run) {
+          Run();
+        }
+      }
+    };
+    Configure Conf;
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Costly>());
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto Call = [&VM] {
+      return VM
+          .execute("else", {ValVariant(UINT32_C(0))}, {ValType(TypeCode::I32)})
+          .has_value();
+    };
+    bool First = false;
+    bool Last = false;
+    std::thread Worker([&] {
+      thread_local AtExit Final;
+      Final.Run = [&] { Last = Call(); };
+      First = Call();
+    });
+    Worker.join();
+    EXPECT_TRUE(First);
+    EXPECT_TRUE(Last);
+    EXPECT_EQ(VM.getStatistics().getTotalCost(), 12U);
+  }
 }
 
 TEST(ExecutorRegressionTest, SharedCostLimit) {
@@ -767,6 +857,9 @@ TEST(ExecutorRegressionTest, SharedCostLimit) {
   //   4.  A thread waits in memory.atomic.wait while another uses the limit.
   //   5.  A reader sees the spent total while a loop runs.
   //   6.  A log callback clears and charges during a trap.
+  //   7.  A log callback waits while another thread clears the total.
+  //   8.  Two threads trap while the log callback clears the total.
+  //   9.  A host function logs, runs Wasm, then waits.
 
   // Host function with a cost. Its body is a callable of the test.
   class Hosted : public Runtime::HostFunction<Hosted> {
@@ -844,6 +937,7 @@ TEST(ExecutorRegressionTest, SharedCostLimit) {
     std::atomic<bool> Entered{false};
     std::atomic<bool> Release{false};
     bool ClearInside = false;
+    bool Reenter = false;
     std::array<uint64_t, 3> Seen{};
     std::array<ErrCode, 3> Inner{};
     bool Added = false;
@@ -860,7 +954,17 @@ TEST(ExecutorRegressionTest, SharedCostLimit) {
     HostMod.addHostFunc(
         "pause",
         std::make_unique<Hosted>(
-            UINT64_C(3), [&](const Runtime::CallingFrame &) -> Expect<void> {
+            UINT64_C(3),
+            [&](const Runtime::CallingFrame &Frame) -> Expect<void> {
+              if (Reenter) {
+                const std::array<ValVariant, 1> Args{
+                    ValVariant(UINT32_C(1000))};
+                const std::array<ValType, 1> Types{ValType(TypeCode::I32)};
+                spdlog::error("message of a host function"sv);
+                EXPECT_TRUE(Frame.getExecutor()->invoke(
+                    VM.getActiveModule()->findFuncExports("spin"), Args,
+                    Types));
+              }
               Entered = true;
               while (!Release.load()) {
                 std::this_thread::yield();
@@ -1056,6 +1160,68 @@ TEST(ExecutorRegressionTest, SharedCostLimit) {
       Stats.setCostLimit(Spin);
       EXPECT_TRUE(Exec("spin", {1000}));
       EXPECT_EQ(Stats.getTotalCost(), Spin);
+    }
+
+    // The thread that traps holds no part while the callback runs.
+    {
+      Reset();
+      std::atomic<bool> Waiting{false};
+      std::atomic<bool> Resume{false};
+      std::atomic<bool> Done{false};
+      const auto Logger = spdlog::default_logger();
+      WasmEdge::Log::setLoggingCallback([&](const spdlog::details::log_msg &) {
+        Waiting = true;
+        while (!Resume.load()) {
+          std::this_thread::yield();
+        }
+      });
+      std::thread Worker([&] {
+        EXPECT_FALSE(Exec("trap"));
+        Done = true;
+      });
+      while (!Waiting.load() && !Done.load()) {
+        std::this_thread::yield();
+      }
+      EXPECT_TRUE(Waiting.load());
+      Stats.clear();
+      Resume = true;
+      Worker.join();
+      spdlog::set_default_logger(Logger);
+      Stats.clear();
+      Stats.setCostLimit(Spin);
+      EXPECT_TRUE(Exec("spin", {1000}));
+      EXPECT_EQ(Stats.getTotalCost(), Spin);
+    }
+
+    // A thread that waits for the callback of the other one holds no part.
+    {
+      Reset();
+      const auto Logger = spdlog::default_logger();
+      WasmEdge::Log::setLoggingCallback(
+          [&](const spdlog::details::log_msg &) { Stats.clear(); });
+      const auto Trap = [&] {
+        for (uint32_t I = 0; I < 100; ++I) {
+          EXPECT_FALSE(Exec("trap"));
+        }
+      };
+      std::thread Worker(Trap);
+      Trap();
+      Worker.join();
+      spdlog::set_default_logger(Logger);
+    }
+
+    // The log call does not end the host call: the inner call gets a new cell.
+    // The level keeps the statistics report of the inner call from the
+    // callback.
+    {
+      const auto Logger = spdlog::default_logger();
+      WasmEdge::Log::setLoggingCallback(
+          [](const spdlog::details::log_msg &) {});
+      spdlog::default_logger()->set_level(spdlog::level::err);
+      Reenter = true;
+      Check("pause", {}, Pause + Spin, false);
+      Reenter = false;
+      spdlog::set_default_logger(Logger);
     }
 
     // Each mode ran the engine that it names.

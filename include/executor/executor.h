@@ -19,6 +19,7 @@
 #include "common/configure.h"
 #include "common/defines.h"
 #include "common/errcode.h"
+#include "common/spdlog.h"
 #include "common/statistics.h"
 #include "common/types.h"
 #include "runtime/callingframe.h"
@@ -143,7 +144,15 @@ private:
 class Executor {
 public:
   Executor(const Configure &Conf, Statistics::Statistics *S = nullptr) noexcept
-      : Conf(Conf), Meter(this->Conf.getStatisticsConfigure(), S) {}
+      : Conf(Conf), Meter(this->Conf.getStatisticsConfigure(), S) {
+    Log::setLoggingCallbackHook(&giveBackGas);
+  }
+
+  /// Give the gas part of the calling thread back to its budget. A thread
+  /// calls it before it waits for a lock or runs a logging callback. A sink
+  /// that a caller adds to spdlog gets no such call, so it must not clear,
+  /// charge or run Wasm on a shared budget while it holds its lock.
+  static void giveBackGas() noexcept;
 
   /// Getter for configuration.
   const Configure &getConfigure() const { return Conf; }
@@ -1152,6 +1161,62 @@ private:
   /// Record stack trace on error
   static thread_local std::array<StackTraceEntry, 256> StackTrace;
   static thread_local size_t StackTraceSize;
+  /// Innermost gas cell in use on this thread, of any budget. Null when none.
+  static thread_local Statistics::ExecutionBudget::Lease *TopLease;
+  /// Number of gas cells in use on this thread.
+  static thread_local size_t LeaseDepth;
+
+  /// Takes the next gas cell of the thread, enrolls it and makes it the
+  /// innermost one.
+  static Statistics::ExecutionBudget::Lease &
+  pushLease(Statistics::ExecutionBudget &Budget) noexcept;
+  /// Withdraws the gas cells of the thread above a depth.
+  static void popLeases(size_t Depth) noexcept;
+
+  /// Gives one activation its gas cell.
+  class LeaseScope {
+  public:
+    /// An activation charges on the cell of its caller. It takes a new cell
+    /// when the caller has another budget or waits in a host function.
+    explicit LeaseScope(Statistics::ExecutionBudget *Budget) noexcept {
+      if (Budget) {
+        if (TopLease && TopLease->budget() == Budget && !TopLease->inHost()) {
+          Cell = TopLease;
+        } else {
+          Cell = &pushLease(*Budget);
+          Pushed = true;
+        }
+      }
+      Depth = LeaseDepth;
+    }
+    LeaseScope(const LeaseScope &) = delete;
+    LeaseScope &operator=(const LeaseScope &) = delete;
+    ~LeaseScope() noexcept {
+      if (Pushed) {
+        popLeases(Depth - 1);
+      }
+    }
+
+    /// The cell of the activation. Null without a budget.
+    Statistics::ExecutionBudget::Lease *get() const noexcept { return Cell; }
+
+    /// A longjmp skips the scopes of inner activations. This drops their
+    /// cells at the landing and gives the part of this cell back.
+    void unwind() noexcept {
+      if (LeaseDepth != Depth) {
+        popLeases(Depth);
+      }
+      if (Cell) {
+        Cell->budget()->giveBack(*Cell);
+      }
+    }
+
+  private:
+    Statistics::ExecutionBudget::Lease *Cell = nullptr;
+    /// Number of cells in use while the activation runs.
+    size_t Depth;
+    bool Pushed = false;
+  };
 
   /// WasmEdge configuration
   const Configure Conf;
@@ -1189,11 +1254,12 @@ private:
 #elif defined(_MSC_VER)
     __forceinline
 #endif
-    bool account(OpCode Code, uint32_t *Retries = nullptr) const noexcept {
+    bool account(Statistics::ExecutionBudget::Lease *Cell,
+                 OpCode Code) const noexcept {
       if (InstrCount) {
         InstrCount->fetch_add(1, std::memory_order_relaxed);
       }
-      return !Budget || Budget->charge(Budget->getCost(Code), Retries);
+      return !Budget || Cell->charge(Budget->getCost(Code));
     }
 
     std::atomic_uint64_t *InstrCount;

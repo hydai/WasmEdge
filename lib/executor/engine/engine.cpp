@@ -2219,13 +2219,12 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
   };
 
   const auto LocalMeter = Meter;
-  uint32_t Retries = Statistics::ExecutionBudget::InterpreterBackoff.retries();
   const bool Metered = LocalMeter.InstrCount || LocalMeter.Budget;
-  Statistics::ExecutionBudget::Writer Access(PC != PCEnd ? LocalMeter.Budget
-                                                         : nullptr);
+  LeaseScope Gas(PC != PCEnd ? LocalMeter.Budget : nullptr);
+  auto *const Cell = Gas.get();
   while (PC != PCEnd) {
     if (unlikely(Metered) &&
-        unlikely(!LocalMeter.account(PC->getOpCode(), &Retries))) {
+        unlikely(!LocalMeter.account(Cell, PC->getOpCode()))) {
       spdlog::error(ErrCode::Value::CostLimitExceeded);
       spdlog::error(ErrInfo::InfoInstruction(PC->getOpCode(), PC->getOffset()));
       return Unexpect(ErrCode::Value::CostLimitExceeded);
@@ -2235,6 +2234,11 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
     [[msvc::forceinline_calls]]
 #endif
     if (auto Res = Dispatch(); unlikely(!Res)) {
+      // A thread does not hold a part while it writes the stack trace and the
+      // coredump. A pending exception for compiled code takes this branch too.
+      if (Cell) {
+        LocalMeter.Budget->giveBack(*Cell);
+      }
       StackTraceSize = interpreterStackTrace(StackMgr, StackTrace).size();
       if (Conf.getRuntimeConfigure().isEnableCoredump() &&
           Res.error().getErrCodePhase() == WasmPhase::Execution) {

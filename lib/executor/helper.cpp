@@ -46,10 +46,14 @@ Executor::SavedThreadLocal::SavedThreadLocal(
   if (auto *Budget = Ex.Meter.Budget) {
     ExecutionContext.CostTable = std::as_const(*Budget).getCostTable().data();
     ExecutionContext.UnitCosts = Budget->hasUnitCosts();
-    ExecutionContext.Gas = &Budget->Gas.Total;
-    ExecutionContext.GasLimit = Budget->getCostLimit();
+    // The cell holds UINT64_MAX minus its unused units, so the limit of the
+    // budget is not in the context.
+    ExecutionContext.Gas = TopLease->counter();
+    ExecutionContext.GasLimit = UINT64_MAX;
   } else {
-    static thread_local Statistics::ExecutionBudget::Counter UnusedGas;
+    // Every cost is zero, and the state lets the inline check accept it.
+    static thread_local Statistics::ExecutionBudget::Counter UnusedGas{
+        {0}, {Statistics::ExecutionBudget::SoleWriter}};
     static std::array<uint64_t, UINT16_MAX + 1> ZeroCostTable{};
     ExecutionContext.CostTable = ZeroCostTable.data();
     ExecutionContext.UnitCosts = 0;
@@ -181,10 +185,29 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
                        IsNativeEntry     // For native entry
     );
 
-    if (Meter.Budget && unlikely(!Meter.Budget->addCost(HostFunc.getCost()))) {
-      spdlog::error(ErrCode::Value::CostLimitExceeded);
-      return Unexpect(ErrCode::Value::CostLimitExceeded);
+    // The cell of the caller holds no part during the host function. Every
+    // way out leaves the host call once.
+    struct HostCall {
+      Statistics::ExecutionBudget *Budget;
+      Statistics::ExecutionBudget::Lease *Cell;
+      bool Succeeded;
+      ~HostCall() noexcept {
+        if (Budget) {
+          Budget->leaveHost(Cell, Succeeded);
+        }
+      }
+    };
+    Statistics::ExecutionBudget::Lease *Cell = nullptr;
+    if (Meter.Budget) {
+      if (TopLease && TopLease->budget() == Meter.Budget) {
+        Cell = TopLease;
+      }
+      if (unlikely(!Meter.Budget->enterHost(Cell, HostFunc.getCost()))) {
+        spdlog::error(ErrCode::Value::CostLimitExceeded);
+        return Unexpect(ErrCode::Value::CostLimitExceeded);
+      }
     }
+    HostCall Exit{Meter.Budget, Cell, false};
     if (Meter.Timing) {
       Meter.Timing->stopRecordWasm();
       Meter.Timing->startRecordHost();
@@ -219,6 +242,7 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
       }
       return Unexpect(Ret);
     }
+    Exit.Succeeded = true;
 
     // Push returns back to the stack.
     for (auto &R : Rets) {
@@ -247,19 +271,16 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     // Prepare arguments.
     Span<ValVariant> Args = StackMgr.getTopSpan(ArgsN);
     std::vector<ValVariant> Rets(RetsN);
+    LeaseScope Gas(Meter.Budget);
     SavedThreadLocal Saved(*this, StackMgr, Func);
 
     ErrCode Err;
     try {
       // Get symbol and execute the function.
       Fault FaultHandler;
-      Statistics::ExecutionBudget::Writer Access(Meter.Budget,
-                                                 Meter.Budget != nullptr);
       uint32_t Code = PREPARE_FAULT(FaultHandler);
       if (Code != 0) {
-        if (Meter.Budget) {
-          Meter.Budget->releaseExclusive();
-        }
+        Gas.unwind();
         auto InnerStackTrace = FaultHandler.stacktrace();
         {
           std::array<void *, 256> Buffer;
@@ -287,6 +308,10 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
       Err = E;
     }
     if (unlikely(Err)) {
+      // A thread does not hold a part while it reports a failure.
+      if (auto *Cell = Gas.get()) {
+        Meter.Budget->giveBack(*Cell);
+      }
       if (Err != ErrCode::Value::Terminated) {
         spdlog::error(Err);
       }

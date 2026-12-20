@@ -44,6 +44,11 @@ bool setLoggingLevelFromString(std::string_view Level);
 void setLoggingCallback(
     std::function<void(const spdlog::details::log_msg &)> Callback);
 
+/// Set a function that a thread calls before its message goes to the logging
+/// callback. The thread holds no lock of the logger at that time. A sink that
+/// a caller adds to spdlog directly does not run it.
+void setLoggingCallbackHook(void (*Hook)() noexcept) noexcept;
+
 } // namespace Log
 } // namespace WasmEdge
 

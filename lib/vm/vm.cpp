@@ -91,7 +91,10 @@ void VM::unsafeInitVM() {
     LazyEngine = std::make_unique<LLVM::LazyJITEngine>(Conf);
     ExecutorEngine.registerLazyCompilationCallback(
         [this](const Runtime::Instance::FunctionInstance *FuncInst)
-            -> Expect<void> { return LazyEngine->compileOnDemand(FuncInst); });
+            -> Expect<void> {
+          return LazyEngine->compileOnDemand(FuncInst,
+                                             &Executor::Executor::giveBackGas);
+        });
   }
 #endif
 
