@@ -166,14 +166,22 @@ LLVM::Value Compiler::CompileContext::emitGasCharge(
   }
   auto Alone =
       Builder.createICmpEQ(State, LLContext.getInt64(Budget::SoleWriter));
+  const bool CheckOwnerFirst = GasMode == GasModule::Infrastructure;
+  if (CheckOwnerFirst) {
+    auto Owned = LLVM::BasicBlock::create(LLContext, Fn, "gas_owner");
+    Builder.createCondBr(Builder.createLikely(Alone), Owned, Fail);
+    Builder.positionAtEnd(Owned);
+  }
   auto Old = Builder.createLoad(Int64Ty, Total);
   Old.setAlignment(8);
   Old.setOrdering(LLVMAtomicOrderingMonotonic);
   auto New = Builder.createAdd(Builder.createZExt(Old, Int128Ty), Cost);
   auto Fits = Builder.createICmpULE(New, Builder.createZExt(Limit, Int128Ty));
+  if (!CheckOwnerFirst) {
+    Fits = Builder.createAnd(Alone, Fits);
+  }
   auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_owned");
-  Builder.createCondBr(Builder.createLikely(Builder.createAnd(Alone, Fits)),
-                       Commit, Fail);
+  Builder.createCondBr(Builder.createLikely(Fits), Commit, Fail);
   Builder.positionAtEnd(Commit);
   auto Store = Builder.createStore(Builder.createTrunc(New, Int64Ty), Total);
   Store.setAlignment(8);
@@ -279,6 +287,7 @@ void Compiler::CompileContext::emitSharedCharge(
 }
 
 void Compiler::CompileContext::declareGasCharge(GasModule Kind) noexcept {
+  GasMode = Kind;
   const bool Local = Kind == GasModule::Standalone;
   const auto Linkage = Local ? LLVMPrivateLinkage : LLVMExternalLinkage;
   const auto OpsTy = Local ? Int64Ty : Int16Ty.getPointerTo();
@@ -331,9 +340,8 @@ Compiler::CompileContext::gasOpsArgument(LLVM::Builder &Builder,
 
 void Compiler::CompileContext::compileGasCharge(
     bool CountInstructions, LLVM::Value NativeCharge) noexcept {
-  const auto Codes = ChargeGas.Fn.getLinkage() == LLVMPrivateLinkage
-                         ? emitGasOps()
-                         : LLVM::Value{};
+  const auto Codes =
+      GasMode == GasModule::Standalone ? emitGasOps() : LLVM::Value{};
   LLVM::Builder Builder(LLContext);
   auto LoadCost = [&](LLVM::Value Exec, LLVM::Value Offset, LLVM::Value Index) {
     auto Addr = Codes ? Builder.createInBoundsGEP1(

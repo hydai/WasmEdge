@@ -436,7 +436,7 @@ TEST(LazyJITTest, GasAcrossBatches) {
   //
   //   1.  Reject the final end of the first function.
   //   2.  Reject the multiply in a second batch at the same limit.
-  //   3.  Change the weights and call both cached functions again.
+  //   3.  Change the weights and reuse both batches with a shared counter.
 
   using Level = CompilerConfigure::OptimizationLevel;
   for (auto Opt : {Level::O0, Level::O3}) {
@@ -483,18 +483,19 @@ TEST(LazyJITTest, GasAcrossBatches) {
       EXPECT_EQ(VM.getLazyCompiledFuncCount(), 2U);
 
       // Revisit the first batch after the second has been linked.
+      auto &Counter = Stats.getTotalCostRef();
       Weights[static_cast<uint16_t>(OpCode::I32__add)] = 8;
       Weights[static_cast<uint16_t>(OpCode::I32__mul)] = 2;
       Result = Run("add");
       ASSERT_FALSE(Result);
       EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
-      EXPECT_EQ(Stats.getTotalCost(), 4U);
+      EXPECT_EQ(Counter.load(), 4U);
       EXPECT_EQ(Stats.getInstrCount(), Count ? 3U : 0U);
       Result = Run("mul");
       ASSERT_TRUE(Result);
       ASSERT_EQ(Result->size(), 1U);
       EXPECT_EQ((*Result)[0].first.get<uint32_t>(), 50U);
-      EXPECT_EQ(Stats.getTotalCost(), 7U);
+      EXPECT_EQ(Counter.load(), 7U);
       EXPECT_EQ(Stats.getInstrCount(), Count ? 4U : 0U);
       EXPECT_EQ(VM.getLazyCompiledFuncCount(), 2U);
     }

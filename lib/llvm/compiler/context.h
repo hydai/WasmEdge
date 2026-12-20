@@ -120,6 +120,7 @@ struct Compiler::CompileContext {
   std::vector<uint16_t> GasOps;
   LLVM::Value GasOpsBase;
   enum class GasModule { Standalone, Infrastructure, Batch };
+  GasModule GasMode = GasModule::Standalone;
   void declareGasCharge(GasModule Kind) noexcept;
   LLVM::Value emitGasOps() noexcept;
   LLVM::Value gasOpsArgument(LLVM::Builder &Builder,
