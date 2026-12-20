@@ -1381,7 +1381,7 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
     const auto &Exit = Group[Prefix - 1];
     if (Exit.getOpCode() != OpCode::Br_if) {
       Batch.SplitExit =
-          Code == OpCode::Loop &&
+          !LocalInstrCount && Code == OpCode::Loop &&
           Instrs.front().getJumpEnd() == Size + Batch.Tail.Instrs.size();
     } else if ((Batch.Tail.Cost || InLoop) &&
                (LocalInstrCount || (InLoop && Entry))) {
