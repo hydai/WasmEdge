@@ -167,6 +167,11 @@ back to its header. If these operations cannot trap or have externally
 visible effects, the compiler can defer their debit until the branch.
 It recognizes a tail of up to 16 instructions after a scalar store,
 global write or call, or starting at the `end` of an inner block.
+A header that crosses a non-shared scalar load can also end at a
+`br_if` or a second non-shared scalar load. In this case the tail
+must start immediately after the header. A taken branch in the
+header skips the tail, even if it jumps to the same loop. A fault
+at the second load charges the entire header and skips the tail.
 
 - Entry and other backward branches charge the selected header only.
 - A taken tail branch charges the tail and the selected header together.
@@ -218,11 +223,14 @@ for partial charges. Only the threshold can move out of the loop.
 Each attempt still checks ownership and reads the current total.
 
 For a scalar load in a loop header, eager JIT and AOT can also
-specialize the failure path when gas is enabled without instruction
-counting. The header and any deferred tail must cover the entire loop
-up to its closing `end`. A valid address uses the precomputed cost.
-On a bounds failure the helper sums the range ending at the load,
-including the deferred tail only on a back edge that executed it.
+specialize the failure path. The header and any deferred tail must
+cover the entire loop up to its closing `end`. With gas alone this
+applies to all such load prefixes. With instruction counting enabled
+the header must end in a `br_if` or a second non-shared scalar load.
+This includes a `br_if` that closes the loop without a separate tail.
+A valid first address uses the precomputed cost. On a bounds failure
+the helper sums the range ending at the first load, including the
+deferred tail only on a back edge that executed it.
 The usual partial debit handles a limit inside that range. Other
 load batches still select between the prefix and full costs.
 
@@ -3320,6 +3328,264 @@ compatibility cases, 1,000 mixed runs and 400 callbacks. Portable
 paths passed syntax checks on this host. There were no native
 measurements on other architectures.
 
+#### A load followed by a branch or a second read
+
+On macOS arm64 the second debit accounted for much of the time in
+the eight `branch` and `twice` cases of `--load-loops`. In a separate
+JIT build we counted calls to `charge_gas` for one invocation of
+each function. The table includes work outside the loop. Both gas
+alone and gas with statistics gave the same call counts.
+
+| 8,192 iterations | Helper calls at `686fc9cd6` | Helper calls at `b12002549` | Gas at unit cost |
+| --- | ---: | ---: | ---: |
+| `sum-plain` | 4 | 4 | 122,885 |
+| `sum-store` | 5 | 5 | 147,461 |
+| `sum-branch` | 8,196 | 5 | 155,653 |
+| `sum-twice` | 8,196 | 5 | 163,845 |
+
+Each loop still attempted 8,192 inline checks. On the first
+iteration the compiler charges the header. On a back edge it
+includes the previous tail in the same check. The final untaken
+branch settles the last tail. This removes 8,191 helper calls
+without assuming that the next load succeeds.
+
+We also tried inlining the second check for an exclusive writer
+and moving its fixed threshold outside the loop. In an eight-round
+screen with seven samples per round, the median time ratios across
+the eight cases were as follows. The reference was `686fc9cd6`.
+All timing builds omitted the call counters.
+
+| Mode | Inline second check | Inline with fixed threshold | Defer tail |
+| --- | ---: | ---: | ---: |
+| JIT, gas | 0.866 | 0.850 | 0.312 |
+| JIT, all | 0.750 | 0.720 | 0.308 |
+| AOT, gas | 0.909 | 0.896 | 0.296 |
+| AOT, all | 0.788 | 0.774 | 0.310 |
+
+##### Execution time and compilation cost
+
+The final run used `b12002549` with the same release settings as the
+previous round. We used `--load-loops --iterations 8192 --tight-limit`
+and measured all 16 functions in each engine. Each of the three
+comparisons covered 320 combinations. We used 12 rounds of seven
+samples against `686fc9cd6`, eight rounds of five against the original
+`eaa304d3f` and six rounds of five against the same build. Each cell
+is the median of eight paired time ratios for the branch and two-read
+loops. A smaller ratio means less time. The original build used
+different gas rules.
+
+| Reference | Engine | Off | Statistics | Gas | All | Weighted gas |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | Interpreter | 1.010 | 1.013 | 1.014 | 1.000 | 0.983 |
+| Previous | JIT | 1.000 | 1.005 | 0.308 | 0.296 | 0.308 |
+| Previous | LazyJIT | 0.998 | 1.000 | 0.718 | 0.727 | 0.743 |
+| Previous | AOT | 1.000 | 1.002 | 0.309 | 0.327 | 0.311 |
+| Original | Interpreter | 1.005 | 0.973 | 0.697 | 0.757 | 0.700 |
+| Original | JIT | 1.008 | 0.999 | 0.409 | 0.396 | 0.409 |
+| Original | LazyJIT | 1.007 | 1.016 | 0.462 | 0.504 | 0.468 |
+| Original | AOT | 1.002 | 1.036 | 0.409 | 0.384 | 0.412 |
+
+Same-build medians for these loops ranged from 0.989 to 1.015.
+For the eight other functions, plain reads and reads followed by a
+store, the medians against the previous build ranged from 0.998 to
+1.007 across engines with gas alone or all channels.
+
+The extra paths increased the universal AOT module from 16,178 to
+17,138 bytes with gas and from 17,451 to 18,164 bytes with all
+channels. Compile time ratios were 1.007 and 1.043 respectively.
+JIT setup ratios were 1.027 and 0.983. With metering off or statistics
+alone, the eight AOT layouts and the JIT IR for the original layout
+matched the previous build byte for byte.
+
+We replayed the optimized JIT IR through LLVM and counted stack
+slots used for spills, excluding saved registers. The module went
+from 53 to 47 spill slots with gas and from 80 to 73 with all
+channels. Static reloads rose from 102 to 111 with gas but fell
+from 167 to 157 with all channels. These counts describe generated
+code. A cold failure path can contribute to them without executing
+during the measurement.
+
+##### Repeating the results in different orders
+
+We ran the original, previous and two copies of the candidate build
+in all 24 orders. Each run took 13 samples per function after warmup.
+The eight branch and two-read functions were faster than the previous
+build in every round of each JIT and AOT configuration below. The
+last three columns show medians across the eight functions.
+
+| Mode | Against previous | Against original | Same build |
+| --- | ---: | ---: | ---: |
+| JIT, gas | 0.310 | 0.414 | 0.999 |
+| JIT, all | 0.317 | 0.400 | 0.998 |
+| AOT, gas | 0.310 | 0.411 | 1.002 |
+| AOT, all | 0.300 | 0.385 | 0.999 |
+
+The initial change in `ec1111c92` had a side effect in eager JIT.
+With all channels enabled, `zero-plain` and `zero-store` took 1.493
+and 1.525 times as long as the previous build. Both lost all 24
+rounds. We captured the unlinked ORC objects. Both functions had
+identical instruction words to the previous build, but their start
+offsets modulo 64 moved from 24 and 60 to 12 and 48 respectively.
+
+When a loop fits in one batch ending in `br_if`, `b12002549` also
+uses the separate bounds failure path with counting enabled. The
+generated `zero-plain` function shrank from 548 to 452 bytes.
+`zero-store` kept the same 832 bytes of instructions and moved again.
+The final ratios were 0.839 and 1.012 respectively. The interaction
+with placement makes a speedup in one layout a poor predictor for
+other layouts.
+
+In universal AOT with all channels enabled, `zero-store` still rose
+from 4.89 to 5.75 microseconds. Its paired ratio was 1.173 with
+quartiles 1.153 and 1.194. The same-build ratio was 0.974. For
+comparison, the ratio against the original runtime was 0.390.
+
+We repeated eight module layouts in eager JIT and AOT, with gas alone
+and with all channels. Each layout ran 18 rounds, balancing all six
+orders of the previous build and two copies of the candidate. The
+144 branch and two-read ratios ranged from 0.202 to 0.433. Five
+other cases had a lower quartile above 1.10.
+
+- With all channels, AOT `zero-store` took 1.165 times as long in
+  the original order and 1.168 when the branch and two-read functions
+  came first. The ratios were 1.026 in reverse order and 0.986 when
+  exported alone.
+- In reverse order, AOT `zero-plain` took 1.122 times as long with
+  either gas setting. In a four-function module, JIT `zero-store`
+  with gas alone took 1.143 times as long.
+
+To test placement separately, we compiled the same module to native
+AOT and replayed each version's LLVM IR. We varied the number of
+unused instructions before `zero-store` so its entry visited every
+four-byte offset modulo 64. We ran the 32 files in random order for
+16 rounds on the same runtime. The replayed functions were 704 bytes
+and had the same instruction words after masking call and address
+operands. The native compiler emitted 684 bytes for the function.
+
+At offsets 36 and 40, the entry positions in the two native builds,
+the previous code took 4.79 and 5.83 microseconds. The candidate took
+4.86 and 5.89 microseconds at the same offsets. Across 16 matched
+positions the median paired ratio was 1.011. Placement alone can
+produce a difference of this size in the replay. This does not
+establish the exact cause in universal AOT. We kept the measured
+regression and did not add padding to production code.
+
+##### Separating instruction counting from timing
+
+Fifteen of the original-build comparisons crossed the 1.10 lower
+quartile threshold. All used statistics without gas. We repeated
+the 16 functions in 24 balanced orders with counting alone, timing
+alone and both. These are the ratios for `sum-plain`.
+
+| Engine | Both vs original | Count vs original | Time vs original | Count vs previous |
+| --- | ---: | ---: | ---: | ---: |
+| JIT | 2.532 | 2.630 | 0.991 | 0.996 |
+| LazyJIT | 4.536 | 4.671 | 0.995 | 1.000 |
+| AOT | 2.514 | 2.624 | 1.002 | 0.999 |
+
+The old compiled code counted 114,694 instructions. Both newer builds
+counted 122,885. The difference is one `loop` per taken back edge.
+The count-only slowdown predates this round. No warm case crossed
+the threshold against the previous build in these three profiles.
+
+The existing `descendingLoopGuard` can check memory bounds once for
+a loop that tests a byte index at the top. `sum-plain` tests at the
+bottom and scales an element index by four. To separate these two
+properties we ran all four combinations with counting alone, then
+repeated the same module with the guard disabled in a diagnostic
+build. Each of the 18 rounds included both builds and a second copy
+of the candidate. Only the top-tested byte index benefited from the
+guard. Its ratios against the disabled guard were 0.611 for JIT,
+0.672 for LazyJIT and 0.605 for AOT. The other nine ratios were
+between 0.994 and 1.004. A bottom-tested loop always executes at
+least once, so a zero starting index needs separate treatment.
+
+##### Four workers and application workloads
+
+Each worker executed 4,096 iterations. We ran six rounds with five
+samples per round and an exact budget, once with separate statistics
+contexts and once with one shared context. Each comparison covered
+192 cases. None had a lower quartile above 1.10. Values below are
+median time ratios for the eight branch and two-read loops against
+the previous release build on the branch.
+
+| Engine | Separate, gas | Separate, all | Shared, gas | Shared, all |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 0.973 | 0.998 | 0.950 | 1.004 |
+| JIT | 0.495 | 0.496 | 0.533 | 0.506 |
+| LazyJIT | 0.768 | 0.768 | 0.513 | 0.523 |
+| AOT | 0.482 | 0.509 | 0.568 | 0.514 |
+
+For the six application workloads, all four profiles ran on each
+engine. The 96 warm cases stayed below the lower quartile threshold
+in three comparisons. We ran ten rounds of seven samples against
+the previous build, twelve of seven against the original and six
+of five against the same build. The table gives each workload equal
+weight. These ratios show little change from the previous round.
+
+| Reference | Engine | Off | Statistics | Gas | All |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Previous | Interpreter | 0.996 | 1.005 | 0.986 | 0.999 |
+| Previous | JIT | 1.004 | 1.001 | 1.001 | 1.001 |
+| Previous | LazyJIT | 0.990 | 0.994 | 0.999 | 0.997 |
+| Previous | AOT | 0.994 | 1.001 | 1.000 | 0.995 |
+| Original | Interpreter | 0.987 | 0.996 | 0.737 | 0.774 |
+| Original | JIT | 0.999 | 1.002 | 0.711 | 0.807 |
+| Original | LazyJIT | 0.999 | 0.986 | 0.534 | 0.648 |
+| Original | AOT | 1.000 | 0.998 | 0.707 | 0.810 |
+
+The long loops (65,536 iterations) and the 72 extra settings also
+stayed below this threshold. With four workers, five interpreter
+cases sharing a budget and three host cases using separate budgets
+crossed it in the first run. We repeated these and 19 other cases
+in all six orders of the previous build and two copies of the new
+build, three times each. None crossed the threshold on repeat. The
+five interpreter ratios ranged from 0.979 to 1.008 and the three
+host ratios from 0.969 to 1.025. Some quartile ranges were wide
+even between identical builds.
+
+The 24-order confirmation for the six workloads gave medians
+between 0.996 and 1.001 in eager JIT and AOT with gas alone or all
+channels. Among 320 sort cases, six interpreter cases crossed the
+threshold in the short initial run. Their 24-round ratios ranged
+from 0.916 to 1.008.
+
+The seven latency configurations covered 4,718,592 calls. None of
+the 168 lower quartiles exceeded 1.10, but some medians were high.
+With two workers running 1,024 iterations each, the highest worker
+p99 in the interpreter was 1.330 times the previous value. An
+18-round repeat gave 1.347 with quartiles 0.907 and 1.948. The group
+time ratio was 1.006. With 8 and 1,024 iterations, the highest worker
+p99 ratios for JIT and LazyJIT fell from 2.077 and 2.606 to 1.025 and
+0.976 on repeat. The ranges remain too wide to rule out a change
+in tail latency.
+
+##### Correctness at the two exits
+
+`LLVMRegressionTest.LoadPrefixMetering` now covers a second read that
+crosses the page boundary on entry or after a back edge. With the
+branch weight set to `UINT64_MAX - 17`, a limit of `UINT64_MAX - 1`
+rejects the eighteenth instruction. At the maximum limit the second
+read traps instead. Both attempts count 18 instructions when counting
+is enabled. Other cases take a conditional exit, fault before the
+branch or jump directly to the header without a separate tail.
+
+We also compared each engine with a separate weighted instruction
+trace. Five loops covered 27 inputs, including a header branch and a
+tail branch that both target the same loop. For each input we tested
+every integer limit from zero through the full cost and the maximum
+64-bit limit. The model uses opcode table indices for the weights,
+keeps the cost of the accepted prefix and counts the rejected attempt.
+All four engines matched the error code, gas and instruction count in
+116,016 comparisons each. The 48 configurations covered six optimization
+levels, both AOT formats, interruptibility and instruction counting.
+
+All 14 selected test targets with LLVM and seven without LLVM passed.
+Five LLVM and two counter tests passed 50 repetitions each. The spec
+selection passed 480 cases. The other checks covered 59,064 weighted
+budgets, 93,312 nested loop budgets, 91,008 boundary checks, 3,168 AOT
+compatibility cases, 1,000 mixed executions and 400 callbacks.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -3332,7 +3598,7 @@ measurements on other architectures.
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LazyJITTest.GasAcrossBatches](../test/llvm/LazyJITTest.cpp) | Distinct weighted prefixes, changed weights on cached code and failed charges with counting on and off at O0 and O3 |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines, plus gas exhaustion before a fault and reuse after growth on LazyJIT |
-| [LLVMRegressionTest.LoadPrefixMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry and back-edge faults, skipped high-cost suffixes, write visibility and limits through UINT64_MAX with counting on or off |
+| [LLVMRegressionTest.LoadPrefixMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry and back-edge faults on either load, conditional exits, direct back edges, skipped high-cost suffixes, write visibility and limits through UINT64_MAX with counting on or off |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
 | [LLVMRegressionTest.MeteringRunsWithStatisticsOff](../test/llvm/LLVMRegressionTest.cpp) | One metered native artifact under all eight run-time combinations |
 | [LLVMRegressionTest.MeteringCapabilities](../test/llvm/LLVMRegressionTest.cpp) | Native and universal capability combinations, version mismatch, separate executors and cross-module calls |
@@ -3443,10 +3709,7 @@ counts matched the reference.
 ### Further evaluation
 
 - Preserve the disabled interpreter path from
-  [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400). In eager JIT,
-  check how function placement affects counted loops with a constant
-  address. Compare multiple export orders and isolated functions.
-  Keep the 128-bit cost check and exact partial debit in each variant.
+  [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400).
   Measure LazyJIT startup for modules with unused exports and different
   entry points. Repeat on native Linux x86-64 before generalizing the
   arm64 results.
@@ -3454,9 +3717,13 @@ counts matched the reference.
   threshold on native Linux x86-64. Compare instruction scheduling,
   spill slots, JIT setup and execution on the same input. Keep the
   three 64-bit boundary cases and recheck shared budgets separately.
-- Profile the second charge in the branch and two-read loops. Compare
-  the cost of calling the helper with the extra register pressure
-  of an inline check. Preserve the order of traps and partial charges.
+- Investigate instruction counting without gas in descending scans that
+  compute a byte address from an element index and test it at the bottom
+  of the loop. Check zero input, wraparound, early exits, partial counts
+  and the first out-of-bounds access before timing the fast path.
+- Recheck constant-address reads and stores on more arm64 hosts.
+  Vary module order and function placement. Keep the 128-bit sum
+  and exact partial debit when comparing code generation strategies.
 - Repeat the 136 and 144 iteration cases on other Apple silicon hosts.
   Compare elapsed and on-CPU wait times for the slowest calls. Include
   160, 192 and 1,024 iterations to catch delays shifted to longer calls.
