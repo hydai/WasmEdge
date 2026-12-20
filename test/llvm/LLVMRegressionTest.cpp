@@ -447,8 +447,8 @@ TEST(LLVMRegressionTest, MeteringCapabilities) {
         ASSERT_TRUE(Bytes);
         static constexpr std::array<Byte, 9> Name{0x08, 'w', 'a', 's', 'm',
                                                   'e',  'd', 'g', 'e'};
-        const auto Pos = std::search(Bytes->begin(), Bytes->end(), Name.begin(),
-                                     Name.end());
+        const auto Pos =
+            std::search(Bytes->begin(), Bytes->end(), Name.begin(), Name.end());
         ASSERT_LT(Name.size(), static_cast<size_t>(Bytes->end() - Pos));
         ASSERT_EQ(uint32_t{Pos[Name.size()]}, AOT::kBinaryVersion);
         Pos[Name.size()] = static_cast<Byte>(AOT::kLegacyBinaryVersion);
@@ -933,6 +933,7 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //  15.  Retry contested charges at two loop sites in the same function.
   //  16.  Skip or repeat a weighted inner loop under a common outer header.
   //  17.  Charge inner loop exits with instruction counting disabled.
+  //  18.  Share weighted charges before the total is exposed.
 
   // (module
   //   (global (export "g") (mut i32) (i32.const 0))
@@ -1226,6 +1227,12 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     EXPECT_EQ(Stats.getInstrCount(), 21U);
     EXPECT_EQ(Global->getValue().get<uint32_t>(), 0U);
 
+    // Weighted workers share the limit near the maximum total.
+    std::fill(Weights.begin(), Weights.end(), 3);
+    CheckShared("again", 2048, 3);
+    CheckShared("spin", 2048, 3);
+    CheckShared("spin", 32, 3, 64);
+
     // A mutable reference keeps subsequent invocations on the shared path.
     std::fill(Weights.begin(), Weights.end(), 1);
     auto &Counter = Stats.getTotalCostRef();
@@ -1420,6 +1427,196 @@ TEST(LLVMRegressionTest, BudgetHandoff) {
         }
       },
       2048);
+}
+
+TEST(LLVMRegressionTest, CrossEngineMetering) {
+  // Test one cost limit across two modules in different engines.
+  //
+  //   1.  Stop one worker at the exact limit across direct and indirect calls.
+  //   2.  Share the exact limit among four workers or fall one unit short.
+  //   3.  Throw in the callee and catch in the caller in a loop.
+  //   4.  Trap in the callee, then charge the next call exactly.
+
+  // (module
+  //   (tag $e (export "e"))
+  //   (func (export "dec") (param i32) (result i32)
+  //     local.get 0 i32.const 1 i32.sub)
+  //   (func (export "trap") unreachable)
+  //   (func (export "throw") throw $e))
+  const std::array<Byte, 78> CalleeWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x09, 0x02, 0x60,
+      0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x03, 0x04, 0x03, 0x01, 0x00,
+      0x00, 0x0d, 0x03, 0x01, 0x00, 0x00, 0x07, 0x1a, 0x04, 0x01, 0x65, 0x04,
+      0x00, 0x03, 0x64, 0x65, 0x63, 0x00, 0x00, 0x04, 0x74, 0x72, 0x61, 0x70,
+      0x00, 0x01, 0x05, 0x74, 0x68, 0x72, 0x6f, 0x77, 0x00, 0x02, 0x0a, 0x12,
+      0x03, 0x07, 0x00, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x0b, 0x03, 0x00, 0x00,
+      0x0b, 0x04, 0x00, 0x08, 0x00, 0x0b};
+  // (module
+  //   (type $t (func (param i32) (result i32)))
+  //   (import "m" "dec" (func $dec (type $t)))
+  //   (import "m" "trap" (func $trap))
+  //   (import "m" "throw" (func $throw))
+  //   (import "m" "e" (tag $e))
+  //   (table 1 funcref)
+  //   (elem (i32.const 0) $dec)
+  //   (func (export "direct") (param i32)
+  //     loop local.get 0 call $dec local.tee 0 br_if 0 end)
+  //   (func (export "indirect") (param i32)
+  //     loop
+  //       local.get 0 i32.const 0 call_indirect (type $t) local.tee 0 br_if 0
+  //     end)
+  //   (func (export "catch") (param i32)
+  //     loop
+  //       block $h try_table (catch $e $h) call $throw end end
+  //       local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0
+  //     end)
+  //   (func (export "trap") call $trap))
+  const std::array<Byte, 186> CallerWasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x03, 0x60,
+      0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x02,
+      0x23, 0x04, 0x01, 0x6d, 0x03, 0x64, 0x65, 0x63, 0x00, 0x00, 0x01, 0x6d,
+      0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x01, 0x01, 0x6d, 0x05, 0x74, 0x68,
+      0x72, 0x6f, 0x77, 0x00, 0x01, 0x01, 0x6d, 0x01, 0x65, 0x04, 0x00, 0x01,
+      0x03, 0x05, 0x04, 0x02, 0x02, 0x02, 0x01, 0x04, 0x04, 0x01, 0x70, 0x00,
+      0x01, 0x07, 0x24, 0x04, 0x06, 0x64, 0x69, 0x72, 0x65, 0x63, 0x74, 0x00,
+      0x03, 0x08, 0x69, 0x6e, 0x64, 0x69, 0x72, 0x65, 0x63, 0x74, 0x00, 0x04,
+      0x05, 0x63, 0x61, 0x74, 0x63, 0x68, 0x00, 0x05, 0x04, 0x74, 0x72, 0x61,
+      0x70, 0x00, 0x06, 0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00,
+      0x0a, 0x40, 0x04, 0x0d, 0x00, 0x03, 0x40, 0x20, 0x00, 0x10, 0x00, 0x22,
+      0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x10, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41,
+      0x00, 0x11, 0x00, 0x00, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x1a, 0x00,
+      0x03, 0x40, 0x02, 0x40, 0x1f, 0x40, 0x01, 0x00, 0x00, 0x00, 0x10, 0x02,
+      0x0b, 0x0b, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b,
+      0x0b, 0x04, 0x00, 0x10, 0x01, 0x0b};
+
+  Configure Conf;
+  Conf.getStatisticsConfigure().setCostMeasuring(true);
+  // Parses and validates a module that the interpreter runs.
+  const auto Interpreted =
+      [&Conf](Span<const Byte> Bytes) -> std::shared_ptr<AST::Module> {
+    auto Mod = Loader::Loader(Conf).parseModule(Bytes);
+    if (!Mod || !Validator::Validator(Conf).validate(**Mod)) {
+      return nullptr;
+    }
+    return std::shared_ptr<AST::Module>(std::move(*Mod));
+  };
+
+  // The callee, the caller, or both are compiled.
+  for (const auto &Pair : {std::pair(true, false), std::pair(false, true),
+                           std::pair(true, true)}) {
+    const bool CompiledCallee = Pair.first;
+    const bool CompiledCaller = Pair.second;
+    SCOPED_TRACE(CompiledCallee);
+    SCOPED_TRACE(CompiledCaller);
+    auto CalleeMod = CompiledCallee ? compileToJIT(Conf, CalleeWasm)
+                                    : Interpreted(CalleeWasm);
+    ASSERT_NE(CalleeMod, nullptr);
+    auto CallerMod = CompiledCaller ? compileToJIT(Conf, CallerWasm)
+                                    : Interpreted(CallerWasm);
+    ASSERT_NE(CallerMod, nullptr);
+    Statistics::Statistics Stat;
+    Executor::Executor Exec(Conf, &Stat);
+    Runtime::StoreManager Store;
+    auto Callee = Exec.registerModule(Store, *CalleeMod, "m");
+    ASSERT_TRUE(Callee);
+    auto Caller = Exec.instantiateModule(Store, *CallerMod);
+    ASSERT_TRUE(Caller);
+    const auto *Dec = (*Callee)->findFuncExports("dec");
+    ASSERT_NE(Dec, nullptr);
+    EXPECT_EQ(Dec->isCompiledFunction(), CompiledCallee);
+
+    // Runs an export of the caller. Each loop makes 64 iterations.
+    const auto Run = [&](std::string_view Name) {
+      const auto *Func = (*Caller)->findFuncExports(Name);
+      if (Func->getFuncType().getParamTypes().empty()) {
+        return Exec.invoke(Func, {}, {});
+      }
+      return Exec.invoke(Func, {ValVariant(64U)}, {ValType(TypeCode::I32)});
+    };
+    // The exact limit passes. One unit less fails at the limit.
+    const auto Exact = [&](std::string_view Name, uint64_t Cost) {
+      SCOPED_TRACE(Name);
+      const auto *Func = (*Caller)->findFuncExports(Name);
+      ASSERT_NE(Func, nullptr);
+      EXPECT_EQ(Func->isCompiledFunction(), CompiledCaller);
+      Stat.clear();
+      Stat.setCostLimit(UINT64_MAX);
+      EXPECT_TRUE(Run(Name));
+      EXPECT_EQ(Stat.getTotalCost(), Cost);
+      Stat.clear();
+      Stat.setCostLimit(Cost);
+      EXPECT_TRUE(Run(Name));
+      EXPECT_EQ(Stat.getTotalCost(), Cost);
+      Stat.clear();
+      Stat.setCostLimit(Cost - 1);
+      auto Res = Run(Name);
+      ASSERT_FALSE(Res);
+      EXPECT_EQ(Res.error(), ErrCode::Value::CostLimitExceeded);
+      EXPECT_EQ(Stat.getTotalCost(), Cost - 1);
+    };
+    // Four workers start together and run the export once each.
+    const auto Shared = [&](std::string_view Name, uint64_t Cost) {
+      SCOPED_TRACE(Name);
+      for (const uint64_t Shortfall : {0U, 1U}) {
+        SCOPED_TRACE(Shortfall);
+        Stat.clear();
+        Stat.setCostLimit(4 * Cost - Shortfall);
+        std::array<std::thread, 4> Workers;
+        std::atomic<size_t> Ready{0};
+        std::atomic<uint64_t> Failed{0};
+        for (auto &Worker : Workers) {
+          Worker = std::thread([&] {
+            ++Ready;
+            while (Ready.load() < Workers.size()) {
+              std::this_thread::yield();
+            }
+            const auto Res = Run(Name);
+            if (!Res) {
+              EXPECT_EQ(Res.error(), ErrCode::Value::CostLimitExceeded);
+              ++Failed;
+            }
+          });
+        }
+        for (auto &Worker : Workers) {
+          Worker.join();
+        }
+        EXPECT_EQ(Failed.load(), Shortfall);
+        EXPECT_EQ(Stat.getTotalCost(), 4 * Cost - Shortfall);
+      }
+    };
+
+    // An iteration costs 9 units directly and 10 through the table. The two
+    // final ends add 2.
+    Exact("direct", 578);
+    Exact("indirect", 642);
+
+    // Each worker needs the cost of one call.
+    Shared("direct", 578);
+    Shared("indirect", 642);
+
+    // An iteration costs 11 units: the throw of the callee and the end of the
+    // block that catches it are charged once each.
+    Exact("catch", 706);
+    Shared("catch", 706);
+
+    // The call fits in a limit of one. The unreachable of the callee does not.
+    Stat.clear();
+    Stat.setCostLimit(UINT64_MAX);
+    auto Trap = Run("trap");
+    ASSERT_FALSE(Trap);
+    EXPECT_EQ(Trap.error(), ErrCode::Value::Unreachable);
+    EXPECT_EQ(Stat.getTotalCost(), 2U);
+    Stat.clear();
+    Stat.setCostLimit(1);
+    auto Short = Run("trap");
+    ASSERT_FALSE(Short);
+    EXPECT_EQ(Short.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stat.getTotalCost(), 1U);
+    Stat.clear();
+    Stat.setCostLimit(578);
+    EXPECT_TRUE(Run("direct"));
+    EXPECT_EQ(Stat.getTotalCost(), 578U);
+  }
 }
 
 TEST(LLVMRegressionTest, CountedScaledAddress) {
