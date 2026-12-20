@@ -7,8 +7,11 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -16,6 +19,64 @@
 namespace {
 using WasmEdge::OpCode;
 using WasmEdge::Statistics::Statistics;
+using Budget = WasmEdge::Statistics::ExecutionBudget;
+
+// Runs functions on one thread that lives as long as the object.
+class Stepper {
+public:
+  Stepper() : Worker([this] { loop(); }) {}
+  ~Stepper() {
+    wait();
+    start(nullptr);
+    Worker.join();
+  }
+
+  // Runs the function on the thread and returns when it has returned.
+  void run(std::function<void()> Fn) {
+    start(std::move(Fn));
+    wait();
+  }
+
+  // Starts the function on the thread and returns at once.
+  void start(std::function<void()> Fn) {
+    {
+      std::lock_guard Hold(Mutex);
+      Task = std::move(Fn);
+      Busy = true;
+    }
+    Changed.notify_all();
+  }
+
+  // Returns when the started function has returned.
+  void wait() {
+    std::unique_lock Hold(Mutex);
+    Changed.wait(Hold, [this] { return !Busy; });
+  }
+
+private:
+  // An empty function ends the thread.
+  void loop() {
+    std::unique_lock Hold(Mutex);
+    for (;;) {
+      Changed.wait(Hold, [this] { return Busy; });
+      if (!Task) {
+        return;
+      }
+      const auto Fn = std::move(Task);
+      Hold.unlock();
+      Fn();
+      Hold.lock();
+      Busy = false;
+      Changed.notify_all();
+    }
+  }
+
+  std::mutex Mutex;
+  std::condition_variable Changed;
+  std::function<void()> Task;
+  bool Busy = false;
+  std::thread Worker;
+};
 
 TEST(StatisticsTest, Cost) {
   // Test the cost and its limit.
@@ -137,6 +198,403 @@ TEST(StatisticsTest, Cost) {
   }
 }
 
+TEST(StatisticsTest, Lease) {
+  // Test the leased cells of the budget.
+  //
+  //   1.  Read the spent total while a cell holds a part.
+  //   2.  Give a part back and withdraw.
+  //   3.  Size a part by the peak number of threads.
+  //   4.  Recall a part when a charge does not fit.
+  //   5.  Reject only when no part is out.
+  //   6.  Refund against the spent total.
+  //   7.  Clear and expose the total.
+  //   8.  Change the limit while a part is out.
+  //   9.  Enroll two cells on one thread.
+  //  10.  Take back a part of the calling thread.
+  //  11.  Take no part while a thread waits for a recall.
+
+  Stepper A, B;
+  // Charges nothing on the cell until the flag is set.
+  const auto Spin = [](Budget::Lease &Cell, const std::atomic<bool> &Flag) {
+    while (!Flag) {
+      EXPECT_TRUE(Cell.charge(0));
+      std::this_thread::yield();
+    }
+  };
+
+  // Another thread reads the spent total. A part that is given back is not
+  // spent.
+  {
+    Statistics S(100);
+    auto &Bud = S.getBudget();
+    Budget::Lease LA;
+    A.run([&] { Bud.enroll(LA); });
+    EXPECT_EQ(LA.unused(), 100U);
+    A.run([&] { EXPECT_TRUE(LA.charge(7)); });
+    EXPECT_EQ(LA.unused(), 93U);
+    EXPECT_EQ(S.getTotalCost(), 7U);
+    A.run([&] { Bud.giveBack(LA); });
+    EXPECT_FALSE(LA.holdsPart());
+    EXPECT_EQ(S.getTotalCost(), 7U);
+    A.run([&] { EXPECT_TRUE(LA.charge(1)); });
+    EXPECT_EQ(LA.unused(), 92U);
+    A.run([&] { Bud.withdraw(LA); });
+    EXPECT_EQ(LA.budget(), nullptr);
+    EXPECT_TRUE(S.addCost(92));
+    EXPECT_FALSE(S.addCost(1));
+  }
+
+  // A second thread makes the parts smaller until the total is cleared.
+  {
+    Statistics S(1000);
+    auto &Bud = S.getBudget();
+    Budget::Lease LA, LB;
+    A.run([&] { Bud.enroll(LA); });
+    B.run([&] { Bud.enroll(LB); });
+    EXPECT_FALSE(LB.holdsPart());
+    A.run([&] { EXPECT_TRUE(LA.charge(0)); });
+    EXPECT_GT(LA.unused(), 0U);
+    EXPECT_LE(LA.unused(), 500U);
+    B.run([&] { EXPECT_TRUE(LB.charge(0)); });
+    EXPECT_GT(LB.unused(), 0U);
+    EXPECT_LE(LA.unused() + LB.unused(), 1000U);
+    B.run([&] { Bud.withdraw(LB); });
+    A.run([&] {
+      Bud.giveBack(LA);
+      EXPECT_TRUE(LA.charge(0));
+    });
+    // The peak stays at two.
+    EXPECT_LE(LA.unused(), 500U);
+    A.run([&] { Bud.giveBack(LA); });
+    S.clear();
+    A.run([&] { EXPECT_TRUE(LA.charge(0)); });
+    EXPECT_EQ(LA.unused(), 1000U);
+    A.run([&] { Bud.withdraw(LA); });
+  }
+
+  // A charge of another thread needs the units that the cell holds.
+  {
+    Statistics S(100);
+    auto &Bud = S.getBudget();
+    Budget::Lease LA;
+    std::atomic<bool> Done{false};
+    bool Accepted = false;
+    A.run([&] {
+      Bud.enroll(LA);
+      EXPECT_TRUE(LA.charge(10));
+    });
+    B.start([&] {
+      Accepted = S.addCost(90);
+      Done = true;
+    });
+    A.run([&] { Spin(LA, Done); });
+    B.wait();
+    EXPECT_TRUE(Accepted);
+    EXPECT_EQ(S.getTotalCost(), 100U);
+    EXPECT_FALSE(S.addCost(1));
+    A.run([&] { Bud.withdraw(LA); });
+  }
+
+  // A charge above the limit fails: at the limit, near the maximum total, and
+  // after the limit goes below the spent total.
+  {
+    Statistics S(100);
+    Budget::Lease LA;
+    A.run([&] {
+      S.getBudget().enroll(LA);
+      EXPECT_TRUE(LA.charge(100));
+      EXPECT_FALSE(LA.charge(1));
+    });
+    EXPECT_EQ(S.getTotalCost(), 100U);
+    A.run([&] { S.getBudget().withdraw(LA); });
+
+    Statistics Max;
+    Budget::Lease LM;
+    EXPECT_TRUE(Max.addCost(UINT64_MAX - 10));
+    A.run([&] { Max.getBudget().enroll(LM); });
+    EXPECT_EQ(LM.unused(), 10U);
+    A.run([&] {
+      EXPECT_TRUE(LM.charge(10));
+      EXPECT_FALSE(LM.charge(1));
+    });
+    EXPECT_EQ(Max.getTotalCost(), UINT64_MAX);
+    A.run([&] { Max.getBudget().withdraw(LM); });
+
+    Statistics Low(100);
+    Budget::Lease LL;
+    A.run([&] {
+      Low.getBudget().enroll(LL);
+      EXPECT_TRUE(LL.charge(60));
+    });
+    Low.setCostLimit(50);
+    A.run([&] { EXPECT_FALSE(LL.charge(0)); });
+    EXPECT_EQ(Low.getTotalCost(), 60U);
+    A.run([&] { Low.getBudget().withdraw(LL); });
+  }
+
+  // A refund is refused when it is not below the spent total.
+  {
+    Statistics S(100);
+    auto &Bud = S.getBudget();
+    Budget::Lease LA;
+    A.run([&] {
+      Bud.enroll(LA);
+      EXPECT_TRUE(LA.charge(30));
+    });
+    EXPECT_FALSE(S.subCost(30));
+    EXPECT_TRUE(S.subCost(29));
+    EXPECT_EQ(S.getTotalCost(), 1U);
+    A.run([&] { Bud.withdraw(LA); });
+  }
+
+  // After the total is exposed, no cell takes a part and no update is lost.
+  {
+    Statistics S;
+    auto &Bud = S.getBudget();
+    Budget::Lease LA, LB;
+    std::atomic<bool> Done{false};
+    std::atomic<bool> Exposed{false};
+    std::atomic<bool> Charged{false};
+    std::atomic_uint64_t Added{0};
+    uint64_t Charges = 0;
+    std::atomic_uint64_t *Total = nullptr;
+    A.run([&] {
+      Bud.enroll(LA);
+      EXPECT_TRUE(LA.charge(30));
+    });
+    B.start([&] {
+      S.clear();
+      Done = true;
+    });
+    A.run([&] { Spin(LA, Done); });
+    B.wait();
+    EXPECT_EQ(S.getTotalCost(), 0U);
+    B.start([&] {
+      Total = &S.getTotalCostRef();
+      Exposed = true;
+    });
+    A.run([&] { Spin(LA, Exposed); });
+    B.wait();
+    EXPECT_FALSE(LA.holdsPart());
+    A.run([&] { EXPECT_TRUE(LA.charge(5)); });
+    EXPECT_EQ(Total->load(), 5U);
+    EXPECT_FALSE(LA.holdsPart());
+    // Each loop ends on the progress of the other, so the two overlap.
+    B.start([&] {
+      while (!Charged) {
+        Total->fetch_add(1);
+        ++Added;
+      }
+    });
+    A.run([&] {
+      const uint64_t Start = Added.load();
+      while (Added.load() - Start < 100000U) {
+        EXPECT_TRUE(LA.charge(1));
+        ++Charges;
+      }
+      Charged = true;
+    });
+    B.wait();
+    EXPECT_EQ(Total->load(), 5U + Charges + Added.load());
+    S.clear();
+    A.run([&] { EXPECT_TRUE(LA.charge(1)); });
+    EXPECT_EQ(Total->load(), 1U);
+    EXPECT_FALSE(LA.holdsPart());
+    // A new cell and the return of a host function take no part.
+    A.run([&] {
+      Bud.enroll(LB);
+      EXPECT_TRUE(Bud.enterHost(&LA, 0));
+      Bud.enroll(LA);
+    });
+    EXPECT_FALSE(LB.holdsPart());
+    EXPECT_FALSE(LA.holdsPart());
+    A.run([&] {
+      Bud.withdraw(LB);
+      Bud.withdraw(LA);
+    });
+  }
+
+  // A lower limit applies at the next charge. A higher limit recalls nothing.
+  {
+    Statistics S(100);
+    auto &Bud = S.getBudget();
+    Budget::Lease LA;
+    A.run([&] {
+      Bud.enroll(LA);
+      EXPECT_TRUE(LA.charge(10));
+    });
+    S.setCostLimit(200);
+    A.run([&] { EXPECT_TRUE(LA.charge(1)); });
+    EXPECT_EQ(LA.unused(), 89U);
+    S.setCostLimit(50);
+    A.run([&] {
+      EXPECT_TRUE(LA.charge(39));
+      EXPECT_FALSE(LA.charge(1));
+    });
+    EXPECT_EQ(S.getTotalCost(), 50U);
+    S.setCostLimit(60);
+    A.run([&] {
+      EXPECT_TRUE(LA.charge(10));
+      EXPECT_FALSE(LA.charge(1));
+    });
+    EXPECT_EQ(S.getTotalCost(), 60U);
+    A.run([&] { Bud.withdraw(LA); });
+  }
+
+  // Two cells of one thread count as one thread, so the part is the whole
+  // remainder.
+  {
+    Statistics S(100);
+    auto &Bud = S.getBudget();
+    Budget::Lease LA, LB;
+    A.run([&] {
+      Bud.enroll(LA);
+      Bud.giveBack(LA);
+      Bud.enroll(LB);
+    });
+    EXPECT_EQ(LB.unused(), 100U);
+    A.run([&] {
+      EXPECT_TRUE(LB.charge(10));
+      Bud.withdraw(LB);
+      EXPECT_TRUE(LA.charge(0));
+    });
+    EXPECT_EQ(LA.unused(), 90U);
+    A.run([&] { Bud.withdraw(LA); });
+  }
+
+  // The thread that holds a part charges, reads and clears the total.
+  {
+    Statistics S(100);
+    auto &Bud = S.getBudget();
+    Budget::Lease LA;
+    A.run([&] {
+      Bud.enroll(LA);
+      EXPECT_TRUE(LA.charge(10));
+    });
+    A.run([&] { EXPECT_TRUE(S.addCost(5)); });
+    EXPECT_FALSE(LA.holdsPart());
+    EXPECT_EQ(S.getTotalCost(), 15U);
+    A.run([&] {
+      EXPECT_TRUE(LA.charge(1));
+      EXPECT_EQ(S.getTotalCost(), 16U);
+      S.clear();
+    });
+    EXPECT_FALSE(LA.holdsPart());
+    EXPECT_EQ(S.getTotalCost(), 0U);
+    A.run([&] { Bud.withdraw(LA); });
+  }
+
+  // The waiter needs the whole limit. No cell takes a part before it has it.
+  {
+    Statistics S(1000);
+    auto &Bud = S.getBudget();
+    Budget::Lease LA, LB, LC;
+    Stepper C;
+    std::atomic<bool> Done{false};
+    bool Accepted = false;
+    A.run([&] { Bud.enroll(LA); });
+    B.run([&] { Bud.enroll(LB); });
+    A.run([&] { EXPECT_TRUE(LA.charge(0)); });
+    B.run([&] { EXPECT_TRUE(LB.charge(0)); });
+    ASSERT_TRUE(LA.holdsPart());
+    ASSERT_TRUE(LB.holdsPart());
+    C.start([&] {
+      Accepted = S.addCost(1000);
+      Done = true;
+    });
+    // The first cell loses its part when the waiter asks for it.
+    A.run([&] {
+      while (LA.holdsPart()) {
+        EXPECT_TRUE(LA.charge(0));
+        std::this_thread::yield();
+      }
+      EXPECT_TRUE(Bud.enterHost(&LA, 0));
+      Bud.enroll(LA);
+      Bud.enroll(LC);
+    });
+    EXPECT_FALSE(LA.holdsPart());
+    EXPECT_FALSE(LC.holdsPart());
+    EXPECT_FALSE(Done.load());
+    A.run([&] {
+      Bud.withdraw(LC);
+      Bud.withdraw(LA);
+    });
+    B.run([&] { Spin(LB, Done); });
+    C.wait();
+    EXPECT_TRUE(Accepted);
+    EXPECT_EQ(S.getTotalCost(), 1000U);
+    B.run([&] { Bud.withdraw(LB); });
+  }
+}
+
+TEST(StatisticsTest, LeaseHostCalls) {
+  // Test the host call rules of a leased cell.
+  //
+  //   1.  Remove the cell for a host call and enroll it after the call.
+  //   2.  Keep the cell when the cost is refused.
+  //   3.  Charge without a cell.
+  //   4.  Count a thread only while it has a cell.
+  //   5.  Take the part of the cell back at a host call.
+
+  Statistics S(100);
+  auto &Bud = S.getBudget();
+  Budget::Lease LA;
+  Bud.enroll(LA);
+
+  // The cost is charged and the cell leaves the budget. The return takes the
+  // remainder.
+  EXPECT_TRUE(Bud.enterHost(&LA, 10));
+  EXPECT_EQ(LA.budget(), nullptr);
+  EXPECT_FALSE(LA.holdsPart());
+  EXPECT_EQ(S.getTotalCost(), 10U);
+  Bud.enroll(LA);
+  EXPECT_EQ(LA.unused(), 90U);
+
+  // A refused cost adds nothing, and the cell stays without a part.
+  EXPECT_FALSE(Bud.enterHost(&LA, 1000));
+  EXPECT_EQ(LA.budget(), &Bud);
+  EXPECT_FALSE(LA.holdsPart());
+  EXPECT_EQ(S.getTotalCost(), 10U);
+  EXPECT_TRUE(LA.charge(1));
+  EXPECT_EQ(LA.unused(), 89U);
+  Bud.withdraw(LA);
+
+  // A host function without a Wasm caller has no cell.
+  {
+    Statistics Plain(10);
+    EXPECT_TRUE(Plain.getBudget().enterHost(nullptr, 10));
+    EXPECT_FALSE(Plain.getBudget().enterHost(nullptr, 1));
+    EXPECT_EQ(Plain.getTotalCost(), 10U);
+  }
+
+  // The second thread takes the remainder while the first one is in a host
+  // function. The return of the first one makes the parts small. The next
+  // host call of the first one takes its small part back.
+  {
+    Statistics Two(1000);
+    Budget::Lease LT, Other;
+    Two.getBudget().enroll(LT);
+    EXPECT_TRUE(Two.getBudget().enterHost(&LT, 10));
+    Stepper Second;
+    Second.run([&] { Two.getBudget().enroll(Other); });
+    EXPECT_EQ(Other.unused(), 990U);
+    EXPECT_EQ(Two.getTotalCost(), 10U);
+    Two.getBudget().enroll(LT);
+    EXPECT_FALSE(LT.holdsPart());
+    Second.run([&] { EXPECT_TRUE(Other.charge(1)); });
+    ASSERT_TRUE(Other.holdsPart());
+    EXPECT_LE(Other.unused(), 495U);
+    EXPECT_TRUE(LT.charge(1));
+    ASSERT_TRUE(LT.holdsPart());
+    EXPECT_LE(LT.unused() + Other.unused(), 988U);
+    EXPECT_EQ(Two.getTotalCost(), 12U);
+    EXPECT_TRUE(Two.getBudget().enterHost(&LT, 5));
+    EXPECT_FALSE(LT.holdsPart());
+    EXPECT_EQ(Two.getTotalCost(), 17U);
+    Second.run([&] { Two.getBudget().withdraw(Other); });
+  }
+}
+
 TEST(StatisticsTest, ChargeBackoff) {
   // Test the delay after a contested charge.
   //
@@ -144,7 +602,6 @@ TEST(StatisticsTest, ChargeBackoff) {
   //   2.  Adapt the delay as writers join and leave.
   //   3.  Ignore ownership and exposure flags when counting writers.
 
-  using Budget = WasmEdge::Statistics::ExecutionBudget;
   constexpr Budget::Backoff Policy{2, 1, 32};
   auto Remaining = Policy.retries();
   std::atomic_uint64_t Writers{2};

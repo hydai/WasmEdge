@@ -49,6 +49,21 @@ class ExecutionBudget {
   friend class LLVM::Compiler;
   static constexpr uint64_t Exposed = UINT64_C(1) << 62;
 
+  struct alignas(8) Counter {
+    std::atomic_uint64_t Total{0};
+    std::atomic_uint64_t Writers{0};
+  };
+  static_assert(std::is_standard_layout_v<Counter>);
+  static_assert(offsetof(Counter, Total) == 0);
+  static_assert(offsetof(Counter, Writers) == sizeof(uint64_t));
+
+  /// State word of a cell without a part.
+  static constexpr uint64_t Empty = 0;
+  /// State word of a cell whose part another thread needs.
+  static constexpr uint64_t Recalled = 1;
+  /// Bytes between a word that one thread writes often and other data.
+  static constexpr size_t Padding = 128;
+
 public:
   static constexpr uint64_t Exclusive = UINT64_C(1) << 63;
   static constexpr uint64_t SoleWriter = Exclusive | 1;
@@ -84,82 +99,394 @@ public:
   explicit ExecutionBudget(uint64_t Limit) noexcept : CostLimit(Limit) {}
 
   void setCostTable(Span<const uint64_t> Table) {
-    CostTab.assign(Table.begin(), Table.end());
-    if (CostTab.size() < TableSize) {
-      CostTab.resize(TableSize, 0);
+    CostTab.Costs.assign(Table.begin(), Table.end());
+    if (CostTab.Costs.size() < TableSize) {
+      CostTab.Costs.resize(TableSize, 0);
     }
   }
 
   Span<const uint64_t> getCostTable() const noexcept {
-    if (CostTab.empty()) {
+    if (CostTab.Costs.empty()) {
       static const std::vector<uint64_t> DefaultTable(TableSize, 1);
       return DefaultTable;
     }
-    return CostTab;
+    return CostTab.Costs;
   }
 
   Span<uint64_t> getCostTable() noexcept {
-    if (CostTab.empty()) {
-      CostTab.resize(TableSize, 1);
+    if (CostTab.Costs.empty()) {
+      CostTab.Costs.resize(TableSize, 1);
     }
-    return CostTab;
+    return CostTab.Costs;
   }
 
   /// Every weight is one until a table is set or handed out for writing.
-  bool hasUnitCosts() const noexcept { return CostTab.empty(); }
+  bool hasUnitCosts() const noexcept { return CostTab.Costs.empty(); }
 
   bool addInstrCost(OpCode Code) { return addCost(getCost(Code)); }
   bool subInstrCost(OpCode Code) { return subCost(getCost(Code)); }
 
-  /// Getter for total gas cost.
+  /// Getter for total gas cost. Units that a cell holds and has not used are
+  /// not in it.
   uint64_t getTotalCost() const {
-    return Gas.Total.load(std::memory_order_relaxed);
+    Guard Hold(*this);
+    return Gas.Total.load(std::memory_order_relaxed) - unusedParts();
   }
+
+  /// The holder of the reference writes the total without the lock, so no
+  /// cell takes a part after this call.
   std::atomic_uint64_t &getTotalCostRef() {
     if (Gas.Writers.fetch_or(Exposed, std::memory_order_acquire) & Exclusive) {
       waitForHandoff();
     }
+    Guard Hold(*this);
+    TotalExposed = true;
+    recallAll();
     return Gas.Total;
   }
 
-  /// Getter and setter for cost limit.
-  void setCostLimit(uint64_t Lim) { CostLimit = Lim; }
-  uint64_t getCostLimit() const { return CostLimit; }
+  /// Getter and setter for cost limit. A new limit applies at the next charge
+  /// that reaches the ledger. Parts stay within a higher limit.
+  void setCostLimit(uint64_t Lim) {
+    Guard Hold(*this);
+    if (Lim < CostLimit.load(std::memory_order_relaxed)) {
+      markRecalled();
+    }
+    CostLimit.store(Lim, std::memory_order_relaxed);
+  }
+  uint64_t getCostLimit() const {
+    return CostLimit.load(std::memory_order_relaxed);
+  }
 
   /// Add cost and return false if the limit is exceeded.
   bool addCost(uint64_t Cost) {
     Writer Access(this);
-    return charge(Cost);
+    return settle(nullptr, Cost, false);
   }
 
   /// Return cost back.
   bool subCost(uint64_t Cost) {
     Writer Access(this);
-    uint64_t OldCostSum = Gas.Total.load(std::memory_order_relaxed);
-    uint64_t NewCostSum;
+    Guard Hold(*this);
+    const uint64_t Unused = unusedParts();
+    uint64_t Claimed = Gas.Total.load(std::memory_order_relaxed);
     do {
-      if (unlikely(OldCostSum <= Cost)) {
+      if (unlikely(Claimed - Unused <= Cost)) {
         return false;
       }
-      NewCostSum = OldCostSum - Cost;
-    } while (!Gas.Total.compare_exchange_weak(OldCostSum, NewCostSum,
+    } while (!Gas.Total.compare_exchange_weak(Claimed, Claimed - Cost,
                                               std::memory_order_relaxed));
     return true;
   }
 
   void clear() noexcept {
     Writer Access(this);
+    Guard Hold(*this);
+    recallAll();
     Gas.Total.store(0, std::memory_order_relaxed);
+    Peak = Threads;
+  }
+
+  /// Private gas counter of one thread. It holds a part of the budget while
+  /// the thread runs Wasm.
+  class Lease {
+  public:
+    Lease() noexcept = default;
+    Lease(const Lease &) = delete;
+    Lease &operator=(const Lease &) = delete;
+
+    /// Charge on the owner thread while it runs Wasm on this enrolled cell.
+    /// Always inline: the interpreter calls it at each instruction.
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((always_inline))
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
+    bool charge(uint64_t Cost) noexcept {
+      const uint64_t Total = Slot.Count.Total.load(std::memory_order_relaxed);
+      if (likely(Slot.Count.Writers.load(std::memory_order_relaxed) ==
+                     SoleWriter &&
+                 Cost <= UINT64_MAX - Total)) {
+        Slot.Count.Total.store(Total + Cost, std::memory_order_relaxed);
+        return true;
+      }
+      return Owner->settle(this, Cost, true);
+    }
+
+    /// The budget of an enrolled cell, else null.
+    ExecutionBudget *budget() const noexcept { return Owner; }
+    bool holdsPart() const noexcept {
+      return Slot.Count.Writers.load(std::memory_order_relaxed) != Empty;
+    }
+    uint64_t unused() const noexcept {
+      return holdsPart()
+                 ? UINT64_MAX - Slot.Count.Total.load(std::memory_order_relaxed)
+                 : 0;
+    }
+    /// Compiled code charges on this word. The state word follows it.
+    std::atomic_uint64_t *counter() noexcept { return &Slot.Count.Total; }
+
+  private:
+    friend class ExecutionBudget;
+    /// The owner writes the counter at each charge. The padding keeps the
+    /// words that other threads read off its cache line.
+    struct Isolated {
+      char Front[Padding];
+      Counter Count;
+      char Back[Padding];
+    };
+    ExecutionBudget *Owner = nullptr;
+    Lease *Next = nullptr;
+    Lease *Prev = nullptr;
+    std::thread::id Thread;
+    // The total is UINT64_MAX minus the unused units. Only ledger code that
+    // holds the lock writes the state word.
+    Isolated Slot;
+  };
+
+  /// Register a cell of the calling thread and give it a part.
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#elif defined(_MSC_VER)
+  __declspec(noinline)
+#endif
+  void enroll(Lease &Cell) noexcept {
+    const auto Self = std::this_thread::get_id();
+    Guard Hold(*this);
+    // A thread counts once. A second thread ends the whole-remainder parts.
+    if (!hasCellOf(Self) && ++Threads > Peak) {
+      if (Peak == 1) {
+        markRecalled();
+      }
+      Peak = Threads;
+    }
+    Cell.Owner = this;
+    Cell.Thread = Self;
+    Cell.Slot.Count.Total.store(UINT64_MAX, std::memory_order_relaxed);
+    Cell.Slot.Count.Writers.store(Empty, std::memory_order_relaxed);
+    Cell.Prev = nullptr;
+    Cell.Next = Cells;
+    if (Cells) {
+      Cells->Prev = &Cell;
+    }
+    Cells = &Cell;
+    if (mayGrant()) {
+      grant(Cell, 0);
+    }
+  }
+
+  /// Take the part of a cell back and remove the cell. The owner thread calls
+  /// it.
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#elif defined(_MSC_VER)
+  __declspec(noinline)
+#endif
+  void withdraw(Lease &Cell) noexcept {
+    Guard Hold(*this);
+    takeBack(Cell);
+    unlink(Cell);
+  }
+
+  /// Take the part of a cell back. The owner thread calls it while it runs
+  /// Wasm on the cell, before it blocks or reports a failure.
+  void giveBack(Lease &Cell) noexcept {
+    if (Cell.holdsPart()) {
+      Guard Hold(*this);
+      takeBack(Cell);
+    }
+  }
+
+  /// Charge the cost of a host function and remove the cell of its caller, if
+  /// any. A host function can go on in another thread, so a thread has no cell
+  /// while one runs. A refused cost keeps the cell.
+  bool enterHost(Lease *Cell, uint64_t Cost) noexcept {
+    return settle(Cell, Cost, false);
   }
 
 private:
-  struct alignas(8) Counter {
-    std::atomic_uint64_t Total{0};
-    std::atomic_uint64_t Writers{0};
+  /// Holds the ledger lock. A holder does not log, allocate, wait or call
+  /// back.
+  class Guard {
+  public:
+    explicit Guard(const ExecutionBudget &B) noexcept : Budget(B) {
+      Budget.lock();
+    }
+    Guard(const Guard &) = delete;
+    Guard &operator=(const Guard &) = delete;
+    ~Guard() noexcept { Budget.unlock(); }
+
+  private:
+    const ExecutionBudget &Budget;
   };
-  static_assert(std::is_standard_layout_v<Counter>);
-  static_assert(offsetof(Counter, Total) == 0);
-  static_assert(offsetof(Counter, Writers) == sizeof(uint64_t));
+
+  void lock() const noexcept {
+    while (Lock.exchange(1, std::memory_order_acquire) != 0) {
+      std::this_thread::yield();
+    }
+  }
+  void unlock() const noexcept { Lock.store(0, std::memory_order_release); }
+
+  /// No part goes out while a thread waits for a recall or after the total is
+  /// exposed. The lock is held.
+  bool mayGrant() const noexcept { return !TotalExposed && Waiters == 0; }
+
+  bool hasCellOf(std::thread::id Thread) const noexcept {
+    for (const auto *Cell = Cells; Cell; Cell = Cell->Next) {
+      if (Cell->Thread == Thread) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Remove a cell that holds no part. The lock is held, and the thread of the
+  /// cell calls it.
+  void unlink(Lease &Cell) noexcept {
+    if (Cell.Prev) {
+      Cell.Prev->Next = Cell.Next;
+    } else {
+      Cells = Cell.Next;
+    }
+    if (Cell.Next) {
+      Cell.Next->Prev = Cell.Prev;
+    }
+    Cell.Owner = nullptr;
+    if (!hasCellOf(Cell.Thread)) {
+      --Threads;
+    }
+  }
+
+  /// Unused units of every cell that holds a part. The lock is held.
+  uint64_t unusedParts() const noexcept {
+    uint64_t Sum = 0;
+    for (const auto *Cell = Cells; Cell; Cell = Cell->Next) {
+      Sum += Cell->unused();
+    }
+    return Sum;
+  }
+
+  /// Give an empty cell a part of the remainder. The lock is held. Threads
+  /// that share the budget take small parts, and none below 64 such charges.
+  void grant(Lease &Cell, uint64_t Cost) noexcept {
+    const uint64_t Limit = CostLimit.load(std::memory_order_relaxed);
+    const uint64_t Claimed = Gas.Total.load(std::memory_order_relaxed);
+    const uint64_t Remainder = Limit > Claimed ? Limit - Claimed : 0;
+    const uint64_t Part =
+        Peak <= 1 ? Remainder : Remainder / (2 * uint64_t{Peak});
+    if (Part == 0 || (Peak > 1 && Part / 64 < (Cost ? Cost : 1))) {
+      return;
+    }
+    Gas.Total.fetch_add(Part, std::memory_order_relaxed);
+    Cell.Slot.Count.Total.store(UINT64_MAX - Part, std::memory_order_relaxed);
+    Cell.Slot.Count.Writers.store(SoleWriter, std::memory_order_relaxed);
+    Holders.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  /// Take the part of a cell back. The lock is held. Only the thread of the
+  /// cell calls it: another thread cannot know that no charge is in progress.
+  void takeBack(Lease &Cell) noexcept {
+    if (!Cell.holdsPart()) {
+      return;
+    }
+    Gas.Total.fetch_sub(Cell.unused(), std::memory_order_relaxed);
+    Cell.Slot.Count.Total.store(UINT64_MAX, std::memory_order_relaxed);
+    Cell.Slot.Count.Writers.store(Empty, std::memory_order_relaxed);
+    Holders.fetch_sub(1, std::memory_order_release);
+  }
+
+  /// Take back the parts of the calling thread, so that no thread waits for
+  /// itself. The lock is held. Not inline: a caller that changes its thread
+  /// must not keep the identifier of the old one.
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#elif defined(_MSC_VER)
+  __declspec(noinline)
+#endif
+  bool takeBackOwn() noexcept {
+    const auto Self = std::this_thread::get_id();
+    bool Found = false;
+    for (auto *Cell = Cells; Cell; Cell = Cell->Next) {
+      if (Cell->Thread == Self && Cell->holdsPart()) {
+        takeBack(*Cell);
+        Found = true;
+      }
+    }
+    return Found;
+  }
+
+  /// Ask each holder for its part at its next charge. The lock is held.
+  void markRecalled() noexcept {
+    for (auto *Cell = Cells; Cell; Cell = Cell->Next) {
+      if (Cell->Slot.Count.Writers.load(std::memory_order_relaxed) ==
+          SoleWriter) {
+        Cell->Slot.Count.Writers.store(Recalled, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  /// Ask for every part and wait without the lock until no cell holds one.
+  /// The lock is held on entry and on return.
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#elif defined(_MSC_VER)
+  __declspec(noinline)
+#endif
+  void recall() noexcept {
+    ++Waiters;
+    markRecalled();
+    unlock();
+    while (Holders.load(std::memory_order_acquire) != 0) {
+      std::this_thread::yield();
+    }
+    lock();
+    --Waiters;
+  }
+
+  /// Take every part back. The lock is held on entry and on return.
+  void recallAll() noexcept {
+    takeBackOwn();
+    while (Holders.load(std::memory_order_relaxed) != 0) {
+      recall();
+    }
+  }
+
+  /// The slow path of a charge. The cell gives its part back. With Renew it
+  /// takes a new one, else an accepted cost removes it. Only a ledger with no
+  /// part out refuses a cost.
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#elif defined(_MSC_VER)
+  __declspec(noinline)
+#endif
+  bool settle(Lease *Cell, uint64_t Cost, bool Renew) noexcept {
+    lock();
+    if (Cell) {
+      takeBack(*Cell);
+    }
+    // The holder of the mutable reference writes without the lock, so the
+    // charge is a compare-and-exchange loop.
+    while (!chargeShared(Gas.Total, CostLimit.load(std::memory_order_relaxed),
+                         Cost)) {
+      if (takeBackOwn()) {
+        continue;
+      }
+      if (Holders.load(std::memory_order_relaxed) == 0) {
+        unlock();
+        return false;
+      }
+      recall();
+    }
+    if (Cell) {
+      if (!Renew) {
+        unlink(*Cell);
+      } else if (mayGrant()) {
+        grant(*Cell, Cost);
+      }
+    }
+    unlock();
+    return true;
+  }
 
   void waitForHandoff() const noexcept {
     while (Gas.Writers.load(std::memory_order_acquire) & Exclusive) {
@@ -221,8 +548,9 @@ private:
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
   [[gnu::always_inline]] bool charge(uint64_t Cost,
                                      uint32_t *Retries = nullptr) noexcept {
-    return chargeCounter<InterpreterBackoff>(&Gas, CostLimit, Cost, Retries) !=
-           0;
+    return chargeCounter<InterpreterBackoff>(
+               &Gas, CostLimit.load(std::memory_order_relaxed), Cost,
+               Retries) != 0;
   }
 
   template <const Backoff &Policy>
@@ -261,7 +589,8 @@ private:
   }
 #else
   bool charge(uint64_t Cost, uint32_t * = nullptr) noexcept {
-    return chargeShared(Gas.Total, CostLimit, Cost);
+    return chargeShared(Gas.Total, CostLimit.load(std::memory_order_relaxed),
+                        Cost);
   }
 #endif
 
@@ -278,12 +607,32 @@ private:
   }
 
   uint64_t getCost(OpCode Code) const noexcept {
-    return CostTab.empty() ? 1 : CostTab[static_cast<uint16_t>(Code)];
+    return CostTab.Costs.empty() ? 1
+                                 : CostTab.Costs[static_cast<uint16_t>(Code)];
   }
 
   static constexpr size_t TableSize = UINT16_MAX + 1U;
-  std::vector<uint64_t> CostTab;
-  uint64_t CostLimit;
+  /// The interpreter reads the table at each charge. The padding keeps the
+  /// words that a slow path writes off its cache line.
+  struct PaddedTable {
+    std::vector<uint64_t> Costs;
+    char Apart[Padding];
+  };
+  PaddedTable CostTab;
+  std::atomic_uint64_t CostLimit;
+  mutable std::atomic_uint32_t Lock{0};
+  /// Number of cells that hold a part.
+  std::atomic_uint32_t Holders{0};
+  /// The lock guards the fields from here to TotalExposed.
+  Lease *Cells = nullptr;
+  /// Threads with a cell, and the highest number since the last clear.
+  uint32_t Threads = 0;
+  uint32_t Peak = 0;
+  /// Threads that wait for a recall.
+  uint32_t Waiters = 0;
+  /// A mutable reference to the total is out.
+  bool TotalExposed = false;
+  /// Claimed units: the spent units and the unused units of every cell.
   Counter Gas;
 };
 
