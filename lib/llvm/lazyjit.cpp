@@ -269,7 +269,7 @@ void LazyJITEngine::unregisterInstance(
 }
 
 Expect<void> LazyJITEngine::compileOnDemand(
-    const Runtime::Instance::FunctionInstance *FuncInst) {
+    const Runtime::Instance::FunctionInstance *FuncInst, void (*BeforeWait)()) {
   if (FuncInst == nullptr) {
     return {};
   }
@@ -283,12 +283,21 @@ Expect<void> LazyJITEngine::compileOnDemand(
   // lock on the same mutex, so the shared lock keeps this race-free without
   // serializing concurrent callers.
   {
-    std::shared_lock SharedLock(PImpl->Mutex);
+    std::shared_lock SharedLock(PImpl->Mutex, std::try_to_lock);
+    if (!SharedLock.owns_lock()) {
+      if (BeforeWait) {
+        BeforeWait();
+      }
+      SharedLock.lock();
+    }
     if (PImpl->findPendingCompile(ModInst, FuncInst).first == nullptr) {
       return {};
     }
   }
 
+  if (BeforeWait) {
+    BeforeWait();
+  }
   std::unique_lock Lock(PImpl->Mutex);
   // Re-locate under the exclusive lock; the state may have changed between
   // the two locks.

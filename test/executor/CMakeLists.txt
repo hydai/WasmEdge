@@ -3,6 +3,7 @@
 
 wasmedge_add_executable(wasmedgeExecutorTests
   CoredumpTest.cpp
+  ExecutorFiberTest.cpp
   ExecutorInterruptTest.cpp
   ExecutorRegressionTest.cpp
   PluginImportTest.cpp

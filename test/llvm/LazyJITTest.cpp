@@ -16,6 +16,7 @@
 ///
 //===----------------------------------------------------------------------===//
 
+#include "llvm/lazyjit.h"
 #include "common/configure.h"
 #include "common/spdlog.h"
 #include "common/types.h"
@@ -25,9 +26,15 @@
 #include "llvm/compiler.h"
 #include "llvm/jit.h"
 #include <gtest/gtest.h>
+#include <spdlog/sinks/base_sink.h>
 
 #include <array>
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -161,6 +168,24 @@ public:
   TestEnvModule() : ModuleInstance("env") {
     addHostFunc("host_add", std::make_unique<HostAdd>());
   }
+};
+
+// Sink that calls a function for each message of the lazy JIT. It does not
+// run the hook of the logging callback.
+class LazyJITSink final : public spdlog::sinks::base_sink<std::mutex> {
+public:
+  explicit LazyJITSink(std::function<void()> Fn) : Run(std::move(Fn)) {}
+
+private:
+  void sink_it_(const spdlog::details::log_msg &Msg) override {
+    const std::string_view Text(Msg.payload.data(), Msg.payload.size());
+    if (Text.find("[lazy-jit]"sv) != std::string_view::npos) {
+      Run();
+    }
+  }
+  void flush_() override {}
+
+  std::function<void()> Run;
 };
 
 // Creates a VM with eager JIT.
@@ -499,6 +524,146 @@ TEST(LazyJITTest, GasAcrossBatches) {
       EXPECT_EQ(Stats.getInstrCount(), Count ? 4U : 0U);
       EXPECT_EQ(VM.getLazyCompiledFuncCount(), 2U);
     }
+  }
+}
+
+TEST(LazyJITTest, CompileOnDemand) {
+  // Test the function that an on-demand compilation calls before it waits.
+  //
+  //   1.  Compile a batch.
+  //   2.  Find the function compiled.
+  //   3.  Wait for the compilation of another thread.
+  //   4.  Compile a callee while another thread clears the gas total.
+
+  static std::atomic<uint32_t> Calls;
+  static std::atomic<bool> Waited;
+  Calls = 0;
+  Waited = false;
+  const auto Default = spdlog::default_logger();
+  // Installs a logger that calls a function for each message of the lazy JIT.
+  const auto Watch = [](std::function<void()> Fn) {
+    auto Logger = std::make_shared<spdlog::logger>(
+        "test", std::make_shared<LazyJITSink>(std::move(Fn)));
+    Logger->set_level(spdlog::level::trace);
+    spdlog::set_default_logger(std::move(Logger));
+  };
+
+  Configure Conf;
+  Conf.getRuntimeConfigure().setRunMode(RunMode::LazyJIT);
+  Loader::Loader LoaderEngine(Conf);
+  auto ModOrErr = LoaderEngine.parseWasmUnit(SimpleWasm);
+  ASSERT_TRUE(ModOrErr);
+  std::shared_ptr<AST::Module> Module(
+      std::get<std::unique_ptr<AST::Module>>(*ModOrErr).release());
+  Validator::Validator ValidatorEngine(Conf);
+  ASSERT_TRUE(ValidatorEngine.validate(*Module));
+  LLVM::LazyJITEngine Engine(Conf);
+  auto Exec = Engine.prepare(Module);
+  ASSERT_TRUE(Exec);
+  ASSERT_TRUE(LoaderEngine.loadExecutable(*Module, std::move(*Exec)));
+  Executor::Executor ExecutorEngine(Conf);
+  Runtime::StoreManager Store;
+  auto ModInst = ExecutorEngine.instantiateModule(Store, *Module);
+  ASSERT_TRUE(ModInst);
+  Engine.registerInstance(**ModInst, Module);
+  const auto *Add = (*ModInst)->findFuncExports("add");
+  const auto *Mul = (*ModInst)->findFuncExports("mul");
+  ASSERT_NE(Add, nullptr);
+  ASSERT_NE(Mul, nullptr);
+
+  // The call comes before the batch is compiled.
+  ASSERT_TRUE(Engine.compileOnDemand(Add, [] { ++Calls; }));
+  EXPECT_EQ(Calls.load(), 1U);
+  EXPECT_TRUE(Add->isCompiledFunction());
+
+  // A compiled function needs no wait.
+  ASSERT_TRUE(Engine.compileOnDemand(Add, [] { ++Calls; }));
+  EXPECT_EQ(Calls.load(), 1U);
+
+  // The first thread compiles until the second one has called the function.
+  {
+    std::atomic<bool> Compiling{false};
+    std::atomic<bool> Resume{false};
+    std::atomic<bool> Done{false};
+    Watch([&] {
+      Compiling = true;
+      while (!Waited.load() && !Resume.load()) {
+        std::this_thread::yield();
+      }
+    });
+    std::thread Worker([&] {
+      EXPECT_TRUE(Engine.compileOnDemand(Mul));
+      Done = true;
+    });
+    while (!Compiling.load() && !Done.load()) {
+      std::this_thread::yield();
+    }
+    EXPECT_TRUE(Compiling.load());
+    EXPECT_TRUE(Engine.compileOnDemand(Add, [] { Waited = true; }));
+    EXPECT_TRUE(Waited.load());
+    Resume = true;
+    Worker.join();
+    spdlog::set_default_logger(Default);
+    EXPECT_TRUE(Mul->isCompiledFunction());
+  }
+
+  // The thread that compiles holds no part, so the clear returns.
+  {
+    // (module
+    //   (type (func))
+    //   (table 1 1 funcref)
+    //   (elem (i32.const 0) func $late)
+    //   (func (export "run") (param i32)
+    //     local.get 0
+    //     if
+    //       i32.const 0
+    //       call_indirect (type 0)
+    //     end)
+    //   (func $late))
+    const std::array<WasmEdge::Byte, 67> Wasm{
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+        0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x03, 0x03, 0x02, 0x01, 0x00, 0x04,
+        0x05, 0x01, 0x70, 0x01, 0x01, 0x01, 0x07, 0x07, 0x01, 0x03, 0x72, 0x75,
+        0x6e, 0x00, 0x00, 0x09, 0x07, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x01,
+        0x0a, 0x11, 0x02, 0x0c, 0x00, 0x20, 0x00, 0x04, 0x40, 0x41, 0x00, 0x11,
+        0x00, 0x00, 0x0b, 0x0b, 0x02, 0x00, 0x0b};
+    Configure Metered;
+    Metered.getRuntimeConfigure().setRunMode(RunMode::LazyJIT);
+    Metered.getStatisticsConfigure().setCostMeasuring(true);
+    VM::VM VM(Metered);
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto Run = [&VM](uint32_t Indirect) {
+      return VM.execute("run", {ValVariant(Indirect)},
+                        {ValType(TypeCode::I32)});
+    };
+    // The first call compiles the caller without the callee.
+    ASSERT_TRUE(Run(0));
+    ASSERT_EQ(VM.getLazyCompiledFuncCount(), 1U);
+
+    std::atomic<bool> Compiling{false};
+    std::atomic<bool> Resume{false};
+    std::atomic<bool> Done{false};
+    Watch([&] {
+      Compiling = true;
+      while (!Resume.load()) {
+        std::this_thread::yield();
+      }
+    });
+    std::thread Worker([&] {
+      EXPECT_TRUE(Run(1));
+      Done = true;
+    });
+    while (!Compiling.load() && !Done.load()) {
+      std::this_thread::yield();
+    }
+    EXPECT_TRUE(Compiling.load());
+    VM.getStatistics().clear();
+    Resume = true;
+    Worker.join();
+    spdlog::set_default_logger(Default);
+    EXPECT_EQ(VM.getLazyCompiledFuncCount(), 2U);
   }
 }
 

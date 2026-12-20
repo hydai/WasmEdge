@@ -3,6 +3,11 @@
 
 #include "common/spdlog.h"
 
+#include <atomic>
+#include <memory>
+#include <string>
+#include <utility>
+
 #if defined(__clang_major__) && __clang_major__ >= 10
 #pragma clang diagnostic push
 // Suppression can be removed after spdlog with the fix is released.
@@ -49,6 +54,37 @@ using namespace std::literals;
 
 namespace WasmEdge {
 namespace Log {
+
+namespace {
+
+std::atomic<void (*)() noexcept> CallbackHook{nullptr};
+
+/// Sink of the logging callback. It runs the hook before the inner sink takes
+/// its mutex, so no thread waits for the callback with what the hook releases.
+class HookedSink final : public spdlog::sinks::sink {
+public:
+  explicit HookedSink(std::shared_ptr<spdlog::sinks::sink> Sink) noexcept
+      : Inner(std::move(Sink)) {}
+
+  void log(const spdlog::details::log_msg &Msg) override {
+    if (const auto Hook = CallbackHook.load(std::memory_order_acquire)) {
+      Hook();
+    }
+    Inner->log(Msg);
+  }
+  void flush() override { Inner->flush(); }
+  void set_pattern(const std::string &Pattern) override {
+    Inner->set_pattern(Pattern);
+  }
+  void set_formatter(std::unique_ptr<spdlog::formatter> Formatter) override {
+    Inner->set_formatter(std::move(Formatter));
+  }
+
+private:
+  std::shared_ptr<spdlog::sinks::sink> Inner;
+};
+
+} // namespace
 
 void setLogOff() { spdlog::set_level(spdlog::level::off); }
 
@@ -99,14 +135,18 @@ bool setLoggingLevelFromString(std::string_view Level) {
 void setLoggingCallback(
     std::function<void(const spdlog::details::log_msg &)> Callback) {
   if (Callback) {
-    auto Callback_sink =
-        std::make_shared<spdlog::sinks::callback_sink_mt>(Callback);
+    auto Callback_sink = std::make_shared<HookedSink>(
+        std::make_shared<spdlog::sinks::callback_sink_mt>(Callback));
     spdlog::set_default_logger(
         std::make_shared<spdlog::logger>("WasmEdge"s, Callback_sink));
   } else {
     spdlog::set_default_logger(std::make_shared<spdlog::logger>(
         "WasmEdge"s, std::make_shared<color_sink_t>()));
   }
+}
+
+void setLoggingCallbackHook(void (*Hook)() noexcept) noexcept {
+  CallbackHook.store(Hook, std::memory_order_release);
 }
 
 } // namespace Log

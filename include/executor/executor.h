@@ -19,6 +19,7 @@
 #include "common/configure.h"
 #include "common/defines.h"
 #include "common/errcode.h"
+#include "common/spdlog.h"
 #include "common/statistics.h"
 #include "common/types.h"
 #include "runtime/callingframe.h"
@@ -143,7 +144,15 @@ private:
 class Executor {
 public:
   Executor(const Configure &Conf, Statistics::Statistics *S = nullptr) noexcept
-      : Conf(Conf), Meter(this->Conf.getStatisticsConfigure(), S) {}
+      : Conf(Conf), Meter(this->Conf.getStatisticsConfigure(), S) {
+    Log::setLoggingCallbackHook(&giveBackGas);
+  }
+
+  /// Give the gas part of the calling thread back to its budget. A thread
+  /// calls it before it waits for a lock or runs a logging callback. A sink
+  /// that a caller adds to spdlog gets no such call, so it must not clear,
+  /// charge or run Wasm on a shared budget while it holds its lock.
+  static void giveBackGas() noexcept;
 
   /// Getter for configuration.
   const Configure &getConfigure() const { return Conf; }
@@ -472,7 +481,8 @@ private:
   /// ======= Control instructions =======
   Expect<void> runIfElseOp(Runtime::StackManager &StackMgr,
                            const AST::Instruction &Instr,
-                           AST::InstrView::iterator &PC) noexcept;
+                           AST::InstrView::iterator &PC,
+                           Statistics::ExecutionBudget::Lease *Cell) noexcept;
   Expect<void> runThrowOp(Runtime::StackManager &StackMgr,
                           const AST::Instruction &Instr,
                           AST::InstrView::iterator &PC) noexcept;
@@ -1152,6 +1162,65 @@ private:
   /// Record stack trace on error
   static thread_local std::array<StackTraceEntry, 256> StackTrace;
   static thread_local size_t StackTraceSize;
+  /// A host function can move a call to another thread or stack. So the gas
+  /// cells of a thread are behind functions that are not inline: no caller
+  /// keeps the address of a thread-local variable over a call.
+
+  /// Gas cells of a thread when an activation begins.
+  struct LeaseState {
+    /// The cell of the activation. Null without a budget.
+    Statistics::ExecutionBudget::Lease *Cell;
+    /// Budget of the innermost cell. Null when the thread has no cell.
+    Statistics::ExecutionBudget *Top;
+    /// Number of cells in use.
+    size_t Depth;
+    /// The activation took a new cell.
+    bool Pushed;
+  };
+  /// The innermost gas cell in use on the calling thread, of any budget. Null
+  /// when none.
+  static Statistics::ExecutionBudget::Lease *topLease() noexcept;
+  /// Gives an activation its cell: the innermost cell of the thread when it is
+  /// of the budget, else a new one. A null budget takes none.
+  static LeaseState beginLease(Statistics::ExecutionBudget *Budget) noexcept;
+  /// Withdraws the innermost cell of the calling thread.
+  static void endLease() noexcept;
+  /// Brings the cells of the thread back to the state at the beginning of an
+  /// activation, and gives the part of its cell back.
+  static void restoreLeases(const LeaseState &Begin) noexcept;
+  /// Charges the cost of a host function. The innermost cell leaves the budget
+  /// and the thread when it is of the budget. Returns false for a refused
+  /// cost, which changes nothing.
+  static bool enterHostCall(Statistics::ExecutionBudget &Budget, uint64_t Cost,
+                            bool &Left) noexcept;
+  /// Gives the calling thread a cell of the budget after a host function.
+  static void leaveHostCall(Statistics::ExecutionBudget &Budget) noexcept;
+
+  /// Gives one activation its gas cell.
+  class LeaseScope {
+  public:
+    explicit LeaseScope(Statistics::ExecutionBudget *Budget) noexcept
+        : Begin(beginLease(Budget)) {}
+    LeaseScope(const LeaseScope &) = delete;
+    LeaseScope &operator=(const LeaseScope &) = delete;
+    ~LeaseScope() noexcept {
+      if (Begin.Pushed) {
+        endLease();
+      }
+    }
+
+    /// The cell of the activation when it begins. Null without a budget.
+    Statistics::ExecutionBudget::Lease *get() const noexcept {
+      return Begin.Cell;
+    }
+
+    /// A longjmp skips the scopes of inner activations and the returns of
+    /// host functions. The landing calls this.
+    void unwind() noexcept { restoreLeases(Begin); }
+
+  private:
+    const LeaseState Begin;
+  };
 
   /// WasmEdge configuration
   const Configure Conf;
@@ -1189,11 +1258,12 @@ private:
 #elif defined(_MSC_VER)
     __forceinline
 #endif
-    bool account(OpCode Code, uint32_t *Retries = nullptr) const noexcept {
+    bool account(Statistics::ExecutionBudget::Lease *Cell,
+                 OpCode Code) const noexcept {
       if (InstrCount) {
         InstrCount->fetch_add(1, std::memory_order_relaxed);
       }
-      return !Budget || Budget->charge(Budget->getCost(Code), Retries);
+      return !Budget || Cell->charge(Budget->getCost(Code));
     }
 
     std::atomic_uint64_t *InstrCount;
