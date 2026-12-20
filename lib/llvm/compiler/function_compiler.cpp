@@ -28,6 +28,12 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
     ModCtx = Builder.createLoad(Context.ModCtxTy, F.Fn.getFirstParam());
     ExecCtx = Builder.createLoad(Context.ExecCtxTy,
                                  F.Fn.getFirstParam().getNextParam());
+    // Only the sum helper of eager JIT and AOT takes the flag. LazyJIT has
+    // no pass that removes an unused load, and a check there gave no gain.
+    if (Context.SumGas.Fn) {
+      UnitCosts =
+          Context.getUnitCosts(Builder, F.Fn.getFirstParam().getNextParam());
+    }
 
     if (ReturnArity > 1) {
       ReturnBuffer = F.Fn.getFirstParam().getNextParam().getNextParam();
@@ -1448,8 +1454,9 @@ LLVM::Value FunctionCompiler::sumGas(LLVM::Value Offset,
     return Context.emitNativeGasSum(
         Builder, Context.getCostTable(Builder, ExecCtx), Ops, Size, GasSum);
   }
-  return Builder.createCall(Context.SumGas,
-                            {F.Fn.getFirstParam().getNextParam(), Ops, Size});
+  return Builder.createCall(
+      Context.SumGas,
+      {UnitCosts, F.Fn.getFirstParam().getNextParam(), Ops, Size});
 }
 
 LLVM::Value FunctionCompiler::batchCost(AST::InstrView Instrs) noexcept {

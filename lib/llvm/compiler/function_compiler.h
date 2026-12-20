@@ -288,6 +288,7 @@ private:
   LLVM::Value LocalInstrCount = nullptr;
   LLVM::Value GasRetries = nullptr;
   LLVM::Value GasSum = nullptr;
+  LLVM::Value UnitCosts = nullptr;
   // Entry-block slot reused by every call that resolves its callee at runtime.
   // Only entry-block allocas become static frame slots; one inside a loop body
   // grows the native stack on every iteration.

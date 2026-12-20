@@ -45,12 +45,14 @@ Executor::SavedThreadLocal::SavedThreadLocal(
       Ex.Meter.InstrCount ? Ex.Meter.InstrCount : &UnusedInstrCount;
   if (auto *Budget = Ex.Meter.Budget) {
     ExecutionContext.CostTable = std::as_const(*Budget).getCostTable().data();
+    ExecutionContext.UnitCosts = Budget->hasUnitCosts();
     ExecutionContext.Gas = &Budget->Gas.Total;
     ExecutionContext.GasLimit = Budget->getCostLimit();
   } else {
     static thread_local Statistics::ExecutionBudget::Counter UnusedGas;
     static std::array<uint64_t, UINT16_MAX + 1> ZeroCostTable{};
     ExecutionContext.CostTable = ZeroCostTable.data();
+    ExecutionContext.UnitCosts = 0;
     ExecutionContext.Gas = &UnusedGas.Total;
     ExecutionContext.GasLimit = UINT64_MAX;
   }

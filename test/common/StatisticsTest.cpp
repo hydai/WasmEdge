@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 using WasmEdge::OpCode;
@@ -184,6 +185,7 @@ TEST(StatisticsTest, CostTable) {
   //   2.  Custom cost table and sub instr cost.
   //   3.  Share only the read-only default table.
   //   4.  Pad a short custom table with zeros and retain it on clear.
+  //   5.  Report unit costs until a table is set or handed out for writing.
 
   // Default cost table charges one per instr.
   {
@@ -230,6 +232,22 @@ TEST(StatisticsTest, CostTable) {
     S.setCostTable({});
     EXPECT_EQ(S.getCostTable().size(), UINT16_MAX + 1U);
     EXPECT_EQ(S.getCostTable()[0], 0U);
+  }
+
+  // A read keeps unit costs. A write access or a new table ends them.
+  {
+    Statistics Read;
+    EXPECT_TRUE(Read.getBudget().hasUnitCosts());
+    EXPECT_EQ(std::as_const(Read).getCostTable()[0], 1U);
+    Read.clear();
+    EXPECT_TRUE(Read.getBudget().hasUnitCosts());
+    Statistics Written;
+    Written.getCostTable()[0] = 1;
+    EXPECT_FALSE(Written.getBudget().hasUnitCosts());
+    const std::vector<uint64_t> Ones(UINT16_MAX + 1U, 1);
+    Statistics Set;
+    Set.setCostTable(Ones);
+    EXPECT_FALSE(Set.getBudget().hasUnitCosts());
   }
 }
 

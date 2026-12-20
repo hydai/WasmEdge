@@ -320,7 +320,8 @@ void Compiler::CompileContext::declareGasCharge(GasModule Kind) noexcept {
   if (Local) {
     Declare(
         SumGas,
-        LLVM::Type::getFunctionType(Int128Ty, {ExecCtxPtrTy, OpsTy, Int64Ty}),
+        LLVM::Type::getFunctionType(
+            Int128Ty, {LLContext.getInt1Ty(), ExecCtxPtrTy, OpsTy, Int64Ty}),
         "sum_gas");
     SumGas.Fn.addFnAttr(NoInline);
   }
@@ -448,20 +449,28 @@ void Compiler::CompileContext::compileGasCharge(
   };
   if (SumGas.Fn) {
     auto Fn = SumGas.Fn;
-    auto Ctx = Fn.getFirstParam();
+    auto Unit = Fn.getFirstParam();
+    auto Ctx = Unit.getNextParam();
     auto Offset = Ctx.getNextParam();
     auto Size = Offset.getNextParam();
     auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
+    auto Count = LLVM::BasicBlock::create(LLContext, Fn, "count");
+    auto Table = LLVM::BasicBlock::create(LLContext, Fn, "table");
     auto Loop = LLVM::BasicBlock::create(LLContext, Fn, "loop");
     auto Done = LLVM::BasicBlock::create(LLContext, Fn, "done");
+    // With unit costs the sum of a sequence is its size.
     Builder.positionAtEnd(Entry);
+    Builder.createCondBr(Builder.createLikely(Unit), Count, Table);
+    Builder.positionAtEnd(Count);
+    Builder.createRet(Builder.createZExt(Size, Int128Ty));
+    Builder.positionAtEnd(Table);
     auto Exec = Builder.createLoad(ExecCtxTy, Ctx);
     Builder.createBr(Loop);
     Builder.positionAtEnd(Loop);
     auto Index = Builder.createPHI(Int64Ty);
     auto Sum = Builder.createPHI(Int128Ty);
-    Index.addIncoming(LLContext.getInt64(0), Entry);
-    Sum.addIncoming(LLVM::Value::getConstInt(Int128Ty, 0), Entry);
+    Index.addIncoming(LLContext.getInt64(0), Table);
+    Sum.addIncoming(LLVM::Value::getConstInt(Int128Ty, 0), Table);
     auto Total = Builder.createAdd(Sum, LoadCost(Exec, Offset, Index));
     auto Next = Builder.createAdd(Index, LLContext.getInt64(1));
     Sum.addIncoming(Total, Loop);

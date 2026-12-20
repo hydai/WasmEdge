@@ -1072,11 +1072,14 @@ private:
     std::atomic_uint32_t *StopToken;
     void *const *PendingExnTagAddr;
     uint8_t *StackLimit;
+    uint64_t UnitCosts;
   };
 
   /// Compiled code reads this struct by field index through the mirrored
   /// ExecCtx type built in lib/llvm/compiler/context.cpp. Keep both in the same
-  /// order.
+  /// order. The mirrored type ends at StackLimit, and each function loads it
+  /// as one value. UnitCosts is the word after it. It is not zero when each
+  /// weight in CostTable is one.
   static_assert(offsetof(ExecutorContext, InstrCount) == 0);
   static_assert(offsetof(ExecutorContext, InstrCount) <
                 offsetof(ExecutorContext, CostTable));
@@ -1090,6 +1093,11 @@ private:
                 offsetof(ExecutorContext, PendingExnTagAddr));
   static_assert(offsetof(ExecutorContext, PendingExnTagAddr) <
                 offsetof(ExecutorContext, StackLimit));
+  static_assert(offsetof(ExecutorContext, StackLimit) <
+                offsetof(ExecutorContext, UnitCosts));
+  static_assert(offsetof(ExecutorContext, UnitCosts) %
+                    alignof(ExecutorContext) ==
+                0);
 
   /// Restores thread local VM reference after overwriting it.
   struct SavedThreadLocal {

@@ -105,6 +105,9 @@ public:
     return CostTab;
   }
 
+  /// Every weight is one until a table is set or handed out for writing.
+  bool hasUnitCosts() const noexcept { return CostTab.empty(); }
+
   bool addInstrCost(OpCode Code) { return addCost(getCost(Code)); }
   bool subInstrCost(OpCode Code) { return subCost(getCost(Code)); }
 

@@ -255,6 +255,13 @@ struct Compiler::CompileContext {
                             LLVM::Value ExecCtx) noexcept {
     return Builder.createExtractValue(ExecCtx, 6);
   }
+  // UnitCosts is the word after the fields that each function loads.
+  LLVM::Value getUnitCosts(LLVM::Builder &Builder,
+                           LLVM::Value ExecCtxPtr) noexcept {
+    auto Ptr = Builder.createConstInBoundsGEP1_64(ExecCtxTy, ExecCtxPtr, 1);
+    return Builder.createICmpNE(Builder.createLoad(Int64Ty, Ptr),
+                                LLContext.getInt64(0));
+  }
   LLVM::FunctionCallee getIntrinsic(LLVM::Builder &Builder,
                                     Executable::Intrinsics Index,
                                     LLVM::Type Ty) noexcept {
