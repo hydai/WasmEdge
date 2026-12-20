@@ -11,7 +11,8 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-from compare import ENGINES, compile_aot, compile_benchmark
+from compare import ENGINES, LEVELS, compile_aot, compile_benchmark
+from environment import finish, note, start
 
 COUNTDOWN = """(module
   (func (export "repeat") (param i32)
@@ -28,6 +29,14 @@ def main():
     parser.add_argument("--rounds", type=int, default=16)
     parser.add_argument("--short-iterations", type=int, default=1)
     parser.add_argument("--long-iterations", type=int, default=1024)
+    parser.add_argument(
+        "--optimize",
+        choices=LEVELS,
+        default="3",
+        help="Optimization level for AOT, JIT and LazyJIT code. Default: 3.",
+    )
+    for label in ("baseline", "candidate"):
+        parser.add_argument(f"--{label}-revision", metavar="REV")
     args = parser.parse_args()
     if args.rounds < 2 or args.rounds % 2:
         parser.error("Use an even number of rounds >= 2")
@@ -38,20 +47,30 @@ def main():
     output.mkdir(exist_ok=True, parents=True)
     wasm = output / "countdown.wasm"
     subprocess.run(
-        ["wat2wasm", "-", "-o", wasm], input=COUNTDOWN, text=True, check=True
+        note(["wat2wasm", "-", "-o", wasm]), input=COUNTDOWN, text=True, check=True
     )
     labels = ("baseline", "candidate")
+    compiler = os.environ.get("CXX", "c++")
+    record = start(
+        output,
+        vars(args),
+        {label: getattr(args, label).resolve() for label in labels},
+        {label: getattr(args, f"{label}_revision") for label in labels},
+        ("wat2wasm", compiler),
+    )
     env = {}
     for label in labels:
         build = getattr(args, label).resolve()
         env[label] = compile_benchmark(
             build,
             output / label,
-            os.environ.get("CXX", "c++"),
+            compiler,
             "latency.cpp",
             ["-std=c++17", "-pthread"],
         )
-        compile_aot(build, env[label], wasm, output / f"{label}.wasm", "g")
+        compile_aot(
+            build, env[label], wasm, output / f"{label}.wasm", "g", args.optimize
+        )
 
     first = defaultdict(list)
     highest = defaultdict(list)
@@ -79,16 +98,16 @@ def main():
             for engine in ENGINES:
                 for label in labels[::-1] if block % 2 else labels:
                     module = output / f"{label}.wasm" if engine == "aot" else wasm
+                    command = [
+                        output / label,
+                        engine,
+                        args.optimize,
+                        module,
+                        str(args.short_iterations),
+                        str(args.long_iterations),
+                    ]
                     rows = subprocess.check_output(
-                        [
-                            output / label,
-                            engine,
-                            module,
-                            str(args.short_iterations),
-                            str(args.long_iterations),
-                        ],
-                        env=env[label],
-                        text=True,
+                        note(command, env[label]), env=env[label], text=True
                     ).splitlines()
                     if len(rows) != 2:
                         raise ValueError(f"Invalid output for {engine} {label}")
@@ -143,6 +162,7 @@ def main():
                     median(series[engine, workers, label]) / 1000 for label in labels
                 )
                 print(f"{engine:7} {workers:7} {before:9.2f} {after:10.2f}")
+    finish(output, record)
 
 
 if __name__ == "__main__":

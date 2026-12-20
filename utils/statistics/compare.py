@@ -16,8 +16,11 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median, quantiles
 
+from environment import finish, note, start
+
 HERE = Path(__file__).resolve().parent
 ENGINES = ("interp", "jit", "lazy", "aot")
+LEVELS = ("0", "1", "2", "3", "s", "z")
 PROFILES = {
     "off": "",
     "stats": "it",
@@ -174,21 +177,23 @@ def compile_benchmark(build, target, compiler, source, flags):
     if not (lib / f"libwasmedge.{suffix}").is_file():
         raise FileNotFoundError(f"Missing shared WasmEdge library under {lib}")
     subprocess.run(
-        [
-            compiler,
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            *flags,
-            "-I",
-            build / "include/api",
-            HERE / source,
-            "-L",
-            lib,
-            "-lwasmedge",
-            "-o",
-            target,
-        ],
+        note(
+            [
+                compiler,
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                *flags,
+                "-I",
+                build / "include/api",
+                HERE / source,
+                "-L",
+                lib,
+                "-lwasmedge",
+                "-o",
+                target,
+            ]
+        ),
         check=True,
     )
     key = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
@@ -211,7 +216,7 @@ def compile_runner(build, target, snapshot=False, workers=None, shared=False):
     )
 
 
-def compile_aot(build, env, wasm, output, flags):
+def compile_aot(build, env, wasm, output, flags, level):
     switches = {
         "i": "--enable-instruction-count",
         "g": "--enable-gas-measuring",
@@ -219,10 +224,13 @@ def compile_aot(build, env, wasm, output, flags):
     }
     command = [
         build / "tools/wasmedge/wasmedgec",
+        "--optimize",
+        level,
         *(opt for k, opt in switches.items() if k in flags),
         wasm,
         output,
     ]
+    note(command, env)
     start = time.monotonic_ns()
     result = subprocess.run(
         command, check=False, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
@@ -250,11 +258,11 @@ def check_counters(seen, name, flags, iterations, count, cost):
             raise ValueError(f"{name} {key} ({flags}): {value}, expected {expected}")
 
 
-def run(build, env, runner, wasm, engine, profile, samples, cases, seen, tight):
+def run(build, env, runner, wasm, engine, profile, samples, cases, seen, tight, level):
     flags = PROFILES[profile]
     if engine == "aot":
         output = runner.with_suffix(f".{profile}.wasm")
-        duration, size = compile_aot(build, env, wasm, output, flags)
+        duration, size = compile_aot(build, env, wasm, output, flags, level)
         yield "compile_ns", "", 0, 1, duration, "", ""
         yield "aot_bytes", "", 0, 1, size, "", ""
         wasm = output
@@ -262,11 +270,12 @@ def run(build, env, runner, wasm, engine, profile, samples, cases, seen, tight):
         runner,
         wasm,
         engine,
+        level,
         flags + ("b" if tight and "g" in flags else ""),
         str(samples),
         *workload_args(cases, engine, flags),
     ]
-    lines = subprocess.check_output(command, env=env, text=True).splitlines()
+    lines = subprocess.check_output(note(command, env), env=env, text=True).splitlines()
     created, setup = map(int, lines[0].split())
     yield "create_ns", "", 0, 1, created, "", ""
     yield "setup_ns", "", 0, 1, setup, "", ""
@@ -404,6 +413,20 @@ def main():
         action="store_true",
         help="Give all workers the same statistics context, including the gas limit.",
     )
+    parser.add_argument(
+        "--optimize",
+        nargs="+",
+        choices=LEVELS,
+        default=["3"],
+        metavar="LEVEL",
+        help="Optimization level for AOT, JIT and LazyJIT code: 0, 1, 2, 3, s or z. Give two levels to set the baseline and the candidate apart. Default: 3.",
+    )
+    for label in ("baseline", "candidate"):
+        parser.add_argument(
+            f"--{label}-revision",
+            metavar="REV",
+            help=f"Source revision of the {label} build. Default: the HEAD of its source directory.",
+        )
     parser.add_argument("--engines", nargs="+", choices=ENGINES, default=ENGINES)
     parser.add_argument(
         "--profiles",
@@ -430,6 +453,8 @@ def main():
         parser.error("--workers must be a positive 32-bit integer")
     if args.shared_budget and not args.workers:
         parser.error("--shared-budget requires --workers")
+    if len(args.optimize) > 2:
+        parser.error("Use one or two optimization levels")
     layout = {}
     if args.workers:
         layout = {
@@ -449,11 +474,19 @@ def main():
     else:
         source = HERE / "workloads.wat"
         cases = reference(args.iterations)
-    subprocess.run(["wat2wasm", source, "-o", wasm], check=True)
+    subprocess.run(note(["wat2wasm", source, "-o", wasm]), check=True)
     builds = {
         "baseline": args.baseline.resolve(),
         "candidate": args.candidate.resolve(),
     }
+    levels = dict(zip(builds, args.optimize * 2))
+    record = start(
+        output,
+        vars(args),
+        builds,
+        {label: getattr(args, f"{label}_revision") for label in builds},
+        ("wat2wasm", os.environ.get("CC", "cc")),
+    )
     preflight = output / "preflight"
     compile_runner(builds["candidate"], preflight, snapshot=True)
     env = {
@@ -462,7 +495,7 @@ def main():
         )
         for label, build in builds.items()
     }
-    print(platform.platform(), builds, cases, flush=True)
+    print(platform.platform(), builds, levels, cases, flush=True)
     pairs = list(dict.fromkeys((e, p) for e in args.engines for p in args.profiles))
     rng = random.Random(42)
 
@@ -478,6 +511,7 @@ def main():
             cases,
             seen if label == "candidate" else None,
             args.tight_limit,
+            levels[label],
         )
 
     for engine, profile in pairs:
@@ -522,7 +556,10 @@ def main():
             f"Group wall time for {layout['workers']} workers with {layout['contexts']} statistics contexts"
         )
     print("Engine Profile   Workload   Base (us)  New (us)  Ratio  [Q1, Q3]")
-    summarize(rows, output, args.max_ratio, args.tight_limit, layout)
+    try:
+        summarize(rows, output, args.max_ratio, args.tight_limit, layout)
+    finally:
+        finish(output, record)
 
 
 if __name__ == "__main__":

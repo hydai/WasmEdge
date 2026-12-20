@@ -43,3 +43,26 @@ static enum WasmEdge_RunMode runMode(const char *Name) {
   }
   exit(EXIT_FAILURE);
 }
+
+static enum WasmEdge_CompilerOptimizationLevel
+optimizationLevel(const char *Name) {
+  if (strlen(Name) == 1) {
+    switch (Name[0]) {
+    case '0':
+      return WasmEdge_CompilerOptimizationLevel_O0;
+    case '1':
+      return WasmEdge_CompilerOptimizationLevel_O1;
+    case '2':
+      return WasmEdge_CompilerOptimizationLevel_O2;
+    case '3':
+      return WasmEdge_CompilerOptimizationLevel_O3;
+    case 's':
+      return WasmEdge_CompilerOptimizationLevel_Os;
+    case 'z':
+      return WasmEdge_CompilerOptimizationLevel_Oz;
+    default:
+      break;
+    }
+  }
+  exit(EXIT_FAILURE);
+}

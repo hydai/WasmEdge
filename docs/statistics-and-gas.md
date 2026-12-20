@@ -597,6 +597,15 @@ prints the gas total at the info level. To isolate individual channels or
 use custom weights, run a separate comparison with
 `--profiles count time weighted --output build/statistics-extra`.
 
+The script compiles AOT, JIT and LazyJIT code at optimization level 3 in
+both builds. Use `--optimize` to select another level, or give two levels
+to set the baseline and the candidate apart. Outside the script the
+defaults differ: `wasmedgec` uses level 2, the runtime CLI uses level 1
+for JIT and LazyJIT, and the C API uses level 3. LazyJIT always generates
+machine code at the lowest LLVM code generation level. Unless a section
+names another level, the comparisons up to "Scaled descending scans
+without gas" used level 2 for AOT files and level 3 for JIT and LazyJIT.
+
 [One module](../utils/statistics/workloads.wat) exports six workloads. The
 Python reference calculates each expected return value independently.
 
@@ -690,6 +699,24 @@ round, then report the median ratio and its interquartile range. A ratio
 above 1 means more time or bytes. The ratio of the two overall medians can
 differ from the median of the paired ratios.
 
+Each run also writes `environment.json` to the output directory. Keep it
+with the CSV files. It records:
+
+- The command line, every option value and the script hashes.
+- The host: CPU, core types, memory, operating system, power source, and
+  the load average at the start and at the end.
+- The versions of the C compiler and `wat2wasm`.
+- For each build: the CMake settings, the compiler, the hashes of the
+  library and of the LLVM library it loads, and the source revision.
+- Each child command once, with the variables the script changed.
+- The hash of each output file, including the AOT artifacts.
+
+The source revision is the HEAD of the build's source directory.
+Uncommitted changes go to `baseline.diff` or `candidate.diff`. The script
+stops if a tracked source is newer than the library. Pass
+`--baseline-revision` or `--candidate-revision` for a build that no
+longer has its source directory.
+
 Two additional rows combine phases within each process before pairing
 the builds. `setup_plus_first_ns` adds the first invocation of the first
 workload to the time from load through instantiation.
@@ -765,7 +792,8 @@ completion time for each worker. Worker zero runs the short loop.
 The group finishes when the last worker finishes. Completion times
 include scheduling after release. Each worker issues its next call as
 soon as the last one finishes. These measurements exclude queueing before
-invocation and give no upper bound on request latency.
+invocation and give no upper bound on request latency. The latency script
+takes one `--optimize` level and writes the same `environment.json`.
 
 #### Local workload results before optimization
 

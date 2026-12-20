@@ -36,13 +36,13 @@ struct Worker {
 } // namespace
 
 int main(int Argc, char **Argv) {
-  if (Argc != 5 || std::strcmp(WasmEdge_VersionGet(), WASMEDGE_VERSION) != 0) {
+  if (Argc != 6 || std::strcmp(WasmEdge_VersionGet(), WASMEDGE_VERSION) != 0) {
     std::fprintf(stderr,
                  "Check latency runner arguments and library version\n");
     return EXIT_FAILURE;
   }
-  const int ShortIterations = std::atoi(Argv[3]);
-  const int LongIterations = std::atoi(Argv[4]);
+  const int ShortIterations = std::atoi(Argv[4]);
+  const int LongIterations = std::atoi(Argv[5]);
   if (ShortIterations < 1 || ShortIterations > LongIterations) {
     return EXIT_FAILURE;
   }
@@ -50,13 +50,15 @@ int main(int Argc, char **Argv) {
   WasmEdge_LogSetLevel(WasmEdge_LogLevel_Warn);
   auto *Config = WasmEdge_ConfigureCreate();
   WasmEdge_ConfigureSetRunMode(Config, runMode(Argv[1]));
+  WasmEdge_ConfigureCompilerSetOptimizationLevel(Config,
+                                                 optimizationLevel(Argv[2]));
   WasmEdge_ConfigureStatisticsSetCostMeasuring(Config, true);
   auto *Stats = WasmEdge_StatisticsCreate();
   const auto Name = WasmEdge_StringWrap("repeat", 6);
   std::array<Worker, 4> Workers{};
   for (auto &W : Workers) {
     W.VM = WasmEdge_VMCreate(Config, nullptr);
-    check(WasmEdge_VMLoadWasmFromFile(W.VM, Argv[2]));
+    check(WasmEdge_VMLoadWasmFromFile(W.VM, Argv[3]));
     check(WasmEdge_VMValidate(W.VM));
     check(WasmEdge_VMInstantiate(W.VM));
     auto Arg = WasmEdge_ValueGenI32(32);

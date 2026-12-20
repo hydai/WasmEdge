@@ -312,8 +312,8 @@ static void measure(Worker *Workers, char **Args, unsigned Samples,
 }
 
 int main(int Argc, char **Argv) {
-  if (Argc < 9 || (Argc - 5) % 4 != 0) {
-    fprintf(stderr, "usage: runner module engine flags samples "
+  if (Argc < 10 || (Argc - 6) % 4 != 0) {
+    fprintf(stderr, "usage: runner module engine level flags samples "
                     "[name iterations expected repeats]...\n");
     return EXIT_FAILURE;
   }
@@ -322,22 +322,27 @@ int main(int Argc, char **Argv) {
             WasmEdge_VersionGet(), WASMEDGE_VERSION);
     return EXIT_FAILURE;
   }
-  const char *Flags = Argv[3];
-  unsigned Samples = (unsigned)atoi(Argv[4]);
+  const enum WasmEdge_CompilerOptimizationLevel Level =
+      optimizationLevel(Argv[3]);
+  const char *Flags = Argv[4];
+  unsigned Samples = (unsigned)atoi(Argv[5]);
   bool Gas = strchr(Flags, 'g') != NULL;
   WasmEdge_LogSetCallback(rejectWarning);
   WasmEdge_LogSetLevel(WasmEdge_LogLevel_Warn);
   WasmEdge_ConfigureContext *Config = WasmEdge_ConfigureCreate();
   WasmEdge_ConfigureSetRunMode(Config, runMode(Argv[2]));
+  WasmEdge_ConfigureCompilerSetOptimizationLevel(Config, Level);
   bool Count = strchr(Flags, 'i') != NULL;
   bool Time = strchr(Flags, 't') != NULL;
   WasmEdge_ConfigureStatisticsSetInstructionCounting(Config, Count);
   WasmEdge_ConfigureStatisticsSetCostMeasuring(Config, Gas);
   WasmEdge_ConfigureStatisticsSetTimeMeasuring(Config, Time);
-  if (WasmEdge_ConfigureStatisticsIsInstructionCounting(Config) != Count ||
+  if (WasmEdge_ConfigureCompilerGetOptimizationLevel(Config) != Level ||
+      WasmEdge_ConfigureStatisticsIsInstructionCounting(Config) != Count ||
       WasmEdge_ConfigureStatisticsIsCostMeasuring(Config) != Gas ||
       WasmEdge_ConfigureStatisticsIsTimeMeasuring(Config) != Time) {
-    fprintf(stderr, "Unexpected configuration for flags '%s'\n", Flags);
+    fprintf(stderr, "Unexpected configuration for level %s and flags '%s'\n",
+            Argv[3], Flags);
     return EXIT_FAILURE;
   }
 #ifdef BENCH_WORKERS
@@ -384,7 +389,7 @@ int main(int Argc, char **Argv) {
 #endif
   }
   WasmEdge_ConfigureDelete(Config);
-  for (int I = 5; I < Argc; I += 4) {
+  for (int I = 6; I < Argc; I += 4) {
     measure(Workers, Argv + I, Samples, Flags);
   }
   for (unsigned I = Size; I > 0; --I) {
