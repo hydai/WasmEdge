@@ -189,6 +189,12 @@ in 128 bits. After a successful limit check the writer publishes the
 table storage stable throughout execution. The next invocation reads
 the table again.
 
+A budget without a table of its own charges one for each instruction.
+For such a budget the runtime sets one word after the execution context
+at the start of an invocation. In eager JIT and AOT the sum helper
+takes that word as a flag and returns the number of weights. Inline
+loads still read the shared table of ones.
+
 In eager JIT and AOT, a loop with a deferred tail and a distance of
 33 to 64 instructions from `loop` to its matching `end` can also
 compute body costs before the loop. Nested blocks inherit that point.
@@ -274,7 +280,9 @@ runtime instead, through the address of that function in the current
 process. LazyJIT code does not leave the process, so the address stays
 valid. The function writes the 128-bit sum to one stack slot of the
 caller, which reads it with one load. Eager JIT and AOT cannot embed
-an address and keep the private `sum_gas`.
+an address and keep the private `sum_gas`. The native function reads
+the table for each budget. A check for unit costs gave no measurable
+gain in LazyJIT.
 
 When instruction counting is enabled, explicit memory32 bounds checks
 route faults through the compiled trap handler. A guard-page fault alone
@@ -475,12 +483,18 @@ option. The three new functions leave existing C signatures intact.
 
 ### AOT compatibility
 
-Both compiled contexts retain their field order and size. The gas pointer
-now addresses two adjacent 64-bit words. Version 4 code uses only the
-first. New code with gas checks reads both, even when a particular caller
-disables gas. The runtime supplies a thread-local counter and zero weights
-for that case. The compiler uses binary version 5 for code with gas checks
-and continues to emit version 4 for other code.
+Both compiled contexts retain their field order. The execution context
+has one more word after its last field since `f45c8f962`. That word is
+not zero while each weight is one. Version 5 code of eager JIT and AOT
+from that revision reads it when it adds weights with the helper. A
+runtime from an earlier revision of this branch has no such word, and
+the binary version does not tell the two apart. No release has
+version 5. The gas pointer addresses two adjacent 64-bit words.
+Version 4 code uses only the first. New code with gas checks reads
+both, even when a particular caller disables gas. The runtime supplies
+a thread-local counter and zero weights for that case. The compiler
+uses binary version 5 for code with gas checks and continues to emit
+version 4 for other code.
 
 | Artifact | Runtime through `f6f7e1f34` | Runtime at `67fdb29a0` |
 | --- | --- | --- |
@@ -3898,11 +3912,250 @@ drops the carry fails `LoopTailMetering`. A build that skips the last
 weight fails four LLVM regression tests. The LLVM, AOT, API, VM,
 executor, driver and common test targets passed on `012345951`.
 
+#### Unit costs, code placement and two upper bounds
+
+This local round added `f45c8f962` and ran two probes that are not part
+of a revision. The settings are those of the previous subsection.
+
+##### Unit costs in the sum helper
+
+The sum of a sequence is its size while each weight is one. Five
+designs ran on the short loops. The table gives median ratios to
+`637b721db` with gas.
+
+| Design | JIT | AOT | JIT, custom weights | JIT setup | AOT bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Constants in the artifact | 0.864 | 0.824 | Not valid | 0.747 | 0.866 |
+| Flag in the context type, read by the helper | 0.788 | 0.889 | 1.030 | 1.055 | 1.083 |
+| Flag in the context type, checked at each call | 0.892 | 0.845 | 1.025 | 1.101 | 1.046 |
+| Flag in the context type, passed to the helper | 0.780 | 0.830 | 1.024 | 1.025 | 1.017 |
+| `f45c8f962`: flag after the context type, passed to the helper | 0.852 | 0.754 | 1.046 | 1.047 | 1.023 |
+
+Two more runs of the last row gave 0.801 and 0.793 on JIT and 0.835 and
+0.845 on AOT, so the table does not rank the four run-time designs.
+Other results decided:
+
+- Constants give the bound for setup time and size. Such an artifact
+  charges the wrong amount after a table is set.
+- Each function loads the context type as one value. With the flag in
+  that type, LazyJIT cases without gas code moved between 0.70 and
+  1.18. With the flag after it they stayed between 0.94 and 1.06.
+- A helper that reads the context gave the largest AOT files. LLVM
+  passes the context to it by value.
+
+Short loop ratios of `f45c8f962` with gas follow. A ratio to
+`637b721db` is the median of three runs, one of them with the two
+builds in swapped roles. A ratio to the original runtime is the
+geometric mean of two runs.
+
+| Case | JIT, to `637b721db` | AOT, to `637b721db` | JIT, to original | LazyJIT, to original | AOT, to original |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `skip-1` | 0.385 | 0.443 | 0.771 | 0.777 | 0.870 |
+| `skip-2` | 0.393 | 0.466 | 0.629 | 0.635 | 0.685 |
+| `skip-16` | 0.975 | 0.920 | 0.455 | 0.266 | 0.442 |
+| `take-1` | 0.478 | 0.542 | 0.757 | 0.783 | 0.797 |
+| `take-2` | 0.681 | 0.662 | 0.772 | 0.643 | 0.734 |
+| `take-16` | 0.961 | 1.074 | 0.689 | 0.463 | 0.658 |
+| `arms-1` | 0.516 | 0.522 | 1.409 | 0.914 | 1.369 |
+| `arms-2` | 0.579 | 0.649 | 1.168 | 0.893 | 1.329 |
+| `arms-16` | 0.925 | 0.954 | 1.238 | 0.763 | 1.216 |
+| `small-arms-1` | 0.728 | 0.712 | 1.528 | 1.058 | 1.099 |
+| `small-arms-2` | 0.801 | 0.842 | 1.399 | 1.104 | 1.077 |
+| `small-arms-16` | 1.013 | 1.007 | 1.697 | 1.074 | 1.602 |
+| `small-take-1` | 0.911 | 1.027 | 0.764 | 0.732 | 0.809 |
+| `small-take-2` | 0.856 | 0.944 | 0.646 | 0.602 | 0.656 |
+| `small-take-16` | 0.744 | 0.753 | 0.472 | 0.376 | 0.469 |
+| `early` | 0.852 | 0.881 | 0.678 | 0.702 | 0.682 |
+| `exit` | 0.714 | 0.739 | 0.670 | 0.772 | 0.645 |
+| `split` | 0.997 | 1.027 | 0.836 | 0.971 | 0.672 |
+| `straight` | 0.995 | 1.008 | 0.708 | 1.127 | 0.684 |
+
+Against `637b721db`:
+
+- The short loop medians with gas were 0.79 to 0.85 on JIT and 0.75 to
+  0.85 on AOT over the three runs. With all channels they were 0.79 to
+  0.81 and 0.75 to 0.78.
+- With unit costs, one short loop case had a lower quartile above 1.10.
+  JIT `small-take-1` with all channels took 1.21 to 1.22 in each run
+  and 1.10 when it ran alone. Five other builds of the change gave 0.84
+  to 0.95 for it, and AOT gave 0.91 to 0.94. The cause is not known.
+- With custom weights the helper takes one more branch. The short loop
+  medians were 1.04 to 1.05 on JIT and 1.04 to 1.07 on AOT. Six cases
+  had a lower quartile above 1.10 in at least one of the three runs.
+  AOT `skip-2` had it in two, at 1.10 to 1.13. The medians were 1.03
+  for the sorts and 0.99 to 1.00 for the other two sets.
+- The six workloads and the sorts had no case above 1.10 in 120 and
+  240. The load loops had three in 320, which the next subsection
+  covers.
+- With gas, JIT setup took 1.014 to 1.068 times as long over the four
+  modules. AOT compile time was 0.997 to 1.080 and AOT size 1.009 to
+  1.023.
+- LazyJIT code is the same in both builds. Its `take` cases and
+  `small-take-16` with gas took 0.75 to 0.86 in each run. A build that
+  only adds the word to the context gave 0.77 to 0.88 for them.
+
+Against the original runtime:
+
+- The short loop medians with gas were 1.160, 0.817 and 1.154 for JIT,
+  LazyJIT and AOT at `012345951`. Two runs of `f45c8f962` gave 0.74 and
+  0.79, 0.75 and 0.80, and 0.73 and 0.74.
+- 35 and 45 of the 285 short loop cases were above 1.10 in the two
+  runs. `012345951` had 64. Custom weights account for 20 and 23. The
+  others are `arms` and `small-arms` cases with gas or with all
+  channels, and LazyJIT `arms-16` in `stats` at 1.26 and 1.36. A batch
+  in an `if` or `else` arm still charges through the out-of-line
+  helper.
+- None of the 120 cases of the six workloads was above 1.10. Two of
+  the 320 load loop cases were. These are the interpreter `zero-branch`
+  with all channels off at 1.177 and LazyJIT `sum-twice` in `stats` at
+  1.122.
+- Nine of the 240 sort cases were above 1.10, all in `stats`.
+
+The LLVM, AOT, API, VM, executor, driver and common test targets passed
+on `f45c8f962`. Seven changed builds ran these tests. Six failed at
+least one test. They return the size plus one, set the flag for each
+budget, read the flag from the first context word, report a state that
+is always or never unit, or swap the helper branches. A build that
+never sets the flag passed, because it changes only the time.
+
+##### Cases that move without a code change
+
+Single cases moved in three ways although their code was the same.
+
+**From one process to the next.** Two copies of `f45c8f962` differed by
+more than 5% in 17 of the 285 short loop cases, 14 of them with gas.
+None had a lower quartile above 1.10. For AOT `small-arms-1` with gas,
+one copy took 29.6 µs for each call and the other 47.8 µs in each
+round. The fast copy was the baseline in one round and the candidate in
+five. In 15 more single runs, 13 took 28 to 31 µs and two took 45 to
+47 µs. Two runs of `f45c8f962` against the original runtime differed by
+more than 10% in 37 of the 285 cases. JIT `small-arms-2` with gas gave
+1.09 and 1.80.
+
+**A loop that charges gas.** With all channels, `zero-plain` took 1.300
+times as long as with `637b721db` on AOT and 1.159 on JIT. `zero-store`
+took 1.428 on JIT and 0.778 on AOT. The AOT loop of `zero-plain` has
+the same 16 instructions in both builds, with other registers and at
+another address. It loads the gas total, adds to it and stores it once
+in each iteration. Over five builds of this round it took 0.59 to
+0.85 ns for each iteration. A copy of the loop outside the runtime gave
+these times:
+
+| Copy | Time for each iteration |
+| --- | --- |
+| As compiled, at 16 addresses 4 bytes apart | 0.47 ns and 0.80 ns in turn |
+| With one more load of the total before the loop | 0.47 to 0.50 ns at each address |
+| With the total in a register | 0.38 to 0.39 ns at seven of eight addresses, 0.44 ns at one |
+
+The two times differ by a factor of 1.7. The inline sum experiment of
+the previous subsection gave 1.75 to 1.82 for this loop.
+
+**The interpreter with all channels off.** Four builds with the new
+word took 1.12 to 1.16 times as long as `637b721db` on `zero-branch`,
+and 1.03 to 1.11 on five other load loops. A build with only the
+runtime part of the change gave 1.095 on `zero-branch`. The interpreter
+source is the same in all of them, and the link puts the interpreter
+496 bytes earlier. The position of the machine stack did not select the
+time. Over 18 environment sizes, one iteration took 17.1 to 18.6 ns in
+`637b721db` and 20.0 to 21.8 ns in the build with the runtime part.
+Padding in the library text did select it. The first pad is before the
+interpreter and the second is in the file with the branch helper:
+
+| Load loop | `f45c8f962` to `637b721db` | 496 bytes, to `f45c8f962` | 496 and 52 bytes, to `f45c8f962` | 496 and 52 bytes, to `637b721db` |
+| --- | ---: | ---: | ---: | ---: |
+| `zero-branch` | 1.137 | 0.921 | 0.940 | 1.017 |
+| `byte-branch` | 1.049 | 0.941 | 1.044 | 1.087 |
+| `sum-branch` | 1.082 | 0.967 | 0.945 | 0.973 |
+| `unaligned-twice` | 1.073 | 0.971 | 0.882 | 0.988 |
+| `zero-twice` | 1.022 | 1.006 | 0.957 | 0.964 |
+
+With both pads, 15 of the 16 load loops were within 4% of `637b721db`.
+One source at three placements differed by up to 12%. These cases do
+not show a cost of the change. A single case needs a second run and a
+control with the same source before it counts as a cost.
+
+##### Upper bound without explicit bounds checks
+
+With instruction counting, compiled code checks the bounds of a
+memory32 access before the access. A fault in a guard page alone would
+lose the pending count. The probe removes these checks and charges each
+batch in full. It is correct only while no access is out of bounds. A
+real change must recover the pending count in the fault handler.
+
+Sorts of ascending elements in `stats` against the original runtime,
+for `f45c8f962` and then for the probe:
+
+| Engine | 64 | 256 | 1,024 | 4,096 |
+| --- | --- | --- | --- | --- |
+| JIT | 1.010, 0.983 | 1.040, 0.993 | 1.124, 0.997 | 1.206, 0.987 |
+| LazyJIT | 1.230, 1.012 | 1.510, 1.090 | 1.769, 1.128 | 1.714, 1.113 |
+| AOT | 1.025, 0.975 | 1.042, 1.015 | 1.112, 1.008 | 1.207, 1.021 |
+
+In `stats`, the probe had no sort case above 1.10 against the original
+runtime, where `f45c8f962` has nine. The other LazyJIT sorts moved from
+1.03 to 1.12 down to 0.99 to 1.07. The medians of the six workloads and
+the load loops against `f45c8f962` were 0.99 to 1.01. JIT setup took
+0.72 to 0.90 times as long, and AOT files were 0.79 to 0.97 times as
+large.
+
+With gas, the probe cannot isolate the checks:
+
+- Gas only: the inner sort loop has no explicit check in `f45c8f962`,
+  and the probe did not change its code. The medians were 0.97 to
+  1.00, and single cases ran from 0.78 to 1.10.
+- All channels: LazyJIT sorts took 0.79 to 0.93 times as long. JIT and
+  AOT took 0.83 to 0.99 on the eight ascending cases and 1.09 to 1.24
+  on the other 24. The sort of the six workloads took 1.33 and 1.36.
+- Load loops: on JIT and AOT the `sum` cases took 0.58 to 0.93, and
+  four `zero` cases with gas took 1.47 to 1.52.
+
+The inner sort loop of the probe is the loop of `f45c8f962` without
+its two checks, 28 instructions in place of 33. On AOT with 1,024
+descending elements, one iteration took 0.24 ns with all channels off,
+1.12 ns with gas, 1.15 ns with all channels and 1.39 ns in the probe.
+Fewer instructions took more time. The loop loads and stores the gas
+total twice in each iteration, so its time follows the two modes above
+and not the instruction count.
+
+##### One budget for four workers
+
+A lease lets each worker take a part of the shared budget and charge
+it without atomic updates. Separate budgets give its upper bound,
+because they need no shared update. The table divides the time of four
+workers on one statistics context by the time with one context for
+each worker. Each cell is the median of the six workloads and their
+range. The runs are those of `012345951` in the previous subsection.
+
+| Profile | Interpreter | JIT | LazyJIT | AOT |
+| --- | ---: | ---: | ---: | ---: |
+| `off` | 1.0 | 1.0 | 1.0 | 1.0 |
+| `stats` | 16.4 (15.0 to 18.8) | 6.2 (1.9 to 23.9) | 4.1 (1.4 to 25.1) | 6.2 (2.1 to 17.2) |
+| Gas | 11.4 (5.9 to 13.5) | 15.5 (3.9 to 42.4) | 9.2 (3.4 to 21.2) | 16.1 (3.3 to 39.9) |
+| All channels | 16.3 (13.8 to 18.2) | 21.4 (13.2 to 40.5) | 11.4 (8.1 to 27.6) | 18.3 (12.7 to 37.1) |
+| Custom weights | 11.9 (6.6 to 14.5) | 15.4 (3.5 to 38.5) | 11.5 (4.0 to 21.3) | 15.1 (3.3 to 39.2) |
+
+The original runtime gives 43.9, 33.0, 9.2 and 33.0 with gas. A lease
+can gain at most these factors. The `stats` row shows that a shared
+instruction counter has a cost of the same order.
+
+The exclusive charge of compiled code fits a lease. It reads the total
+through the gas pointer and the limit from the execution context. The
+runtime can set these to a counter of the worker and to the end of its
+part. A design must first decide three things:
+
+- A charge can fail while other workers hold unused parts. To keep the
+  limit exact, a worker must recall those parts, or the parts must
+  shrink near the limit.
+- A reader of the total during a run sees the parts that workers hold
+  as spent, unless each part returns before a host call and a read.
+- Refunds, direct charges and a mutable reference to the total act on
+  the shared total, so the part must return first.
+
 ### Regression coverage
 
 | Existing test | What to verify |
 | --- | --- |
-| [StatisticsTest](../test/common/StatisticsTest.cpp) | Limit copies, overflow, shared charges, concurrent overflow checks, delay transitions, writer flags, table isolation and clear |
+| [StatisticsTest](../test/common/StatisticsTest.cpp) | Limit copies, overflow, shared charges, concurrent overflow checks, delay transitions, writer flags, table isolation, the unit cost state and clear |
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
@@ -4026,13 +4279,24 @@ counts matched the reference.
   Measure LazyJIT startup for modules with unused exports and different
   entry points. Repeat on native Linux x86-64 before generalizing the
   arm64 results.
-- Choose how eager JIT and AOT charge short loops. Inline sums and
-  inline checks in nested batches help calls that leave a loop early.
-  They cost setup time and artifact size. Find the cause of the
-  `zero-plain` and `split` costs before a decision.
-- Find the remaining LazyJIT costs against the original runtime. These
-  are ascending sorts in `stats` and the sort with four workers on one
-  shared budget.
+- Choose how eager JIT and AOT charge batches in `if` or `else` arms
+  and sums with custom weights. Inline sums and inline checks in nested
+  batches help both. They cost setup time and artifact size. The cause
+  of the `split` cost is not known.
+- Find what selects the two timing modes of a loop that charges gas.
+  One more load of the total before the loop removed the slow mode in
+  a copy of `zero-plain`. A total in a register was faster in each
+  mode. An earlier copy of the total in a function slot did not gain.
+- Decide whether the fault handler recovers the pending instruction
+  count. Compiled code then needs no explicit bounds check with
+  instruction counting. The handler needs a map from the fault address
+  to that count on each platform.
+- Decide the limit, read and refund rules of a leased shared budget.
+  Then measure a prototype against separate budgets.
+- Decide whether an artifact can fix unit costs at compile time. The
+  runtime must then refuse a custom table for that artifact.
+- Find the LazyJIT cost of the sort with four workers on one shared
+  budget against the original runtime.
 - Check which fixed-cost body checks benefit from a precomputed
   threshold on native Linux x86-64. Compare instruction scheduling,
   spill slots, JIT setup and execution on the same input. Keep the
