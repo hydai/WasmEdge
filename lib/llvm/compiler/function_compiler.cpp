@@ -46,6 +46,9 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
         GasRetries = Builder.createAlloca(Context.Int32Ty);
       }
     }
+    if (Context.ChargeGas.Fn && !Context.SumGas.Fn) {
+      GasSum = Builder.createAlloca(Context.Int128Ty);
+    }
     CalleeCtxSlot = Builder.createAlloca(Context.ModCtxPtrTy);
     TmpValues = Builder.createArray(1, LLVM::kValSize);
     TmpValuesSize = 1;
@@ -1379,12 +1382,8 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
     constexpr size_t MinOutlinedSize = 4;
     if ((Code == OpCode::Loop || Entry || BeforeLoop) &&
         Ops.size() >= MinOutlinedSize) {
-      return Builder.createCall(
-          Context.SumGas,
-          {F.Fn.getFirstParam().getNextParam(),
-           Context.gasOpsArgument(
-               Builder, Builder.createAdd(Offset, LLContext.getInt64(Skip))),
-           LLContext.getInt64(Ops.size())});
+      return sumGas(Builder.createAdd(Offset, LLContext.getInt64(Skip)),
+                    LLContext.getInt64(Ops.size()));
     }
     return batchCost(Ops);
   };
@@ -1442,6 +1441,17 @@ LLVM::Value FunctionCompiler::instructionCost(OpCode Code) noexcept {
   return Builder.createZExt(Weight, Context.Int128Ty);
 }
 
+LLVM::Value FunctionCompiler::sumGas(LLVM::Value Offset,
+                                     LLVM::Value Size) noexcept {
+  auto Ops = Context.gasOpsArgument(Builder, Offset);
+  if (GasSum) {
+    return Context.emitNativeGasSum(
+        Builder, Context.getCostTable(Builder, ExecCtx), Ops, Size, GasSum);
+  }
+  return Builder.createCall(Context.SumGas,
+                            {F.Fn.getFirstParam().getNextParam(), Ops, Size});
+}
+
 LLVM::Value FunctionCompiler::batchCost(AST::InstrView Instrs) noexcept {
   if (!Context.ChargeGas.Fn) {
     return {};
@@ -1493,9 +1503,7 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
                          Next, Exit);
     Builder.positionAtEnd(Exit);
     auto Length = IncludeTail(LLContext.getInt64(Batch.PrefixSize), TailSize);
-    auto Sum = Builder.createCall(
-        Context.SumGas, {F.Fn.getFirstParam().getNextParam(),
-                         Context.gasOpsArgument(Builder, Offset), Length});
+    auto Sum = sumGas(Offset, Length);
     emitMetering(Length, Sum, Offset);
     Builder.createBr(Done);
     Builder.positionAtEnd(Next);

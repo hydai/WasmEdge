@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
 #include "compiler/context.h"
+#include "common/endian.h"
 #include "common/int128.h"
 #include "common/statistics.h"
 
@@ -316,10 +317,13 @@ void Compiler::CompileContext::declareGasCharge(GasModule Kind) noexcept {
               VoidTy, Span<const LLVM::Type>(Params).first(Arity)),
           "charge_gas");
   ChargeGas.Fn.addFnAttr(NoInline);
-  Declare(SumGas,
-          LLVM::Type::getFunctionType(Int128Ty, {ExecCtxPtrTy, OpsTy, Int64Ty}),
-          "sum_gas");
-  SumGas.Fn.addFnAttr(NoInline);
+  if (Local) {
+    Declare(
+        SumGas,
+        LLVM::Type::getFunctionType(Int128Ty, {ExecCtxPtrTy, OpsTy, Int64Ty}),
+        "sum_gas");
+    SumGas.Fn.addFnAttr(NoInline);
+  }
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
   if (Local) {
     Declare(GasBackoff,
@@ -345,6 +349,34 @@ Compiler::CompileContext::gasOpsArgument(LLVM::Builder &Builder,
   }
   auto Base = Builder.createLoad(Int16Ty.getPointerTo(), GasOpsBase);
   return Builder.createInBoundsGEP1(Int16Ty, Base, Offset);
+}
+
+LLVM::Value Compiler::CompileContext::emitNativeGasSum(
+    LLVM::Builder &Builder, LLVM::Value Table, LLVM::Value Ops,
+    LLVM::Value Size, LLVM::Value Slot) noexcept {
+  // LazyJIT does not optimize the machine code of its IR helpers, so a native
+  // function adds the weights. Its address is valid only in this process.
+  const auto Sum = +[](const uint64_t *Weights, const uint16_t *Codes,
+                       uint64_t Count, uint64_t *Out) noexcept {
+    uint64_t Low = 0;
+    uint64_t High = 0;
+    for (uint64_t I = 0; I < Count; ++I) {
+      const uint64_t Weight = Weights[Codes[I]];
+      Low += Weight;
+      High += Low < Weight;
+    }
+    Out[Endian::native == Endian::little ? 0 : 1] = Low;
+    Out[Endian::native == Endian::little ? 1 : 0] = High;
+  };
+  auto Ty = LLVM::Type::getFunctionType(
+      VoidTy, {Table.getType(), Ops.getType(), Int64Ty, Slot.getType()});
+  auto Address = LLContext.getInt64(reinterpret_cast<uintptr_t>(Sum));
+  auto Callee = Builder.createIntToPtr(Address, Ty.getPointerTo());
+  Builder.createCall(LLVM::FunctionCallee{Ty, Callee},
+                     {Table, Ops, Size, Slot});
+  // Read both halves with one load. Two 64-bit loads joined by a shift make
+  // the unoptimized code generation of each function slower.
+  return Builder.createLoad(Int128Ty, Slot);
 }
 
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
@@ -414,7 +446,7 @@ void Compiler::CompileContext::compileGasCharge(
         Builder.createZExt(Code, Int64Ty));
     return Builder.createZExt(Builder.createLoad(Int64Ty, Ptr), Int128Ty);
   };
-  {
+  if (SumGas.Fn) {
     auto Fn = SumGas.Fn;
     auto Ctx = Fn.getFirstParam();
     auto Offset = Ctx.getNextParam();

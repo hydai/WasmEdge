@@ -126,6 +126,9 @@ struct Compiler::CompileContext {
   LLVM::Value emitGasOps() noexcept;
   LLVM::Value gasOpsArgument(LLVM::Builder &Builder,
                              LLVM::Value Offset) noexcept;
+  LLVM::Value emitNativeGasSum(LLVM::Builder &Builder, LLVM::Value Table,
+                               LLVM::Value Ops, LLVM::Value Size,
+                               LLVM::Value Slot) noexcept;
   LLVM::Value loadGasWriters(LLVM::Builder &Builder,
                              LLVM::Value Total) noexcept;
   enum class GasInlining { None, Exclusive, ExclusiveFixedCost, Both };

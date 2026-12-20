@@ -94,6 +94,7 @@ private:
   void emitMetering(LLVM::Value Size, LLVM::Value Cost, LLVM::Value Offset,
                     GasInlining Inline = GasInlining::None) noexcept;
   LLVM::Value batchCost(AST::InstrView Instrs) noexcept;
+  LLVM::Value sumGas(LLVM::Value Offset, LLVM::Value Size) noexcept;
   void accountInstructions(const GasBatch &Batch,
                            LLVM::Value UsePrefix = {}) noexcept;
   Expect<void> compileMemoryOp(const AST::Instruction &Instr,
@@ -286,6 +287,7 @@ private:
   std::vector<LLVM::Value> Stack;
   LLVM::Value LocalInstrCount = nullptr;
   LLVM::Value GasRetries = nullptr;
+  LLVM::Value GasSum = nullptr;
   // Entry-block slot reused by every call that resolves its callee at runtime.
   // Only entry-block allocas become static frame slots; one inside a loop body
   // grows the native stack on every iteration.
