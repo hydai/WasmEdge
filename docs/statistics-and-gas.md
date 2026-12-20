@@ -274,20 +274,37 @@ instruction counting are enabled. LazyJIT also reuses it for gas-only
 loads that need an intermediate budget check. Each access still checks
 its own address. Entering the loop again reads the current size.
 
-Without gas the compiler can also select a second loop for a descending scan.
-The loop must test its index for zero before any access. Its only back
-edge subtracts a fixed power of two. No other instruction may change the
-index. Each address must use the index directly or subtract at most one
-step from it. Stores must have a simple local or constant value.
+Without gas the compiler can also select a second loop for a descending
+scan. The loop has no parameters or results. It either tests for zero
+before any access and branches back unconditionally, or updates the
+index with `local.tee` and branches back on a nonzero result. The only
+back edge subtracts a fixed power of two. No other instruction may
+change the index. An earlier `br_if` may exit the loop.
 
-The entry check requires an initial index divisible by the step. Every
-nonzero index is then at least one step, so subtraction cannot wrap. The
-compiler adds the largest static offset and seven to the initial index
-in 64 bits. If that last byte fits, all scalar accesses fit. This version
-counts through each branch and skips individual bounds checks. Otherwise
-the original checks preserve earlier writes and count the exact faulting
-instruction. A conservative rejection near the last byte is safe. No
-budget check moves across a memory access in this optimization.
+For an indexed address the compiler recognizes `(index - delta) * scale`
+with optional subtraction and multiplication. The unsigned constants
+satisfy `delta <= step`. A fixed address may occur alongside an indexed
+one. Store values must be constants or direct local reads.
+
+The initial index must be divisible by the step. A bottom-tested loop
+also requires a nonzero start. Each executed access then sees an index
+of at least one step, so the subtraction cannot wrap. The compiler
+computes two upper bounds in 64 bits.
+
+- For indexed accesses, multiply the starting index by the largest
+  scale, then add the largest indexed static offset and seven.
+- For fixed accesses, take the largest sum of address and static
+  offset, then add seven.
+
+Even the largest 32-bit product plus a 32-bit offset and seven fits
+in 64 bits. These bounds cover the last byte of every scalar access.
+A wrapped 32-bit product can only lower the unsigned address. If both
+bounds fit in the current page count, the loop counts through each
+branch and skips individual bounds checks. The two copies share the
+exit so that fallthrough counts the loop end once. Otherwise the
+original checks preserve earlier writes, 32-bit arithmetic and the
+exact faulting instruction. Near the end of memory the conservative
+bounds may reject a valid range. No gas check moves across an access.
 
 ### Single-writer gas accounting
 
@@ -3586,6 +3603,115 @@ selection passed 480 cases. The other checks covered 59,064 weighted
 budgets, 93,312 nested loop budgets, 91,008 boundary checks, 3,168 AOT
 compatibility cases, 1,000 mixed executions and 400 callbacks.
 
+#### Scaled descending scans without gas
+
+The next local round extends the proof of a bounded descending scan to an
+optional address subtraction and 32-bit multiplication, a fixed-address
+access, and a loop whose back edge uses `local.tee` and `br_if`. The
+single entry check computes upper bounds for indexed and fixed addresses
+separately. It accepts only a power-of-two stride, an aligned start and a
+nonzero start for a bottom-tested loop. Earlier conditional exits retain
+their branch counts. Both copies of the loop now share one exit for
+fallthrough. If the proof fails, individual accesses keep their bounds
+checks and the order of prior writes.
+
+In the 16-function module, each of four `sum-*` loops runs 8,192 times.
+The ratios below compare warm calls against the previous local revision
+`76df78e59` in the `stats` configuration. Each result pairs 12 rounds
+with seven samples per round. Values below one indicate less elapsed time.
+
+| Engine | Sum | Sum and store | Early branch | Second read | Other 12 functions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 0.992 | 1.010 | 1.000 | 1.003 | 1.008 |
+| JIT | 0.388 | 0.620 | 0.644 | 0.943 | 1.005 |
+| LazyJIT | 0.215 | 0.671 | 0.956 | 0.756 | 0.990 |
+| AOT | 0.384 | 0.590 | 0.632 | 0.944 | 1.003 |
+
+The `off`, `gas`, `all`, and weighted configurations remained close
+to a ratio of one on these loops. Within `stats`, a 24-order comparison
+also separated instruction counting from time measurement. The
+`sum-plain` count stayed at 122,885 on both recent revisions. The
+pre-refactor compiler counted 114,694 because it omitted 8,191 taken
+loop branches. Its gas accounting also used older rules, so warm
+comparisons for this change use the immediately preceding revision.
+
+A focused four-loop experiment varied whether the index represented
+bytes or elements and whether the exit test was at the top or bottom.
+For top-tested byte indices, the existing proof was already active.
+The following ratios compare this revision with the previous revision
+under instruction counting only. Each group has 18 paired rounds.
+
+| Engine | Top bytes | Top scaled | Bottom bytes | Bottom scaled |
+| --- | ---: | ---: | ---: | ---: |
+| JIT | 0.972 | 0.384 | 0.608 | 0.379 |
+| LazyJIT | 0.998 | 0.287 | 0.675 | 0.216 |
+| AOT | 0.960 | 0.388 | 0.610 | 0.378 |
+
+A separate 18-round comparison measured elapsed time from loading a
+fresh 16-function module through repeated calls with `stats` enabled.
+The JIT paid more at initialization. Its ratio for `sum-plain` was
+1.141 before calls, 1.033 after 512 calls, and 0.955 after 1,024
+calls. Calling all four `sum-*` functions per repetition crossed
+below one between 256 and 512 repetitions. LazyJIT includes first
+materialization in its first call. Its single-function ratio was
+1.223 after one call and 0.933 after 64 calls. AOT excludes its
+separate compilation step and was 0.993 after one single-function
+call. These crossovers depend on the module, target, hardware and
+call pattern.
+
+The full 16-function matrix showed a JIT `stats` setup ratio of
+1.177, a LazyJIT `sum-plain` first-call ratio of 1.369, an AOT
+compilation ratio of 1.073, and a universal AOT size ratio of 1.051.
+The extra work can outweigh the warm-call gain in short-lived or
+rarely executed modules. An additional 12-round code generation
+comparison at O0 and O3 is in the local evidence archive. At O3
+with `stats`, the latest AOT compile ratio was 1.117 and the artifact
+size ratio was 1.049. Uninstrumented O3 artifacts had equal sizes.
+The O0 `off` artifacts changed because of the independent
+LLVM 23 arm64 fix below.
+
+During the independent input sweep, LLVM 23.1.7 on arm64 exposed an
+existing O0 AOT error. A 32-bit product that wraps to zero was checked
+against byte zero while the generated memory instruction accessed byte
+2^32. This could fault before the pending instruction count was
+recorded. Revision `d1ed1850c` initially disabled GlobalISel for an
+arm64 LLVM 23 target machine at the lowest code generation level.
+Revision `6182c0034` restored the normal selector and explicitly
+retains the low 32 bits when a memory32 address is formed by a direct
+multiply or left shift. The regression now exercises both operations
+with instruction counting disabled and enabled. A wrapped store and
+load at byte zero succeeds, with ten counted instructions when
+counting is enabled. A real out-of-bounds store stops after five.
+
+A focused 18-round O0 comparison found one remaining cost from the
+corrected multiply address. With all statistics off, `sum-twice` took
+1.499 times as long as the previous revision in the full 16-function
+module, and 1.460 times as long in an isolated module. The
+`unaligned-branch` result returned to 1.017 in the full module
+after narrowing the workaround. With `stats` enabled,
+`unaligned-twice` took 1.139 times as long in the full module but
+0.998 times as long in an isolated module. The latter difference is
+sensitive to function placement. O0 is not the release performance
+setting used by the main comparison. Eight O3 universal AOT artifacts
+across the full read and six-workload modules matched the earlier
+revision byte for byte. Five JIT IR dumps also matched. The O0
+`sum-twice` cost is still a regression for that build setting and
+remains visible in the local report.
+
+The corrected build passed an independent sweep of 138 functions
+and 1,748 inputs across six optimization levels, universal and
+native AOT outputs, and interruptible O3. In 24,472 compiled
+combinations the four engines agreed on the exit code, exact
+instruction count and zero gas. The resulting 64 KiB memory page
+also matched byte for byte. The sweep covered scalar loads and
+stores of 1, 2, 4 and 8 bytes, signed and unsigned extensions,
+fixed addresses, static offsets, misaligned starts, wraparound,
+and both loop exit shapes. This is local macOS arm64 evidence.
+The existing portability check compiled five affected LLVM and
+executor files with the architecture-specific statistics path
+disabled. Runtime and performance verification on other CPUs
+remains open.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -3597,7 +3723,8 @@ compatibility cases, 1,000 mixed executions and 400 callbacks.
 | [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, header and body exits with results, leaf calls, write boundaries, concurrent single-batch loops, two charged loops in one function, skipped and repeated nested writes, shared limits, mixed and repeated equal-length calls, partial charges with a nonzero initial total and batches above UINT64_MAX across all four engines |
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LazyJITTest.GasAcrossBatches](../test/llvm/LazyJITTest.cpp) | Distinct weighted prefixes, changed weights on cached code and failed charges with counting on and off at O0 and O3 |
-| [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines, plus gas exhaustion before a fault and reuse after growth on LazyJIT |
+| [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Top- and bottom-tested descending scans, scaled indices, fixed stores, early exits, wrapped indices, wide stores, offsets, growth, earlier writes and exact fault counts across all four engines, plus gas exhaustion before a fault and reuse after growth on LazyJIT |
+| [LLVMRegressionTest.CountedScaledAddress](../test/llvm/LLVMRegressionTest.cpp) | Wrapped memory32 address in unoptimized arm64 AOT, complete instruction count and a genuine out-of-bounds store |
 | [LLVMRegressionTest.LoadPrefixMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry and back-edge faults on either load, conditional exits, direct back edges, skipped high-cost suffixes, write visibility and limits through UINT64_MAX with counting on or off |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
 | [LLVMRegressionTest.MeteringRunsWithStatisticsOff](../test/llvm/LLVMRegressionTest.cpp) | One metered native artifact under all eight run-time combinations |
@@ -3717,10 +3844,6 @@ counts matched the reference.
   threshold on native Linux x86-64. Compare instruction scheduling,
   spill slots, JIT setup and execution on the same input. Keep the
   three 64-bit boundary cases and recheck shared budgets separately.
-- Investigate instruction counting without gas in descending scans that
-  compute a byte address from an element index and test it at the bottom
-  of the loop. Check zero input, wraparound, early exits, partial counts
-  and the first out-of-bounds access before timing the fast path.
 - Recheck constant-address reads and stores on more arm64 hosts.
   Vary module order and function placement. Keep the 128-bit sum
   and exact partial debit when comparing code generation strategies.
