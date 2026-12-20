@@ -181,7 +181,7 @@ at the second load charges the entire header and skips the tail.
   loop. The loop's closing `end` remains a separate target.
 
 The compiler computes the header and tail weights before entering the
-loop. A private helper sums sequences of four or more weights there to
+loop. A helper sums sequences of four or more weights there to
 reduce generated code size. Short sums use inline loads. The debit runs
 inside the loop. The sum of up to 32 weights and the previous total fits
 in 128 bits. After a successful limit check the writer publishes the
@@ -198,6 +198,15 @@ This applies with or without instruction counting. The compiler
 also uses the sum helper for groups of four or more weights in these
 precomputed costs and in a function-level batch just before a loop.
 Computing a sum for a skipped path does not debit the budget.
+
+LazyJIT uses that point only for the header and tail sums of an inner
+loop. Without it these sums run again on each entry of that loop. The
+point stays valid while every instruction falls through. These are
+blocks, loops, their ends, memory accesses and instructions with a
+deferrable charge. Any other instruction, such as a branch, a call or a
+division, removes the point from all enclosing loops. A loop that the
+code can skip then keeps its sums at its own entry. Other LazyJIT
+batches keep inline sums.
 
 With gas and instruction counting enabled, eager JIT and AOT specialize
 conditional exits from loops with a deferred tail. With gas alone
@@ -250,14 +259,22 @@ emitted a table of absolute pointers to separate opcode arrays. A partial
 debit after a large `br_table` then faulted when the universal artifact
 was loaded elsewhere.
 
-LazyJIT defines `charge_gas` and `sum_gas` once in the infrastructure
-module when gas is enabled and there are local functions. Each batch
-declares the helpers and keeps a separate array. The compiler fills in a
-private constant pointing at that array once all bodies in the batch
-have contributed their opcodes. Each call passes a pointer to the
-selected range. A later batch can use offset zero for a different
-sequence without affecting a previously compiled function. The helpers
-read weights and the budget from the invoking execution context.
+LazyJIT defines `charge_gas` once in the infrastructure module when gas
+is enabled and there are local functions. Each batch declares the helper
+and keeps a separate array. The compiler fills in a private constant
+pointing at that array once all bodies in the batch have contributed
+their opcodes. Each call passes a pointer to the selected range. A later
+batch can use offset zero for a different sequence without affecting a
+previously compiled function. The helper reads weights and the budget
+from the invoking execution context.
+
+LazyJIT does not optimize the infrastructure module, so an IR helper
+there adds weights slowly. Its batches call a native function of the
+runtime instead, through the address of that function in the current
+process. LazyJIT code does not leave the process, so the address stays
+valid. The function writes the 128-bit sum to one stack slot of the
+caller, which reads it with one load. Eager JIT and AOT cannot embed
+an address and keep the private `sum_gas`.
 
 When instruction counting is enabled, explicit memory32 bounds checks
 route faults through the compiled trap handler. A guard-page fault alone
@@ -3766,6 +3783,121 @@ executor files with the architecture-specific statistics path
 disabled. Runtime and performance verification on other CPUs
 remains open.
 
+#### Level 3 reference, LazyJIT weight sums and short loops
+
+This local round fixed the comparison settings, tried four changes in
+order and added the short loop module. Each comparison below uses
+optimization level 3, `--tight-limit` and the original runtime
+`eaa304d3f` as the reference, unless it names another revision. The
+host is one macOS arm64 machine with LLVM 23.1.7 and a Release build
+without LTO. The `environment.json` in each output directory records
+the other settings.
+
+| Step | Change | Result |
+| --- | --- | --- |
+| 1 | Read the memory size once for a loop nest and load the memory base before the bounds check | Not kept. Ascending sorts of 4,096 elements in `stats` stayed at 1.192 on JIT and 1.195 on AOT. LazyJIT moved from 1.758 to 1.663 |
+| 2 | Keep a copy of the gas total in a function slot | Not kept. With a checked copy, the load loops with gas took 1.10 to 1.11 times as long on JIT and AOT. An unchecked copy is not safe and gained 1% to 3% in the median |
+| 3 | `7619bd17d` lets LazyJIT share the sums of an inner loop | LazyJIT ascending sorts with gas took 0.364 to 0.591 times as long as with `05e27a159` |
+| 4 | `012345951` adds the weights with a native function in LazyJIT | LazyJIT short loops with gas took 0.452 to 0.874 times as long as with `7619bd17d`. `split` and `straight` stayed near 0.98 |
+
+The next table gives median warm-call ratios of `012345951` to the
+original runtime. The six workloads and the load loops ran 12 rounds of
+seven samples. On the compiled engines, the sorts ran eight rounds and
+the short loops six rounds of five samples.
+
+| Engine | Six workloads, gas | Six workloads, all | Load loops, gas | Load loops, all | Sorts, gas | Sorts, all | Short loops, gas | Short loops, all |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Interpreter | 0.717 | 0.780 | 0.730 | 0.773 | 0.752 | 0.799 | 0.698 | 0.765 |
+| JIT | 0.685 | 0.806 | 0.411 | 0.392 | 0.734 | 0.727 | 1.160 | 1.191 |
+| LazyJIT | 0.528 | 0.661 | 0.471 | 0.496 | 0.576 | 0.850 | 0.817 | 0.804 |
+| AOT | 0.698 | 0.805 | 0.412 | 0.415 | 0.692 | 0.710 | 1.154 | 1.230 |
+
+No lower quartile exceeded 1.10 in the 96 cases of the six workloads,
+the 72 extra settings, the 96 long loop cases or any interpreter case.
+Controls with two copies of the same build flagged none of the 96, 320,
+240 and 285 cases, and one of 120 with a shared budget. These cases
+crossed the threshold:
+
+- Short loops: 60 of the 114 JIT and AOT cases with gas. LazyJIT had
+  four of 95. These were `straight` at 1.184 and `small-arms-16` at
+  1.121 with gas, `small-arms-16` at 1.138 with custom weights, and
+  `arms-16` at 1.297 in `stats`.
+- Sorts: 11 of 240, all in `stats`. LazyJIT took 1.222, 1.442, 1.781
+  and 1.831 times as long for 64 to 4,096 ascending elements, and 1.11
+  to 1.13 in four other cases. JIT took 1.141 and 1.211 for 1,024 and
+  4,096 ascending elements. AOT took 1.218 for 4,096.
+- Load loops: one of 320, LazyJIT `sum-twice` in `stats` at 1.121.
+- Four workers with one shared budget: three of 120. The LazyJIT sort
+  took 1.158 with gas, 1.201 with all channels and 1.164 with custom
+  weights. `05e27a159` had the same three cases.
+- Four workers with separate budgets: the JIT host case in `stats` at
+  1.307. Its ratio in 40 more rounds was 1.244 with a lower quartile of
+  1.032. Two copies of the same build gave 1.142 with a lower quartile
+  of 1.029, so this harness cannot resolve the case.
+
+Short loop ratios with gas against the original runtime:
+
+| Case | JIT | LazyJIT | AOT |
+| --- | ---: | ---: | ---: |
+| `skip-1` | 2.056 | 0.861 | 1.991 |
+| `skip-2` | 1.523 | 0.712 | 1.501 |
+| `skip-16` | 0.439 | 0.278 | 0.483 |
+| `take-1` | 1.593 | 0.934 | 1.547 |
+| `take-2` | 1.160 | 0.773 | 1.154 |
+| `take-16` | 0.692 | 0.637 | 0.651 |
+| `arms-1` | 2.745 | 0.941 | 2.743 |
+| `arms-2` | 2.515 | 0.910 | 2.384 |
+| `arms-16` | 1.316 | 0.782 | 1.319 |
+| `small-arms-1` | 1.468 | 1.051 | 1.388 |
+| `small-arms-2` | 1.294 | 1.107 | 1.327 |
+| `small-arms-16` | 1.603 | 1.121 | 1.611 |
+| `small-take-1` | 0.870 | 0.717 | 0.907 |
+| `small-take-2` | 0.742 | 0.601 | 0.776 |
+| `small-take-16` | 0.644 | 0.482 | 0.643 |
+| `early` | 0.800 | 0.694 | 0.791 |
+| `exit` | 0.971 | 0.817 | 0.967 |
+| `split` | 0.724 | 0.951 | 0.698 |
+| `straight` | 0.723 | 1.184 | 0.750 |
+
+Two causes remain in eager JIT and AOT. The weight sums of a loop are
+helper calls at its entry, so a callee that leaves the loop early pays
+for them in every call. A batch in an `if` or `else` arm also charges
+through the out-of-line helper. Two experiments on `012345951` changed
+these rules. They are not part of the revision. The table gives JIT
+ratios with gas against `012345951`, and the range of each cost with
+gas over the four modules.
+
+| Experiment | `skip-1` | `take-1` | `arms-1` | Cases above 1.10 | JIT setup | AOT compile time | AOT bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Inline sums in every batch | 0.465 | 0.599 | 0.549 | 13 | 1.185 to 1.357 | 1.064 to 1.235 | 1.028 to 1.111 |
+| Also inline checks in nested batches | 0.447 | 0.594 | 0.411 | 26 | 1.209 to 1.412 | 1.054 to 1.322 | 1.070 to 1.145 |
+
+With inline sums, `zero-plain` with all channels took 1.75 to 1.82
+times as long on JIT and AOT. The second experiment added `split` with
+gas at 1.57 to 1.59. Neither cause is known.
+
+The native sum did not add a first-call cost. On the load loop module
+in 16 rounds, the LazyJIT ratios to `7619bd17d` with gas were 0.937 for
+setup, 0.984 with the first call and 1.024 with every first call. Two
+copies of `7619bd17d` gave 0.984, 1.003 and 1.006.
+
+One pair of LazyJIT load loops moved in opposite directions against
+`7619bd17d` with all channels. `zero-twice` took 1.159 times as long and
+`zero-plain` 0.787. The machine code of both loops is the same in the
+two builds apart from stack offsets. Each loop has two timing modes,
+and six builds with the same loop code select them differently.
+Environment size, caller stack position, loop alignment and frame
+shifts of 8 or 16 bytes did not select the mode. The median of the 16
+load loops was 0.995 to 0.998.
+
+The native sum ran on macOS arm64 only. Its half order for big-endian
+hosts did not run. A build that swaps the halves passes all gas tests,
+because a sum that the budget cannot pay falls back to the exact
+charge. The totals stay correct and only the time grows. A build that
+drops the carry fails `LoopTailMetering`. A build that skips the last
+weight fails four LLVM regression tests. The LLVM, AOT, API, VM,
+executor, driver and common test targets passed on `012345951`.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -3894,6 +4026,13 @@ counts matched the reference.
   Measure LazyJIT startup for modules with unused exports and different
   entry points. Repeat on native Linux x86-64 before generalizing the
   arm64 results.
+- Choose how eager JIT and AOT charge short loops. Inline sums and
+  inline checks in nested batches help calls that leave a loop early.
+  They cost setup time and artifact size. Find the cause of the
+  `zero-plain` and `split` costs before a decision.
+- Find the remaining LazyJIT costs against the original runtime. These
+  are ascending sorts in `stats` and the sort with four workers on one
+  shared budget.
 - Check which fixed-cost body checks benefit from a precomputed
   threshold on native Linux x86-64. Compare instruction scheduling,
   spill slots, JIT setup and execution on the same input. Keep the
