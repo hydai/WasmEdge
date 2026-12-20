@@ -129,8 +129,7 @@ struct Compiler::CompileContext {
   LLVM::Value emitNativeGasSum(LLVM::Builder &Builder, LLVM::Value Table,
                                LLVM::Value Ops, LLVM::Value Size,
                                LLVM::Value Slot) noexcept;
-  LLVM::Value loadGasWriters(LLVM::Builder &Builder,
-                             LLVM::Value Total) noexcept;
+  LLVM::Value loadGasState(LLVM::Builder &Builder, LLVM::Value Total) noexcept;
   /// LazyJIT inlines the exclusive check of a nested batch on the one platform
   /// where it was measured.
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)

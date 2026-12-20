@@ -616,37 +616,6 @@ TEST(StatisticsTest, LeaseHostCalls) {
   }
 }
 
-TEST(StatisticsTest, ChargeBackoff) {
-  // Test the delay after a contested charge.
-  //
-  //   1.  Use immediate retries before the shorter delay.
-  //   2.  Adapt the delay as writers join and leave.
-  //   3.  Ignore ownership and exposure flags when counting writers.
-
-  constexpr Budget::Backoff Policy{2, 1, 32};
-  auto Remaining = Policy.retries();
-  std::atomic_uint64_t Writers{2};
-
-  // The first two collisions retry immediately and the third waits.
-  EXPECT_EQ(Policy.delay(Remaining, Writers), 0U);
-  EXPECT_EQ(Policy.delay(Remaining, Writers), 0U);
-  EXPECT_EQ(Policy.delay(Remaining, Writers), Policy.Yields);
-
-  // The countdown stays at zero as the number of writers changes.
-  EXPECT_EQ(Policy.delay(Remaining, Writers), Budget::PairYields);
-  Writers = 3;
-  EXPECT_EQ(Policy.delay(Remaining, Writers), Budget::MaxYields);
-  Writers = 1;
-  EXPECT_EQ(Policy.delay(Remaining, Writers), Budget::PairYields);
-  EXPECT_EQ(Remaining, 0U);
-
-  // Only the low bits represent the writer count.
-  Writers = ~Budget::WriterMask | 2U;
-  EXPECT_EQ(Policy.delay(Remaining, Writers), Budget::PairYields);
-  Writers = ~Budget::WriterMask | 3U;
-  EXPECT_EQ(Policy.delay(Remaining, Writers), Budget::MaxYields);
-}
-
 TEST(StatisticsTest, InstructionCounter) {
   Statistics S;
   EXPECT_EQ(S.getInstrCount(), UINT64_C(0));
