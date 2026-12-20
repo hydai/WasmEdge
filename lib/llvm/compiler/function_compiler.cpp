@@ -191,6 +191,12 @@ static bool canContinueGasBatch(OpCode Code, bool Interruptible) noexcept {
          canDeferCharge(Code);
 }
 
+static bool fallsThrough(OpCode Code) noexcept {
+  return Code == OpCode::Block || Code == OpCode::Loop || Code == OpCode::End ||
+         (Code >= OpCode::I32__load && Code <= OpCode::I64__store32) ||
+         canDeferCharge(Code);
+}
+
 static AST::InstrView findLoopTail(AST::InstrView Instrs, size_t HeaderSize,
                                    bool LoadThenExit) noexcept {
   const auto End = Instrs.front().getJumpEnd();
@@ -306,8 +312,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
         }
       }
       enterBlock(Loop, EndLoop, {}, std::move(Args), std::move(Type));
-      if (Context.ChargeGas.Fn && !IsLazyJIT &&
-          !ControlStack.back().CostInsertionPoint &&
+      if (Context.ChargeGas.Fn && !ControlStack.back().CostInsertionPoint &&
           Instr.getJumpEnd() > 2 * MaxBatchSize &&
           Instr.getJumpEnd() <= MaxLoopSize) {
         ControlStack.back().CostInsertionPoint = Entry;
@@ -1297,6 +1302,16 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
         ControlStack.back().CostInsertionPoint = {};
       }
     }
+    if (IsLazyJIT && !ControlStack.empty() &&
+        ControlStack.back().CostInsertionPoint &&
+        !std::all_of(Batch.Instrs.begin(), Batch.Instrs.end(),
+                     [](const auto &Instr) {
+                       return fallsThrough(Instr.getOpCode());
+                     })) {
+      for (auto &Frame : ControlStack) {
+        Frame.CostInsertionPoint = {};
+      }
+    }
     size_t I = isBranchTarget(Code) ? 1 : 0;
     if (!Prefix) {
       accountInstructions(Batch);
@@ -1346,7 +1361,7 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
     }
     ++Size;
   }
-  const auto Entry = ControlStack.empty()
+  const auto Entry = ControlStack.empty() || (IsLazyJIT && Code != OpCode::Loop)
                          ? LLVM::Value{}
                          : ControlStack.back().CostInsertionPoint;
   LLVM::BasicBlock Here;
