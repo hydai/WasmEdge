@@ -191,8 +191,8 @@ static bool canContinueGasBatch(OpCode Code, bool Interruptible) noexcept {
          canDeferCharge(Code);
 }
 
-static AST::InstrView findLoopTail(AST::InstrView Instrs,
-                                   size_t HeaderSize) noexcept {
+static AST::InstrView findLoopTail(AST::InstrView Instrs, size_t HeaderSize,
+                                   bool LoadThenExit) noexcept {
   const auto End = Instrs.front().getJumpEnd();
   if (End <= HeaderSize || End >= Instrs.size() ||
       Instrs[End].getOpCode() != OpCode::End) {
@@ -207,7 +207,8 @@ static AST::InstrView findLoopTail(AST::InstrView Instrs,
   for (size_t Start = End - 1;
        Start >= HeaderSize && End - Start <= MaxBatchSize; --Start) {
     const auto Code = Instrs[Start - 1].getOpCode();
-    if ((Code >= OpCode::I32__store && Code <= OpCode::I64__store32) ||
+    if ((Start == HeaderSize && LoadThenExit) ||
+        (Code >= OpCode::I32__store && Code <= OpCode::I64__store32) ||
         Code == OpCode::Call || Code == OpCode::Call_indirect ||
         Code == OpCode::Call_ref || Code == OpCode::Global__set) {
       return Instrs.subspan(Start, End - Start);
@@ -1324,15 +1325,18 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
   const auto Code = Instrs.front().getOpCode();
   size_t Size = 1;
   size_t Prefix = 0;
+  const auto IsBatchLoad = [this](const AST::Instruction &Instr) noexcept {
+    const auto Op = Instr.getOpCode();
+    return Op >= OpCode::I32__load && Op <= OpCode::I64__load32_u &&
+           !Context.MemoryShared[Instr.getTargetIndex()];
+  };
   while (Size < Instrs.size() && Size < MaxBatchSize &&
          !isBranchTarget(Instrs[Size].getOpCode())) {
     const auto &Prev = Instrs[Size - 1];
     const auto Op = Prev.getOpCode();
     if (!canContinueGasBatch(Op, Interruptible)) {
-      const bool Load = Op >= OpCode::I32__load &&
-                        Op <= OpCode::I64__load32_u &&
-                        !Context.MemoryShared[Prev.getTargetIndex()];
-      if (Prefix || isUnreachable() || (Op != OpCode::Br_if && !Load)) {
+      if (Prefix || isUnreachable() ||
+          (Op != OpCode::Br_if && !IsBatchLoad(Prev))) {
         break;
       }
       Prefix = Size;
@@ -1366,8 +1370,12 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
     }
     return batchCost(Ops);
   };
+  bool LoadThenExit = false;
   if (Code == OpCode::Loop && !Interruptible && !isUnreachable()) {
-    Batch.Tail.Instrs = findLoopTail(Instrs, Size);
+    LoadThenExit = Prefix && IsBatchLoad(Group[Prefix - 1]) &&
+                   (Group.back().getOpCode() == OpCode::Br_if ||
+                    IsBatchLoad(Group.back()));
+    Batch.Tail.Instrs = findLoopTail(Instrs, Size, LoadThenExit);
     if (!Batch.Tail.Instrs.empty()) {
       Batch.Tail.Offset = recordGasOps(Batch.Tail.Instrs);
       Batch.Tail.Cost = CostOf(Batch.Tail.Instrs, Batch.Tail.Offset);
@@ -1381,7 +1389,8 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
     const auto &Exit = Group[Prefix - 1];
     if (Exit.getOpCode() != OpCode::Br_if) {
       Batch.SplitExit =
-          !LocalInstrCount && Code == OpCode::Loop &&
+          (!LocalInstrCount || (LoadThenExit && Batch.Tail.Cost)) &&
+          Code == OpCode::Loop &&
           Instrs.front().getJumpEnd() == Size + Batch.Tail.Instrs.size();
     } else if ((Batch.Tail.Cost || InLoop) &&
                (LocalInstrCount || (InLoop && Entry))) {
