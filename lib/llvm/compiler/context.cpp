@@ -191,8 +191,8 @@ LLVM::Value Compiler::CompileContext::emitGasCharge(
   Builder.createCondBr(Builder.createLikely(Fits), Commit, Reject);
   if (Shared) {
     Builder.positionAtEnd(Reject);
-    auto CanShare =
-        Builder.createICmpULT(State, LLContext.getInt64(Budget::Exclusive));
+    auto CanShare = Builder.createICmpULT(
+        loadGasWriters(Builder, Total), LLContext.getInt64(Budget::Exclusive));
     Builder.createCondBr(CanShare, Shared, Fail);
     Builder.positionAtEnd(Shared);
     emitSharedCharge(Builder, Fn, Total, Limit, Cost, Success, Fail, Retries);
