@@ -36,15 +36,15 @@ public:
         BinaryVersion(Cost ? kBinaryVersion : kLegacyBinaryVersion) {}
 
   constexpr uint32_t getBinaryVersion() const noexcept { return BinaryVersion; }
-  constexpr bool supportsExclusiveGas() const noexcept {
-    return BinaryVersion == kBinaryVersion && supports(false, true);
-  }
 
   constexpr uint32_t encode() const noexcept { return Word; }
+  /// Gas needs binary version 5: a version 4 artifact charges the shared total
+  /// itself, without a call to the runtime.
   constexpr bool supports(bool Count, bool Cost) const noexcept {
     const auto Required = flags(Count, Cost);
     return Required == 0 ||
-           ((Word & ~Channels) == Version && (Word & Required) == Required);
+           ((Word & ~Channels) == Version && (Word & Required) == Required &&
+            (!Cost || BinaryVersion == kBinaryVersion));
   }
 
 private:

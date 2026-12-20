@@ -253,9 +253,8 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     try {
       // Get symbol and execute the function.
       Fault FaultHandler;
-      Statistics::ExecutionBudget::Writer Access(
-          Meter.Budget,
-          Meter.Budget && Exec->getMetering().supportsExclusiveGas());
+      Statistics::ExecutionBudget::Writer Access(Meter.Budget,
+                                                 Meter.Budget != nullptr);
       uint32_t Code = PREPARE_FAULT(FaultHandler);
       if (Code != 0) {
         if (Meter.Budget) {

@@ -353,8 +353,9 @@ TEST(LLVMRegressionTest, MeteringCapabilities) {
   //
   //   1.  Use native code only when it covers the requested counters.
   //   2.  Ignore unfamiliar charging rules in a universal artifact.
-  //   3.  Reject incompatible code passed to a separate executor.
-  //   4.  Reject calls into an unmetered instance from a metered one.
+  //   3.  Refuse gas in a version 4 artifact.
+  //   4.  Reject incompatible code passed to a separate executor.
+  //   5.  Reject calls into an unmetered instance from a metered one.
 
   // The global initializer and the read function each cost two.
   for (const auto Format : {CompilerConfigure::OutputFormat::Wasm,
@@ -397,7 +398,6 @@ TEST(LLVMRegressionTest, MeteringCapabilities) {
         if (Func->isCompiledFunction()) {
           const auto Capabilities =
               Func->getSymbol().getExecutable()->getMetering();
-          EXPECT_EQ(Capabilities.supportsExclusiveGas(), bool(Built & 2));
           EXPECT_EQ(Capabilities.getBinaryVersion(),
                     Built & 2 ? AOT::kBinaryVersion
                               : AOT::kLegacyBinaryVersion);
@@ -429,6 +429,56 @@ TEST(LLVMRegressionTest, MeteringCapabilities) {
         const auto *Func = VM.getActiveModule()->findFuncExports("read");
         ASSERT_NE(Func, nullptr);
         EXPECT_TRUE(Func->isWasmFunction());
+      }
+
+      // A version 4 word with both flags keeps instruction counting and loses
+      // gas.
+      if (Format == CompilerConfigure::OutputFormat::Wasm && Built == 3) {
+        const auto Word = AOT::Metering(true, true).encode();
+        const AOT::Metering Legacy(Word, AOT::kLegacyBinaryVersion);
+        EXPECT_TRUE(Legacy.supports(true, false));
+        EXPECT_FALSE(Legacy.supports(false, true));
+        EXPECT_FALSE(Legacy.supports(true, true));
+        EXPECT_TRUE(
+            AOT::Metering(Word, AOT::kBinaryVersion).supports(true, true));
+
+        // Relabel the artifact: the version follows the section name.
+        auto Bytes = Loader::Loader::loadFile(File.get());
+        ASSERT_TRUE(Bytes);
+        static constexpr std::array<Byte, 9> Name{0x08, 'w', 'a', 's', 'm',
+                                                  'e',  'd', 'g', 'e'};
+        const auto Pos = std::search(Bytes->begin(), Bytes->end(), Name.begin(),
+                                     Name.end());
+        ASSERT_LT(Name.size(), static_cast<size_t>(Bytes->end() - Pos));
+        ASSERT_EQ(uint32_t{Pos[Name.size()]}, AOT::kBinaryVersion);
+        Pos[Name.size()] = static_cast<Byte>(AOT::kLegacyBinaryVersion);
+
+        // With gas requested the loader falls back to the interpreter.
+        Build.getRuntimeConfigure().setRunMode(RunMode::AOT);
+        VM::VM VM(Build);
+        ASSERT_TRUE(VM.loadWasm(*Bytes));
+        ASSERT_TRUE(VM.validate());
+        ASSERT_TRUE(VM.instantiate());
+        const auto *Func = VM.getActiveModule()->findFuncExports("read");
+        ASSERT_NE(Func, nullptr);
+        EXPECT_TRUE(Func->isWasmFunction());
+
+        // Without statistics the function is compiled; an executor with gas
+        // refuses it.
+        Configure Unmetered;
+        Unmetered.getRuntimeConfigure().setRunMode(RunMode::AOT);
+        VM::VM Owner(Unmetered);
+        ASSERT_TRUE(Owner.loadWasm(*Bytes));
+        ASSERT_TRUE(Owner.validate());
+        ASSERT_TRUE(Owner.instantiate());
+        const auto *Compiled = Owner.getActiveModule()->findFuncExports("read");
+        ASSERT_NE(Compiled, nullptr);
+        ASSERT_TRUE(Compiled->isCompiledFunction());
+        Statistics::Statistics Stats;
+        Executor::Executor Metered(Build, &Stats);
+        auto Res = Metered.invoke(Compiled, {}, {});
+        ASSERT_FALSE(Res);
+        EXPECT_EQ(Res.error(), ErrCode::Value::InvalidAOTConfigure);
       }
     }
   }
