@@ -303,7 +303,9 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
         }
       }
       enterBlock(Loop, EndLoop, {}, std::move(Args), std::move(Type));
-      if (Context.ChargeGas.Fn && LocalInstrCount && !IsLazyJIT &&
+      if (Context.ChargeGas.Fn && !IsLazyJIT &&
+          !ControlStack.back().CostInsertionPoint &&
+          Instr.getJumpEnd() > 2 * MaxBatchSize &&
           Instr.getJumpEnd() <= MaxLoopSize) {
         ControlStack.back().CostInsertionPoint = Entry;
       }
@@ -1287,6 +1289,8 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
         Batch.Tail.Backedge = Builder.createPHI(LLContext.getInt1Ty());
         Batch.Tail.Backedge.addIncoming(LLContext.getFalse(), Preheader);
         ControlStack.back().Tail = Batch.Tail;
+      } else {
+        ControlStack.back().CostInsertionPoint = {};
       }
     }
     size_t I = isBranchTarget(Code) ? 1 : 0;
@@ -1335,12 +1339,24 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
     }
     ++Size;
   }
+  const auto Entry = ControlStack.empty()
+                         ? LLVM::Value{}
+                         : ControlStack.back().CostInsertionPoint;
+  LLVM::BasicBlock Here;
+  if (Entry) {
+    Here = Builder.getInsertBlock();
+    Builder.positionBefore(Entry);
+  }
+  const bool BeforeLoop = !IsLazyJIT && ControlStack.size() == 1 &&
+                          Size < Instrs.size() &&
+                          Instrs[Size].getOpCode() == OpCode::Loop;
   const auto Group = Instrs.first(Size);
   GasBatch Batch{Group, {}, Prefix};
   const auto CostOf = [&](AST::InstrView Ops, LLVM::Value Offset,
                           size_t Skip = 0) {
     constexpr size_t MinOutlinedSize = 4;
-    if (Code == OpCode::Loop && Ops.size() >= MinOutlinedSize) {
+    if ((Code == OpCode::Loop || Entry || BeforeLoop) &&
+        Ops.size() >= MinOutlinedSize) {
       return Builder.createCall(
           Context.SumGas,
           {F.Fn.getFirstParam().getNextParam(),
@@ -1372,13 +1388,6 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
     }
   }
 
-  const auto Entry =
-      InLoop ? ControlStack.back().CostInsertionPoint : LLVM::Value{};
-  LLVM::BasicBlock Here;
-  if (Entry) {
-    Here = Builder.getInsertBlock();
-    Builder.positionBefore(Entry);
-  }
   const auto Skip = Batch.SplitExit ? 0 : Prefix;
   Batch.Cost = CostOf(Group.subspan(Skip), Batch.Offset, Skip);
   if (Skip) {
@@ -2479,9 +2488,13 @@ void FunctionCompiler::enterBlock(
     stackPush(Value);
   }
   const auto Unreachable = isUnreachable();
+  const auto CostInsertionPoint = ControlStack.empty()
+                                      ? LLVM::Value{}
+                                      : ControlStack.back().CostInsertionPoint;
   ControlStack.emplace_back(Stack.size() - Args.size(), Unreachable, JumpBlock,
                             NextBlock, ElseBlock, std::move(Args),
                             std::move(Type), std::move(ReturnPHI));
+  ControlStack.back().CostInsertionPoint = CostInsertionPoint;
 }
 
 FunctionCompiler::Control FunctionCompiler::leaveBlock() noexcept {
