@@ -139,9 +139,8 @@ Compiler::CompileContext::CompileContext(LLVM::Context C, LLVM::Module &M,
   compileTrap();
 }
 
-LLVM::Value
-Compiler::CompileContext::loadGasWriters(LLVM::Builder &Builder,
-                                         LLVM::Value Total) noexcept {
+LLVM::Value Compiler::CompileContext::loadGasState(LLVM::Builder &Builder,
+                                                   LLVM::Value Total) noexcept {
   auto State = Builder.createLoad(
       Int64Ty, Builder.createConstInBoundsGEP1_64(Int64Ty, Total, 1));
   State.setAlignment(8);
@@ -154,7 +153,7 @@ void Compiler::CompileContext::emitGasCharge(
     LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
     LLVM::BasicBlock Fail, GasInlining Inline) noexcept {
   using Budget = Statistics::ExecutionBudget;
-  auto State = loadGasWriters(Builder, Total);
+  auto State = loadGasState(Builder, Total);
   auto Alone =
       Builder.createICmpEQ(State, LLContext.getInt64(Budget::SoleWriter));
   const bool CheckOwnerFirst = GasMode == GasModule::Infrastructure;

@@ -21,10 +21,6 @@
 #include "common/spdlog.h"
 #include "common/timer.h"
 
-#if WASMEDGE_OS_MACOS && defined(__aarch64__)
-#include <arm_acle.h>
-#endif
-
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -38,24 +34,18 @@ namespace Executor {
 class Executor;
 } // namespace Executor
 
-namespace LLVM {
-class Compiler;
-} // namespace LLVM
-
 namespace Statistics {
 
 class ExecutionBudget {
   friend class Executor::Executor;
-  friend class LLVM::Compiler;
-  static constexpr uint64_t Exposed = UINT64_C(1) << 62;
 
   struct alignas(8) Counter {
     std::atomic_uint64_t Total{0};
-    std::atomic_uint64_t Writers{0};
+    std::atomic_uint64_t State{0};
   };
   static_assert(std::is_standard_layout_v<Counter>);
   static_assert(offsetof(Counter, Total) == 0);
-  static_assert(offsetof(Counter, Writers) == sizeof(uint64_t));
+  static_assert(offsetof(Counter, State) == sizeof(uint64_t));
 
   /// State word of a cell without a part.
   static constexpr uint64_t Empty = 0;
@@ -65,36 +55,10 @@ class ExecutionBudget {
   static constexpr size_t Padding = 128;
 
 public:
+  /// State word of a cell that holds a part. Compiled code compares the state
+  /// word with this value, so the value does not change.
   static constexpr uint64_t Exclusive = UINT64_C(1) << 63;
   static constexpr uint64_t SoleWriter = Exclusive | 1;
-  static constexpr uint64_t WriterMask = ~(Exclusive | Exposed);
-  static constexpr uint32_t PairYields = 6144;
-  static constexpr uint32_t MaxYields = 8192;
-
-  struct Backoff {
-    uint32_t Immediate;
-    uint32_t Delayed;
-    uint32_t Yields;
-
-    constexpr uint32_t retries() const noexcept { return Immediate + Delayed; }
-
-    uint32_t delay(uint32_t &Remaining,
-                   const std::atomic_uint64_t &Writers) const noexcept {
-      if (Remaining) {
-        return --Remaining < Delayed ? Yields : 0;
-      }
-      const auto Count = Writers.load(std::memory_order_relaxed) & WriterMask;
-      return Count <= 2 ? PairYields : MaxYields;
-    }
-  };
-
-#if WASMEDGE_OS_MACOS && defined(__aarch64__)
-  static constexpr Backoff InterpreterBackoff{4, 4, 4096};
-  static constexpr Backoff CompiledBackoff{2, 2, 2048};
-#else
-  static constexpr Backoff InterpreterBackoff{};
-  static constexpr Backoff CompiledBackoff{};
-#endif
 
   explicit ExecutionBudget(uint64_t Limit) noexcept : CostLimit(Limit) {}
 
@@ -130,19 +94,16 @@ public:
   /// not in it.
   uint64_t getTotalCost() const {
     Guard Hold(*this);
-    return Gas.Total.load(std::memory_order_relaxed) - unusedParts();
+    return Gas.load(std::memory_order_relaxed) - unusedParts();
   }
 
   /// The holder of the reference writes the total without the lock, so no
   /// cell takes a part after this call.
   std::atomic_uint64_t &getTotalCostRef() {
-    if (Gas.Writers.fetch_or(Exposed, std::memory_order_acquire) & Exclusive) {
-      waitForHandoff();
-    }
     Guard Hold(*this);
     TotalExposed = true;
     recallAll();
-    return Gas.Total;
+    return Gas;
   }
 
   /// Getter and setter for cost limit. A new limit applies at the next charge
@@ -159,31 +120,26 @@ public:
   }
 
   /// Add cost and return false if the limit is exceeded.
-  bool addCost(uint64_t Cost) {
-    Writer Access(this);
-    return settle(nullptr, Cost, false);
-  }
+  bool addCost(uint64_t Cost) { return settle(nullptr, Cost, false); }
 
   /// Return cost back.
   bool subCost(uint64_t Cost) {
-    Writer Access(this);
     Guard Hold(*this);
     const uint64_t Unused = unusedParts();
-    uint64_t Claimed = Gas.Total.load(std::memory_order_relaxed);
+    uint64_t Claimed = Gas.load(std::memory_order_relaxed);
     do {
       if (unlikely(Claimed - Unused <= Cost)) {
         return false;
       }
-    } while (!Gas.Total.compare_exchange_weak(Claimed, Claimed - Cost,
-                                              std::memory_order_relaxed));
+    } while (!Gas.compare_exchange_weak(Claimed, Claimed - Cost,
+                                        std::memory_order_relaxed));
     return true;
   }
 
   void clear() noexcept {
-    Writer Access(this);
     Guard Hold(*this);
     recallAll();
-    Gas.Total.store(0, std::memory_order_relaxed);
+    Gas.store(0, std::memory_order_relaxed);
     Peak = Threads;
   }
 
@@ -204,7 +160,7 @@ public:
 #endif
     bool charge(uint64_t Cost) noexcept {
       const uint64_t Total = Slot.Count.Total.load(std::memory_order_relaxed);
-      if (likely(Slot.Count.Writers.load(std::memory_order_relaxed) ==
+      if (likely(Slot.Count.State.load(std::memory_order_relaxed) ==
                      SoleWriter &&
                  Cost <= UINT64_MAX - Total)) {
         Slot.Count.Total.store(Total + Cost, std::memory_order_relaxed);
@@ -216,7 +172,7 @@ public:
     /// The budget of an enrolled cell, else null.
     ExecutionBudget *budget() const noexcept { return Owner; }
     bool holdsPart() const noexcept {
-      return Slot.Count.Writers.load(std::memory_order_relaxed) != Empty;
+      return Slot.Count.State.load(std::memory_order_relaxed) != Empty;
     }
     uint64_t unused() const noexcept {
       return holdsPart()
@@ -263,7 +219,7 @@ public:
     Cell.Owner = this;
     Cell.Thread = Self;
     Cell.Slot.Count.Total.store(UINT64_MAX, std::memory_order_relaxed);
-    Cell.Slot.Count.Writers.store(Empty, std::memory_order_relaxed);
+    Cell.Slot.Count.State.store(Empty, std::memory_order_relaxed);
     Cell.Prev = nullptr;
     Cell.Next = Cells;
     if (Cells) {
@@ -370,16 +326,16 @@ private:
   /// that share the budget take small parts, and none below 64 such charges.
   void grant(Lease &Cell, uint64_t Cost) noexcept {
     const uint64_t Limit = CostLimit.load(std::memory_order_relaxed);
-    const uint64_t Claimed = Gas.Total.load(std::memory_order_relaxed);
+    const uint64_t Claimed = Gas.load(std::memory_order_relaxed);
     const uint64_t Remainder = Limit > Claimed ? Limit - Claimed : 0;
     const uint64_t Part =
         Peak <= 1 ? Remainder : Remainder / (2 * uint64_t{Peak});
     if (Part == 0 || (Peak > 1 && Part / 64 < (Cost ? Cost : 1))) {
       return;
     }
-    Gas.Total.fetch_add(Part, std::memory_order_relaxed);
+    Gas.fetch_add(Part, std::memory_order_relaxed);
     Cell.Slot.Count.Total.store(UINT64_MAX - Part, std::memory_order_relaxed);
-    Cell.Slot.Count.Writers.store(SoleWriter, std::memory_order_relaxed);
+    Cell.Slot.Count.State.store(SoleWriter, std::memory_order_relaxed);
     Holders.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -389,9 +345,9 @@ private:
     if (!Cell.holdsPart()) {
       return;
     }
-    Gas.Total.fetch_sub(Cell.unused(), std::memory_order_relaxed);
+    Gas.fetch_sub(Cell.unused(), std::memory_order_relaxed);
     Cell.Slot.Count.Total.store(UINT64_MAX, std::memory_order_relaxed);
-    Cell.Slot.Count.Writers.store(Empty, std::memory_order_relaxed);
+    Cell.Slot.Count.State.store(Empty, std::memory_order_relaxed);
     Holders.fetch_sub(1, std::memory_order_release);
   }
 
@@ -418,9 +374,9 @@ private:
   /// Ask each holder for its part at its next charge. The lock is held.
   void markRecalled() noexcept {
     for (auto *Cell = Cells; Cell; Cell = Cell->Next) {
-      if (Cell->Slot.Count.Writers.load(std::memory_order_relaxed) ==
+      if (Cell->Slot.Count.State.load(std::memory_order_relaxed) ==
           SoleWriter) {
-        Cell->Slot.Count.Writers.store(Recalled, std::memory_order_relaxed);
+        Cell->Slot.Count.State.store(Recalled, std::memory_order_relaxed);
       }
     }
   }
@@ -466,8 +422,8 @@ private:
     }
     // The holder of the mutable reference writes without the lock, so the
     // charge is a compare-and-exchange loop.
-    while (!chargeShared(Gas.Total, CostLimit.load(std::memory_order_relaxed),
-                         Cost)) {
+    while (
+        !chargeShared(Gas, CostLimit.load(std::memory_order_relaxed), Cost)) {
       if (takeBackOwn()) {
         continue;
       }
@@ -488,111 +444,9 @@ private:
     return true;
   }
 
-  void waitForHandoff() const noexcept {
-    while (Gas.Writers.load(std::memory_order_acquire) & Exclusive) {
-      std::this_thread::yield();
-    }
-  }
-
-  bool releaseExclusive() noexcept {
-    if (Gas.Writers.load(std::memory_order_relaxed) & Exclusive) {
-      Gas.Writers.fetch_and(~Exclusive, std::memory_order_release);
-      return true;
-    }
-    return false;
-  }
-
-  void tryResumeExclusive() noexcept {
-    uint64_t Single = 1;
-    Gas.Writers.compare_exchange_strong(Single, SoleWriter,
-                                        std::memory_order_acquire);
-  }
-
-  class Writer {
-  public:
-    explicit Writer(ExecutionBudget *B, bool CanOwn = false) noexcept
-        : Budget(B) {
-      if (!Budget) {
-        return;
-      }
-      auto &Writers = Budget->Gas.Writers;
-      uint64_t Idle = 0;
-      if (CanOwn && Writers.compare_exchange_strong(
-                        Idle, SoleWriter, std::memory_order_acquire)) {
-        return;
-      }
-      if (Writers.fetch_add(1, std::memory_order_acquire) & Exclusive) {
-        Budget->waitForHandoff();
-      }
-    }
-
-    Writer(const Writer &) = delete;
-    Writer &operator=(const Writer &) = delete;
-
-    ~Writer() noexcept {
-      if (Budget) {
-        auto &Writers = Budget->Gas.Writers;
-        const auto Owner = Writers.load(std::memory_order_relaxed) & Exclusive;
-        Writers.fetch_sub(Owner + 1, std::memory_order_release);
-      }
-    }
-
-  private:
-    ExecutionBudget *const Budget;
-  };
-
   static bool fits(uint64_t Total, uint64_t Cost, uint64_t Limit) noexcept {
     return Total <= Limit && Cost <= Limit - Total;
   }
-
-#if WASMEDGE_OS_MACOS && defined(__aarch64__)
-  [[gnu::always_inline]] bool charge(uint64_t Cost,
-                                     uint32_t *Retries = nullptr) noexcept {
-    return chargeCounter<InterpreterBackoff>(
-               &Gas, CostLimit.load(std::memory_order_relaxed), Cost,
-               Retries) != 0;
-  }
-
-  template <const Backoff &Policy>
-  [[gnu::always_inline]] static uint32_t
-  chargeCounter(Counter *Shared, uint64_t Limit, uint64_t Cost,
-                uint32_t *Retries) noexcept {
-    auto &Sum = Shared->Total;
-    uint64_t Total = Sum.load(std::memory_order_relaxed);
-    if (unlikely(!fits(Total, Cost, Limit))) {
-      return 0;
-    }
-    if (likely(Sum.compare_exchange_strong(Total, Total + Cost,
-                                           std::memory_order_relaxed))) {
-      return 1;
-    }
-    return retryCharge<Policy>(*Shared, Limit, Cost, Retries);
-  }
-
-  template <const Backoff &Policy>
-  [[gnu::cold, gnu::noinline]] static bool
-  retryCharge(Counter &Shared, uint64_t Limit, uint64_t Cost,
-              uint32_t *Retries) noexcept {
-    const uint32_t Delay =
-        Retries ? Policy.delay(*Retries, Shared.Writers) : 4096;
-    if (Delay) {
-      waitForRetry(Delay);
-    }
-    return chargeShared(Shared.Total, Limit, Cost);
-  }
-
-  [[gnu::noinline, gnu::aligned(16)]] static void
-  waitForRetry(uint32_t Delay) noexcept {
-    for (uint32_t I = 0; I < Delay; ++I) {
-      __yield();
-    }
-  }
-#else
-  bool charge(uint64_t Cost, uint32_t * = nullptr) noexcept {
-    return chargeShared(Gas.Total, CostLimit.load(std::memory_order_relaxed),
-                        Cost);
-  }
-#endif
 
   static bool chargeShared(std::atomic_uint64_t &Sum, uint64_t Limit,
                            uint64_t Cost) noexcept {
@@ -633,7 +487,7 @@ private:
   /// A mutable reference to the total is out.
   bool TotalExposed = false;
   /// Claimed units: the spent units and the unused units of every cell.
-  Counter Gas;
+  std::atomic_uint64_t Gas{0};
 };
 
 class Statistics {
