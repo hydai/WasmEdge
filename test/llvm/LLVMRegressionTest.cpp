@@ -1498,6 +1498,112 @@ TEST(LLVMRegressionTest, CountedMemoryLoops) {
   }
 }
 
+TEST(LLVMRegressionTest, LoadPrefixMetering) {
+  // Test gas and instruction counts at a loop header load.
+  //
+  //   1.  Trap on entry before an expensive drop or a write.
+  //   2.  Stop on the second load with a single batch per iteration.
+  //   3.  Charge the deferred branch and the next load after a write.
+
+  // (module
+  //   (memory (export "mem") 1)
+  //   (func (export "read") (param i32)
+  //     loop
+  //       local.get 0 i32.load drop
+  //       local.get 0 i32.const 4 i32.add local.set 0 br 0
+  //     end)
+  //   (func (export "write") (param i32)
+  //     loop
+  //       local.get 0 i32.load drop
+  //       i32.const 0 i32.const 7 i32.store
+  //       local.get 0 i32.const 4 i32.add local.set 0 br 0
+  //     end))
+  const std::array<Byte, 101> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
+      0x01, 0x7f, 0x00, 0x03, 0x03, 0x02, 0x00, 0x00, 0x05, 0x03, 0x01, 0x00,
+      0x01, 0x07, 0x16, 0x03, 0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00, 0x04, 0x72,
+      0x65, 0x61, 0x64, 0x00, 0x00, 0x05, 0x77, 0x72, 0x69, 0x74, 0x65, 0x00,
+      0x01, 0x0a, 0x32, 0x02, 0x14, 0x00, 0x03, 0x40, 0x20, 0x00, 0x28, 0x02,
+      0x00, 0x1a, 0x20, 0x00, 0x41, 0x04, 0x6a, 0x21, 0x00, 0x0c, 0x00, 0x0b,
+      0x0b, 0x1b, 0x00, 0x03, 0x40, 0x20, 0x00, 0x28, 0x02, 0x00, 0x1a, 0x41,
+      0x00, 0x41, 0x07, 0x36, 0x02, 0x00, 0x20, 0x00, 0x41, 0x04, 0x6a, 0x21,
+      0x00, 0x0c, 0x00, 0x0b, 0x0b};
+
+  for (bool Count : {false, true}) {
+    SCOPED_TRACE(Count);
+    Configure Conf;
+    Conf.getStatisticsConfigure().setInstructionCounting(Count);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Conf.getCompilerConfigure().setOutputFormat(
+        CompilerConfigure::OutputFormat::Wasm);
+    const ScopedTempFile Artifact("LoadPrefixMetering", ".wasm");
+    auto Mod = Loader::Loader(Conf).parseModule(Wasm);
+    ASSERT_TRUE(Mod);
+    ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+    auto Data = LLVM::Compiler(Conf).compile(**Mod);
+    ASSERT_TRUE(Data);
+    ASSERT_TRUE(
+        LLVM::CodeGen(Conf).codegen(Wasm, std::move(*Data), Artifact.get()));
+
+    for (auto Mode :
+         {RunMode::Interpreter, RunMode::JIT, RunMode::LazyJIT, RunMode::AOT}) {
+      SCOPED_TRACE(static_cast<int>(Mode));
+      Conf.getRuntimeConfigure().setRunMode(Mode);
+      VM::VM VM(Conf);
+      if (Mode == RunMode::AOT) {
+        ASSERT_TRUE(VM.loadWasm(Artifact.get()));
+      } else {
+        ASSERT_TRUE(VM.loadWasm(Wasm));
+      }
+      ASSERT_TRUE(VM.validate());
+      ASSERT_TRUE(VM.instantiate());
+      auto *Mem = VM.getActiveModule()->findMemoryExports("mem");
+      ASSERT_NE(Mem, nullptr);
+      auto &Stats = VM.getStatistics();
+      Stats.setCostTable({});
+      auto Weights = Stats.getCostTable();
+      std::fill(Weights.begin(), Weights.end(), 1);
+      Weights[static_cast<uint16_t>(OpCode::Drop)] = UINT64_MAX - 14;
+      const auto Check = [&](std::string_view Name, uint32_t Address,
+                             uint64_t Limit, uint64_t Attempts,
+                             ErrCode::Value Error) {
+        SCOPED_TRACE(Name);
+        SCOPED_TRACE(Limit);
+        Stats.clear();
+        Stats.setCostLimit(Limit);
+        auto Result =
+            VM.execute(Name, {ValVariant(Address)}, {ValType(TypeCode::I32)});
+        ASSERT_FALSE(Result);
+        EXPECT_EQ(Result.error(), Error);
+        EXPECT_EQ(Stats.getTotalCost(), Limit);
+        EXPECT_EQ(Stats.getInstrCount(), Count ? Attempts : 0U);
+        const auto *Func = VM.getActiveModule()->findFuncExports(Name);
+        ASSERT_NE(Func, nullptr);
+        EXPECT_EQ(Func->isCompiledFunction(), Mode != RunMode::Interpreter);
+      };
+
+      // The first load straddles the page boundary.
+      Check("write", 65533, 2, 3, ErrCode::Value::CostLimitExceeded);
+      Check("write", 65533, 3, 3, ErrCode::Value::MemoryOutOfBounds);
+      EXPECT_EQ(Mem->getDataPtr()[0], 0U);
+
+      // Only the first iteration reaches the drop.
+      Check("read", 65532, UINT64_MAX - 4, 12,
+            ErrCode::Value::CostLimitExceeded);
+      Check("read", 65532, UINT64_MAX - 3, 12,
+            ErrCode::Value::MemoryOutOfBounds);
+
+      // Stop at the back edge, then just before or exactly at the load.
+      Check("write", 65532, UINT64_MAX - 4, 12,
+            ErrCode::Value::CostLimitExceeded);
+      EXPECT_EQ(Mem->getDataPtr()[0], 7U);
+      Check("write", 65532, UINT64_MAX - 1, 15,
+            ErrCode::Value::CostLimitExceeded);
+      Check("write", 65532, UINT64_MAX, 15, ErrCode::Value::MemoryOutOfBounds);
+    }
+  }
+}
+
 TEST(LLVMRegressionTest, MemoryTrapMetering) {
   // Test instruction counts at memory faults with and without gas.
   //

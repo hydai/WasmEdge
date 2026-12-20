@@ -1377,15 +1377,19 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
       Size > 1 || Batch.Tail.Cost ? recordGasOps(Group) : LLContext.getInt64(0);
   const bool InLoop = Code != OpCode::Loop && !ControlStack.empty() &&
                       ControlStack.back().Tail.Cost;
-  if (Prefix && !IsLazyJIT && (Batch.Tail.Cost || InLoop) &&
-      (LocalInstrCount || (InLoop && Entry))) {
-    const auto &Branch = Group[Prefix - 1];
-    if (Branch.getOpCode() == OpCode::Br_if) {
+  if (Prefix && !IsLazyJIT) {
+    const auto &Exit = Group[Prefix - 1];
+    if (Exit.getOpCode() != OpCode::Br_if) {
+      Batch.SplitExit =
+          Code == OpCode::Loop &&
+          Instrs.front().getJumpEnd() == Size + Batch.Tail.Instrs.size();
+    } else if ((Batch.Tail.Cost || InLoop) &&
+               (LocalInstrCount || (InLoop && Entry))) {
       const auto Depth = std::count_if(
           Group.begin(), Group.begin() + Prefix - 1,
           [](const auto &Instr) { return Instr.getOpCode() == OpCode::Block; });
       Batch.SplitExit =
-          Branch.getJump().TargetIndex > static_cast<uint32_t>(Depth);
+          Exit.getJump().TargetIndex > static_cast<uint32_t>(Depth);
     }
   }
 
