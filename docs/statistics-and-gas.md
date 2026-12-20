@@ -580,6 +580,16 @@ round, then report the median ratio and its interquartile range. A ratio
 above 1 means more time or bytes. The ratio of the two overall medians can
 differ from the median of the paired ratios.
 
+Two additional rows combine phases within each process before pairing
+the builds. `setup_plus_first_ns` adds the first invocation of the first
+workload to the time from load through instantiation.
+`setup_plus_all_first_ns` adds the first invocation of every workload
+to that setup time. Both exclude VM creation, host registration, AOT
+compilation and the timed repetitions between workloads. They measure
+the sum of those phases on the first VM, even in a multi-worker run.
+In the sort matrix every workload uses the same export, so only the
+first one can trigger compilation.
+
 Use `--engines interp jit aot` to skip LazyJIT. Use `--output` to retain
 separate runs. For a local regression check, `--max-ratio 1.10` fails
 after writing the CSV files if the lower quartile of any steady-state time

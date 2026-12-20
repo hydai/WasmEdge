@@ -225,9 +225,12 @@ def run(build, env, runner, wasm, engine, profile, samples, cases, seen, tight):
     yield "setup_ns", "", 0, 1, setup, "", ""
     if len(lines) != 1 + len(cases) * (samples + 1):
         raise ValueError(f"Incomplete output from {runner}")
+    first_calls = {}
     for line in lines[1:]:
         name, *values = line.split()
         sample, repeats, elapsed, count, cost = map(int, values)
+        if sample == 0:
+            first_calls[name] = elapsed
         if seen is not None:
             check_counters(seen, name, flags, cases[name][0], count, cost)
         yield (
@@ -239,6 +242,11 @@ def run(build, env, runner, wasm, engine, profile, samples, cases, seen, tight):
             count,
             cost,
         )
+    if first_calls.keys() != cases.keys():
+        raise ValueError(f"Unexpected first calls from {runner}")
+    first = next(iter(first_calls))
+    yield "setup_plus_first_ns", first, 0, 1, setup + first_calls[first], "", ""
+    yield "setup_plus_all_first_ns", "", 0, 1, setup + sum(first_calls.values()), "", ""
 
 
 def worker_columns(layout, phase):
