@@ -191,29 +191,38 @@ Expect<void> FunctionCompiler::compileMemoryOp(const AST::Instruction &Instr,
 
 LLVM::Value FunctionCompiler::descendingLoopGuard(AST::InstrView Body,
                                                   LLVM::Value Pages) noexcept {
-  if (Body.size() < 10 || !Body.front().getBlockType().isEmpty() ||
-      Body[1].getOpCode() != OpCode::Local__get ||
-      Body[2].getOpCode() != OpCode::I32__eqz ||
-      Body[3].getOpCode() != OpCode::Br_if || !Body[3].getJump().TargetIndex) {
+  if (Body.size() < 9 || !Body.front().getBlockType().isEmpty()) {
     return {};
   }
-  const auto Index = Body[1].getTargetIndex();
   const auto Tail = Body.last(5);
+  const bool TestAtEnd = Tail.back().getOpCode() == OpCode::Br_if;
   if (Tail[0].getOpCode() != OpCode::Local__get ||
-      Tail[0].getTargetIndex() != Index ||
       Tail[1].getOpCode() != OpCode::I32__const ||
       Tail[2].getOpCode() != OpCode::I32__sub ||
-      Tail[3].getOpCode() != OpCode::Local__set ||
-      Tail[3].getTargetIndex() != Index || Tail[4].getOpCode() != OpCode::Br ||
-      Tail[4].getJump().TargetIndex) {
+      Tail[3].getOpCode() !=
+          (TestAtEnd ? OpCode::Local__tee : OpCode::Local__set) ||
+      Tail[3].getTargetIndex() != Tail[0].getTargetIndex() ||
+      (!TestAtEnd && Tail.back().getOpCode() != OpCode::Br) ||
+      Tail.back().getJump().TargetIndex) {
+    return {};
+  }
+  const auto Index = Tail[0].getTargetIndex();
+  if (!TestAtEnd && (Body[1].getOpCode() != OpCode::Local__get ||
+                     Body[1].getTargetIndex() != Index ||
+                     Body[2].getOpCode() != OpCode::I32__eqz ||
+                     Body[3].getOpCode() != OpCode::Br_if ||
+                     !Body[3].getJump().TargetIndex)) {
     return {};
   }
   const auto Step = Tail[1].getNum().get<uint32_t>();
   if (!Step || (Step & (Step - 1))) {
     return {};
   }
+  uint32_t MaxScale = 0;
   uint64_t MaxOffset = 0;
-  for (size_t I = 4; I < Body.size() - Tail.size(); ++I) {
+  uint64_t MaxConstantAddress = 0;
+  const size_t Begin = TestAtEnd ? 1 : 4;
+  for (size_t I = Begin; I < Body.size() - Tail.size(); ++I) {
     const auto &Instr = Body[I];
     const auto Op = Instr.getOpCode();
     if (Op == OpCode::Br ||
@@ -237,7 +246,22 @@ LLVM::Value FunctionCompiler::descendingLoopGuard(AST::InstrView Body,
         return {};
       }
     }
-    if (Body[Pos - 1].getOpCode() == OpCode::I32__sub &&
+    if (Pos <= Begin) {
+      return {};
+    }
+    if (Body[Pos - 1].getOpCode() == OpCode::I32__const) {
+      const auto Addr = Body[Pos - 1].getNum().get<uint32_t>();
+      MaxConstantAddress =
+          std::max(MaxConstantAddress, Instr.getMemoryOffset() + Addr);
+      continue;
+    }
+    uint32_t Scale = 1;
+    if (Pos >= Begin + 3 && Body[Pos - 1].getOpCode() == OpCode::I32__mul &&
+        Body[Pos - 2].getOpCode() == OpCode::I32__const) {
+      Scale = Body[Pos - 2].getNum().get<uint32_t>();
+      Pos -= 2;
+    }
+    if (Pos >= Begin + 3 && Body[Pos - 1].getOpCode() == OpCode::I32__sub &&
         Body[Pos - 2].getOpCode() == OpCode::I32__const &&
         Body[Pos - 2].getNum().get<uint32_t>() <= Step) {
       Pos -= 2;
@@ -246,17 +270,34 @@ LLVM::Value FunctionCompiler::descendingLoopGuard(AST::InstrView Body,
         Body[Pos - 1].getTargetIndex() != Index) {
       return {};
     }
-    MaxOffset = std::max<uint64_t>(MaxOffset, Instr.getMemoryOffset());
+    MaxScale = std::max(MaxScale, Scale);
+    MaxOffset = std::max(MaxOffset, Instr.getMemoryOffset());
+  }
+  if (MaxScale == 0) {
+    return {};
   }
   auto Start = Builder.createLoad(Context.Int32Ty, Local[Index].second);
-  auto Aligned = Builder.createICmpEQ(
+  auto InBounds = Builder.createICmpEQ(
       Builder.createAnd(Start, LLContext.getInt32(Step - 1)),
       LLContext.getInt32(0));
-  auto Last =
-      Builder.createAdd(Builder.createZExt(Start, Context.Int64Ty),
-                        LLContext.getInt64(MaxOffset + sizeof(uint64_t) - 1));
+  if (TestAtEnd) {
+    InBounds = Builder.createAnd(
+        InBounds, Builder.createICmpNE(Start, LLContext.getInt32(0)));
+  }
+  auto Addr = Builder.createZExt(Start, Context.Int64Ty);
+  if (MaxScale != 1) {
+    Addr = Builder.createMul(Addr, LLContext.getInt64(MaxScale));
+  }
+  auto Last = Builder.createAdd(
+      Addr, LLContext.getInt64(MaxOffset + sizeof(uint64_t) - 1));
   auto Page = Builder.createLShr(Last, LLContext.getInt64(16));
-  return Builder.createAnd(Aligned, Builder.createICmpULT(Page, Pages));
+  if (MaxConstantAddress != 0) {
+    auto ConstantPage =
+        LLContext.getInt64((MaxConstantAddress + sizeof(uint64_t) - 1) >> 16);
+    InBounds =
+        Builder.createAnd(InBounds, Builder.createICmpULT(ConstantPage, Pages));
+  }
+  return Builder.createAnd(InBounds, Builder.createICmpULT(Page, Pages));
 }
 
 void FunctionCompiler::boundsCheckMemory(unsigned MemoryIndex, LLVM::Value Addr,

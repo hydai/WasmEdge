@@ -248,8 +248,8 @@ LLVM::Value FunctionCompiler::loopMemoryPages(AST::InstrView Instrs) noexcept {
 }
 
 Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
-  auto Dispatch = [this](const AST::Instruction &Instr,
-                         bool FromTail = false) -> Expect<void> {
+  auto Dispatch = [this](const AST::Instruction &Instr, bool FromTail = false,
+                         LLVM::BasicBlock EndLoop = {}) -> Expect<void> {
     switch (Instr.getOpCode()) {
     // Control instructions (for blocks)
     case OpCode::Block: {
@@ -279,7 +279,9 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
     case OpCode::Loop: {
       auto Curr = Builder.getInsertBlock();
       auto Loop = LLVM::BasicBlock::create(LLContext, F.Fn, "loop");
-      auto EndLoop = LLVM::BasicBlock::create(LLContext, F.Fn, "loop.end");
+      if (!EndLoop) {
+        EndLoop = LLVM::BasicBlock::create(LLContext, F.Fn, "loop.end");
+      }
       auto Entry = Builder.createBr(Loop);
 
       Builder.positionAtEnd(Loop);
@@ -1233,6 +1235,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
   while (!Instrs.empty()) {
     const auto Code = Instrs.front().getOpCode();
     LLVM::Value Pages;
+    LLVM::BasicBlock LoopExit;
     if (Code == OpCode::Loop && !Interruptible && !isUnreachable() &&
         (LocalInstrCount || (IsLazyJIT && Context.ChargeGas.Fn))) {
       Pages = loopMemoryPages(Instrs);
@@ -1256,7 +1259,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
             EXPECTED_TRY(Dispatch(Instr));
           }
           EXPECTED_TRY(Dispatch(Instrs[Body.size()]));
-          Builder.createUnreachable();
+          LoopExit = Builder.getInsertBlock();
           Builder.positionAtEnd(Slow);
         }
       }
@@ -1284,7 +1287,7 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
     const auto Prefix = Batch.PrefixSize;
     if (Code == OpCode::Loop) {
       auto Preheader = Builder.getInsertBlock();
-      EXPECTED_TRY(Dispatch(Instrs.front()));
+      EXPECTED_TRY(Dispatch(Instrs.front(), false, LoopExit));
       ControlStack.back().MemoryPages = Pages;
       if (Batch.Tail.Cost) {
         Batch.Tail.Backedge = Builder.createPHI(LLContext.getInt1Ty());
