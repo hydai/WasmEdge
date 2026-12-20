@@ -338,7 +338,10 @@ supplies the address of the native shared charge function only to code
 for the current process. The module helper and eligible loops both pass
 a 128-bit batch cost. The function checks the cost against the limit
 before narrowing it to 64 bits, then checks the remaining balance on
-every attempt. Regular JIT and AOT emit the entire update in LLVM IR.
+every attempt. Eligible LazyJIT loops recheck ownership after a
+failed exclusive update. Regular JIT and AOT emit the entire update
+in LLVM IR. Sites that miss the first exchange share a private wait
+function within the module. Each caller supplies its own countdown.
 No process address goes into a persisted module.
 
 The hints do not ask the scheduler to switch threads. The count bounds
@@ -2324,6 +2327,172 @@ checked 480 spec cases, 59,064 budget comparisons, 3,168 compatibility
 settings, 1,000 mixed execution groups and 400 cross-thread callbacks.
 The other platform paths received syntax checks only.
 
+#### Contested LazyJIT calls and compiled retry code
+
+We compared `0bcd2c03d` with its starting point (`7dcdbc654`), the build
+before direct shared charges (`74a742a3a`) and the original runtime
+(`eaa304d3f`). We used the same macOS arm64 Release configuration as
+above. The retry schedule, gas limits and public API are unchanged.
+
+##### Where two workers spend time
+
+We recorded each LazyJIT invocation in a separate diagnostic build.
+For each worker we recorded failed first exchanges, subsequent failed
+weak exchanges, hint counts and elapsed time around the hint loops.
+We ran 14 rounds with two and four workers making 1,024 calls each.
+Five equal lengths, two mixed lengths and three builds gave 1,806,336
+calls. The third build tried one immediate retry and three short
+waits of 1,536 hints. None of the probes run in the production build.
+
+The table uses two workers with equal lengths. Each value is a median
+over 28 worker samples. A row covers 1,024 calls per worker. The last
+three columns cover just the slowest 11 calls in each sample.
+
+| Iterations | Direct charge | p50, µs | p99, µs | First misses | Sustained waits in tail | Wait time in tail, µs | Share of tail time |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 136 | Before | 2.19 | 16.77 | 2,335.5 | 75 | 124.52 | 58% |
+| 136 | After | 1.54 | 18.50 | 811.5 | 111 | 176.38 | 70% |
+| 144 | Before | 2.33 | 15.48 | 2,416 | 64.5 | 111.67 | 55% |
+| 144 | After | 1.67 | 21.29 | 1,240 | 123 | 191.95 | 71% |
+
+At 144 iterations there were fewer collisions overall, but the slowest
+calls spent more time in sustained waits. Failed weak exchanges in
+these calls fell from 427 to 199.5. Starting the short waits earlier
+brought p99 down to 4.40 microseconds but raised p50 to 3.29.
+Reading the clock adds work, and measured waits can include time off
+the CPU. We used uninstrumented builds to decide between policies.
+
+Resetting the countdown to two after each sustained two-writer wait
+reduced the highest worker p99 at 144 iterations to 0.480 times the
+previous build. It raised group time to 1.213 at 160 iterations and
+1.293 at 1,024. Checking for a departing writer after the first 2,048
+hints reduced the p99 ratio to 0.837 at 144 but raised it to 1.200
+at 192. Neither policy was adopted.
+
+We ran all 24 orders of the two earlier builds, the new build and a
+second copy of the new build. Each round used the largest worker p99
+and the last worker's finish time. These are median paired ratios for
+two workers. Group time includes 2,048 calls.
+
+| Iterations | Group vs. before direct charges | Highest p99 vs. before direct charges | Highest p99 vs. previous | Same build p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.554 | 0.924 | 1.160 | 0.709 |
+| 136 | 0.615 | 1.242 | 1.058 | 0.862 |
+| 144 | 0.660 | 1.237 | 0.953 | 1.024 |
+| 152 | 0.637 | 0.704 | 0.919 | 1.018 |
+| 160 | 0.674 | 0.567 | 1.007 | 1.003 |
+
+The p99 increase near 144 remains a concern. Against the build before
+direct charges, the interquartile range at 144 was 0.981 to 1.393.
+Against the previous build it was 0.884 to 1.050. Both include one.
+Four-worker group ratios against the previous build ranged from
+0.98 to 1.01 over the ten equal and mixed workloads.
+
+##### Register use and retry code
+
+In `0bcd2c03d`, a LazyJIT loop reloads the writer state when the
+exclusive update fails. The writer count can change, but only the
+owner can give up exclusivity while executing this charge. This lets
+LLVM discard the first state value before checking the cost. Shared
+updates pay for another relaxed load.
+
+With gas alone, the SIMD frame shrank from 288 to 272 bytes. Static
+stack accesses fell from 66 to 65, including seven vector accesses
+in both builds. There are still six more scalar accesses than before
+direct charges. The countdown loop frame shrank from 176 to 160 bytes.
+In 24 paired rounds, single-threaded LazyJIT SIMD time was 0.965
+times the previous build with gas and 0.940 with both channels. The
+same-build ratios were 1.001 and 0.999.
+
+In `5f9855ea8`, regular JIT and AOT keep the first exchange at the
+charge site. After a miss they call a private helper to update the
+caller's countdown, wait if necessary and reload the total. With
+multiple direct call sites the helper stays out of line. A single
+site still allows LLVM to inline the wait.
+
+We tested the JIT change at `5f9855ea8` and AOT at `0bcd2c03d`.
+The second change affected only LazyJIT. We generated modules with
+one, four or sixteen different multiply and XOR loops. Each export
+ran 8,192 iterations per call. The table uses the text section size
+in bytes. JIT time ratios compare the new build
+with the previous build across 12 rounds, alternating all six orders
+of the previous build and two runs of the new build. Warm time is the
+median across exports with one worker.
+
+| Exports | Options | JIT before | JIT after | Native AOT before | Native AOT after | JIT setup ratio | JIT warm ratio |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Gas | 944 | 944 | 984 | 984 | 1.026 | 0.993 |
+| 1 | Both | 1,020 | 1,020 | 1,048 | 1,048 | 1.020 | 1.001 |
+| 4 | Gas | 2,372 | 2,256 | 2,456 | 2,328 | 0.893 | 0.962 |
+| 4 | Both | 2,640 | 2,448 | 2,712 | 2,520 | 0.908 | 1.000 |
+| 16 | Gas | 7,748 | 7,120 | 7,832 | 7,192 | 0.822 | 1.000 |
+| 16 | Both | 8,784 | 7,504 | 8,856 | 7,576 | 0.822 | 1.000 |
+
+Moving every shared update out of the loop cut the gas-only JIT text
+to 5,124 bytes for sixteen exports but raised warm time by 7.2% in a
+separate trial. Sharing only the wait retained the inline update.
+The benefit depends on the loop shape. With both channels the six
+standard workloads and sixteen sorts still used 7,044 and 32,196
+bytes of JIT text, respectively. With gas disabled, the standard
+module and modules with one, four and sixteen sorts produced
+8 JIT objects, 66 LazyJIT objects and 8 AOT modules. All matched
+their previous SHA-256 hashes.
+
+##### Execution checks
+
+These are the medians across the six warm workload ratios against
+the original runtime. It used different accounting rules.
+
+| Engine | Neither | Statistics | Gas | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Interpreter | 0.996 | 0.971 | 0.722 | 0.768 |
+| JIT | 1.001 | 1.000 | 0.760 | 0.854 |
+| LazyJIT | 0.997 | 0.977 | 0.540 | 0.661 |
+| AOT | 1.005 | 0.997 | 0.799 | 0.850 |
+
+Against the previous build, these medians ranged from 0.983 to 1.010.
+No lower quartile exceeded 1.10 in any of the three sets of 96 warm
+comparisons against the previous, original and same builds. Neither
+the 72 additional profile cases nor the 96 longer runs exceeded
+this threshold against the previous build.
+
+One shared-budget and eight private-budget cases out of 240
+four-worker comparisons exceeded this threshold. In 18 isolated
+rounds their median ratios ranged from 0.959 to 1.016. The shared
+JIT gas-only SIMD case went from 1.237 to 0.960, with a same-build
+ratio of 0.986. Its JIT object matched the previous build byte for
+byte. Shared LazyJIT SIMD ratios in the same retest were 0.977 with
+gas and 0.936 with both.
+
+On the six-workload module, JIT setup still took 1.434 times the
+original with gas and 1.423 with both. Against the previous build
+these ratios were 0.995 and 1.010. LazyJIT setup plus the six first
+calls took 1.184 and 1.208 times the original, or 0.979 and 0.978
+times the previous build.
+
+All 320 sort cases matched the expected results and counters. The
+two interpreter cases above the threshold had median ratios of
+0.996 and 0.991 on retest. The latency suite covered 1,536 groups
+and 4,718,592 calls. With four LazyJIT workers and one iteration per
+call, the highest p99 ratio was 1.181. In 18 more rounds it was 1.017.
+The mixed two-worker case with 32 and 1,024 iterations remained noisy.
+Its highest p99 ratio had an interquartile range of 0.275 to 2.830
+on retest, while the group time ratio was 0.995.
+
+`LoopTailMetering` now checks every gas cutoff across two loops in one
+function. It also tests four workers running 16 calls each, with a
+weight of three and a shared total near the unsigned 64-bit maximum.
+One run has the exact budget and another is one unit short.
+
+Fourteen CTest targets passed with LLVM and seven without it. Six
+focused tests passed 50 times each. We checked 480 spec cases across
+six modes and 59,064 weighted budgets across 144 AOT configurations.
+There were 3,168 version and option checks, 1,000 mixed execution
+groups and 400 callbacks across threads. Both builds also ran all
+exports in the multiply and XOR modules compiled by either version,
+covering 48 combinations of producer, consumer, module, format and
+options. The portable paths received syntax checks only.
+
 ### Regression coverage
 
 | Existing test | What to verify |
@@ -2332,7 +2501,7 @@ The other platform paths received syntax checks only.
 | [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
-| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, header and body exits with results, leaf calls, write boundaries, concurrent single-batch loops, shared limits, mixed and repeated equal-length calls, partial charges and wide weighted batches near overflow across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, header and body exits with results, leaf calls, write boundaries, concurrent single-batch loops, two charged loops in one function, shared limits, mixed and repeated equal-length calls, partial charges and wide weighted batches near overflow across all four engines |
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
 | [LazyJITTest.GasAcrossBatches](../test/llvm/LazyJITTest.cpp) | Distinct weighted prefixes, changed weights on cached code and failed charges with counting on and off at O0 and O3 |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Descending scans, wrapped indices, wide stores, offsets, growth, earlier writes and fault counts across all four engines, plus gas exhaustion before a fault and reuse after growth on LazyJIT |
@@ -2447,18 +2616,16 @@ counts matched the reference.
 
 - Preserve the disabled interpreter path from
   [#5400](https://github.com/WasmEdge/WasmEdge/pull/5400). For eager JIT,
-  isolate code that handles a rejected debit. Compare sharing just
-  that path across a module with keeping common updates inline. Check
-  both gas profiles on sort, branch and SIMD loops, including startup.
-  For LazyJIT, measure the cost of preparing modules with unused exports
-  and compare the time to the first result for different entry points.
-  Repeat on native Linux x86-64 before generalizing the arm64 results.
-- Trace retries per invocation around 136 to 144 iterations with two
-  LazyJIT workers. Compare the slowest calls with typical calls and
-  record how long each worker waits. Check short and long calls
-  separately on other Apple silicon machines. Investigate the extra
-  scalar stack accesses on the single-threaded SIMD path. Track host
-  calls with a shared budget on new and reused threads.
+  separate IR generation, optimization and machine code emission in
+  the six-workload setup measurement. Check whether sharing the code
+  for partial debits helps nested loops. The single-batch wait helper
+  left the sixteen-sort module unchanged. Measure LazyJIT startup for
+  modules with unused exports and different entry points. Repeat on
+  native Linux x86-64 before generalizing the arm64 results.
+- Repeat the 136 and 144 iteration cases on other Apple silicon hosts.
+  Compare elapsed and on-CPU wait times for the slowest calls. Include
+  160, 192 and 1,024 iterations to catch delays shifted to longer calls.
+  Track shared host calls on new and reused threads.
 - Measure shared writer contention under different levels of CPU load
   and oversubscription. Check the time to hand off the budget when an
   owner is descheduled. Keep host re-entry and version 4 calls in the
