@@ -1377,7 +1377,8 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
       Size > 1 || Batch.Tail.Cost ? recordGasOps(Group) : LLContext.getInt64(0);
   const bool InLoop = Code != OpCode::Loop && !ControlStack.empty() &&
                       ControlStack.back().Tail.Cost;
-  if (Prefix && LocalInstrCount && !IsLazyJIT && (Batch.Tail.Cost || InLoop)) {
+  if (Prefix && !IsLazyJIT && (Batch.Tail.Cost || InLoop) &&
+      (LocalInstrCount || (InLoop && Entry))) {
     const auto &Branch = Group[Prefix - 1];
     if (Branch.getOpCode() == OpCode::Br_if) {
       const auto Depth = std::count_if(
