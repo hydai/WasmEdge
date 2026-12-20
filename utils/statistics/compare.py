@@ -111,6 +111,53 @@ def sort_cases(sizes, seen):
     return cases
 
 
+def load_cases(iterations, seen, source):
+    loads = (
+        ("sum", "local.get $n i32.const 1 i32.sub i32.const 4 i32.mul i32.load", 6, 1),
+        ("zero", "i32.const 0 i32.load", 2, iterations),
+        (
+            "byte",
+            "local.get $n i32.const 1023 i32.and i32.load8_u",
+            4,
+            iterations // 1024,
+        ),
+        (
+            "unaligned",
+            "local.get $n i32.const 2047 i32.and i32.load i32.eqz i32.eqz",
+            6,
+            iterations // 2048,
+        ),
+    )
+    suffixes = (
+        ("plain", "", 0),
+        ("store", "i32.const 65536 local.get $v i32.store", 3),
+        ("branch", "local.get $v i32.const -1 i32.eq br_if $out", 4),
+        ("twice", "local.get $v i32.const 0 i32.load i32.add local.set $v", 5),
+    )
+    cases = {}
+    module = [r'(module (memory 2) (data (i32.const 0) "\01")']
+    for kind, load, length, value in loads:
+        for pattern, suffix, extra in suffixes:
+            name = f"{kind}-{pattern}"
+            result = value + (iterations if pattern == "twice" else 0)
+            cases[name] = (iterations, result)
+            seen[name, "instructions"] = 5 + (9 + length + extra) * iterations
+            body = f"local.get $v {load} i32.add local.set $v"
+            if suffix:
+                body += f"\n        {suffix}"
+            module.append(f"""  (func (export "{name}") (param $n i32) (result i32)
+    (local $v i32)
+    block $out
+      loop $again
+        {body}
+        local.get $n i32.const 1 i32.sub local.tee $n br_if $again
+      end
+    end
+    local.get $v)""")
+    source.write_text("\n".join(module) + ")\n", encoding="utf-8")
+    return cases
+
+
 def workload_args(cases, engine, flags):
     for name, (iterations, expected) in cases.items():
         repeats = 1
@@ -329,7 +376,13 @@ def main():
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--samples", type=int, default=7)
     parser.add_argument("--iterations", type=int, default=16384)
-    parser.add_argument(
+    workloads = parser.add_mutually_exclusive_group()
+    workloads.add_argument(
+        "--load-loops",
+        action="store_true",
+        help="Run only scalar load loops with up to 16384 iterations.",
+    )
+    workloads.add_argument(
         "--sort-sizes",
         nargs="+",
         type=int,
@@ -369,6 +422,8 @@ def main():
         parser.error("--max-ratio must be finite and positive")
     if args.rounds < 2 or args.samples < 1 or not 8 <= args.iterations <= 2147483647:
         parser.error("Use >= 2 rounds, >= 1 sample and 8 to 2147483647 iterations")
+    if args.load_loops and args.iterations > 16384:
+        parser.error("Use at most 16384 iterations for --load-loops")
     if args.sort_sizes and any(not 1 <= n <= 4096 for n in args.sort_sizes):
         parser.error("Use sort sizes between 1 and 4096")
     if args.workers is not None and not 1 <= args.workers <= MASK:
@@ -384,8 +439,17 @@ def main():
     output = args.output.resolve()
     output.mkdir(exist_ok=True, parents=True)
     wasm = output / "workloads.wasm"
-    source = "sort.wat" if args.sort_sizes else "workloads.wat"
-    subprocess.run(["wat2wasm", HERE / source, "-o", wasm], check=True)
+    seen = {}
+    if args.load_loops:
+        source = output / "loads.wat"
+        cases = load_cases(args.iterations, seen, source)
+    elif args.sort_sizes:
+        source = HERE / "sort.wat"
+        cases = sort_cases(args.sort_sizes, seen)
+    else:
+        source = HERE / "workloads.wat"
+        cases = reference(args.iterations)
+    subprocess.run(["wat2wasm", source, "-o", wasm], check=True)
     builds = {
         "baseline": args.baseline.resolve(),
         "candidate": args.candidate.resolve(),
@@ -398,12 +462,6 @@ def main():
         )
         for label, build in builds.items()
     }
-    seen = {}
-    cases = (
-        sort_cases(args.sort_sizes, seen)
-        if args.sort_sizes
-        else reference(args.iterations)
-    )
     print(platform.platform(), builds, cases, flush=True)
     pairs = list(dict.fromkeys((e, p) for e in args.engines for p in args.profiles))
     rng = random.Random(42)
