@@ -1250,6 +1250,7 @@ TEST(LLVMRegressionTest, CountedMemoryLoops) {
   //   2.  Preserve a write before an address wraps below zero.
   //   3.  Check the last byte of a wide store with a static offset.
   //   4.  Observe memory growth inside and between loops.
+  //   5.  Check gas and trap order, then reuse the loop after memory growth.
 
   // (module
   //   (memory (export "mem") 1 2)
@@ -1360,6 +1361,40 @@ TEST(LLVMRegressionTest, CountedMemoryLoops) {
     ASSERT_TRUE(Run("scan", 65536));
     EXPECT_EQ(Stats.getInstrCount(), 7U + 16384U * 17U);
     EXPECT_EQ(Stats.getTotalCost(), 0U);
+  }
+
+  // A short budget takes precedence over the out-of-bounds load.
+  Conf.getRuntimeConfigure().setRunMode(RunMode::LazyJIT);
+  Conf.getStatisticsConfigure().setCostMeasuring(true);
+  for (bool Count : {false, true}) {
+    SCOPED_TRACE(Count);
+    Conf.getStatisticsConfigure().setInstructionCounting(Count);
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    for (uint64_t Limit : {11U, 12U}) {
+      Stats.clear();
+      Stats.setCostLimit(Limit);
+      auto Result =
+          VM.execute("scan", {ValVariant(1U)}, {ValType(TypeCode::I32)});
+      ASSERT_FALSE(Result);
+      EXPECT_EQ(Result.error(), Limit == 11
+                                    ? ErrCode::Value::CostLimitExceeded
+                                    : ErrCode::Value::MemoryOutOfBounds);
+      EXPECT_EQ(Stats.getTotalCost(), Limit);
+      EXPECT_EQ(Stats.getInstrCount(), Count ? 12U : 0U);
+    }
+    Stats.clear();
+    ASSERT_TRUE(VM.execute("grow"));
+    EXPECT_EQ(Stats.getTotalCost(), 9U);
+    Stats.clear();
+    Stats.setCostLimit(7U + 16384U * 17U);
+    ASSERT_TRUE(
+        VM.execute("scan", {ValVariant(65536U)}, {ValType(TypeCode::I32)}));
+    EXPECT_EQ(Stats.getTotalCost(), 7U + 16384U * 17U);
+    EXPECT_EQ(VM.getLazyCompiledFuncCount(), 2U);
   }
 }
 

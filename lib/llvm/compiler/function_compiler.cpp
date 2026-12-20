@@ -1230,8 +1230,8 @@ Expect<void> FunctionCompiler::compile(AST::InstrView Instrs) noexcept {
   while (!Instrs.empty()) {
     const auto Code = Instrs.front().getOpCode();
     LLVM::Value Pages;
-    if (Code == OpCode::Loop && LocalInstrCount && !Interruptible &&
-        !isUnreachable() && (!Context.ChargeGas.Fn || !IsLazyJIT)) {
+    if (Code == OpCode::Loop && !Interruptible && !isUnreachable() &&
+        (LocalInstrCount || (IsLazyJIT && Context.ChargeGas.Fn))) {
       Pages = loopMemoryPages(Instrs);
       if (Pages && !Context.ChargeGas.Fn) {
         const auto Body = Instrs.first(Instrs.front().getJumpEnd());
