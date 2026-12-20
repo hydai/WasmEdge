@@ -135,10 +135,8 @@ struct Compiler::CompileContext {
   void emitSharedCharge(LLVM::Builder &Builder, LLVM::Value Fn,
                         LLVM::Value Total, LLVM::Value Limit, LLVM::Value Cost,
                         LLVM::BasicBlock Success, LLVM::BasicBlock Fail,
-                        LLVM::Value Retries,
-                        LLVM::Value NativeCharge = {}) noexcept;
-  void compileGasCharge(bool CountInstructions,
-                        LLVM::Value NativeCharge = {}) noexcept;
+                        LLVM::Value Retries) noexcept;
+  void compileGasCharge(bool CountInstructions) noexcept;
   CompileContext(LLVM::Context C, LLVM::Module &M,
                  bool IsGenericBinary) noexcept;
   LLVM::Value getMemory(LLVM::Builder &Builder, LLVM::Value ModCtx,

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
 #include "compiler/context.h"
+#include "common/int128.h"
 #include "common/statistics.h"
 
 #include <array>
@@ -154,7 +155,7 @@ LLVM::Value Compiler::CompileContext::emitGasCharge(
     LLVM::BasicBlock Fail, bool InlineShared, LLVM::Value Retries) noexcept {
   using Budget = Statistics::ExecutionBudget;
   auto State = loadGasWriters(Builder, Total);
-  if (InlineShared) {
+  if (InlineShared && GasMode == GasModule::Standalone) {
     auto Owned = LLVM::BasicBlock::create(LLContext, Fn, "gas_owner");
     auto Shared = LLVM::BasicBlock::create(LLContext, Fn, "gas_shared");
     auto HasOwner =
@@ -180,8 +181,22 @@ LLVM::Value Compiler::CompileContext::emitGasCharge(
   if (!CheckOwnerFirst) {
     Fits = Builder.createAnd(Alone, Fits);
   }
+  auto Reject = Fail;
+  LLVM::BasicBlock Shared;
+  if (InlineShared && GasMode == GasModule::Batch) {
+    Reject = LLVM::BasicBlock::create(LLContext, Fn, "gas_check");
+    Shared = LLVM::BasicBlock::create(LLContext, Fn, "gas_shared");
+  }
   auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_owned");
-  Builder.createCondBr(Builder.createLikely(Fits), Commit, Fail);
+  Builder.createCondBr(Builder.createLikely(Fits), Commit, Reject);
+  if (Shared) {
+    Builder.positionAtEnd(Reject);
+    auto CanShare =
+        Builder.createICmpULT(State, LLContext.getInt64(Budget::Exclusive));
+    Builder.createCondBr(CanShare, Shared, Fail);
+    Builder.positionAtEnd(Shared);
+    emitSharedCharge(Builder, Fn, Total, Limit, Cost, Success, Fail, Retries);
+  }
   Builder.positionAtEnd(Commit);
   auto Store = Builder.createStore(Builder.createTrunc(New, Int64Ty), Total);
   Store.setAlignment(8);
@@ -193,24 +208,30 @@ LLVM::Value Compiler::CompileContext::emitGasCharge(
 void Compiler::CompileContext::emitSharedCharge(
     LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
     LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
-    LLVM::BasicBlock Fail, LLVM::Value Retries,
-    LLVM::Value NativeCharge) noexcept {
-  if (NativeCharge) {
-    auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_commit");
-    auto Fits =
-        Builder.createICmpULE(Cost, Builder.createZExt(Limit, Int128Ty));
-    Builder.createCondBr(Builder.createLikely(Fits), Commit, Fail);
-    Builder.positionAtEnd(Commit);
+    LLVM::BasicBlock Fail, [[maybe_unused]] LLVM::Value Retries) noexcept {
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+  if (GasMode != GasModule::Standalone) {
+    using Budget = Statistics::ExecutionBudget;
+    const auto Charge =
+        +[](Budget::Counter *Counter, uint64_t Bound, uint128_t Sum,
+            uint32_t *Remaining) noexcept -> uint32_t {
+      if (unlikely(Sum > Bound)) {
+        return 0;
+      }
+      return Budget::chargeCounter<Budget::CompiledBackoff>(
+          Counter, Bound, static_cast<uint64_t>(Sum), Remaining);
+    };
     auto Ty = LLVM::Type::getFunctionType(
-        Int32Ty, {Int64PtrTy, Int64Ty, Int64Ty, Int32PtrTy});
-    auto Callee = Builder.createIntToPtr(NativeCharge, Ty.getPointerTo());
-    auto Accepted = Builder.createCall(
-        LLVM::FunctionCallee{Ty, Callee},
-        {Total, Limit, Builder.createTrunc(Cost, Int64Ty), Retries});
+        Int32Ty, {Int64PtrTy, Int64Ty, Int128Ty, Int32PtrTy});
+    auto Address = LLContext.getInt64(reinterpret_cast<uintptr_t>(Charge));
+    auto Callee = Builder.createIntToPtr(Address, Ty.getPointerTo());
+    auto Accepted = Builder.createCall(LLVM::FunctionCallee{Ty, Callee},
+                                       {Total, Limit, Cost, Retries});
     auto OK = Builder.createICmpNE(Accepted, LLContext.getInt32(0));
     Builder.createCondBr(Builder.createLikely(OK), Success, Fail);
     return;
   }
+#endif
 
   const auto LoadTotal = [&]() {
     auto Value = Builder.createLoad(Int64Ty, Total);
@@ -339,7 +360,7 @@ Compiler::CompileContext::gasOpsArgument(LLVM::Builder &Builder,
 }
 
 void Compiler::CompileContext::compileGasCharge(
-    bool CountInstructions, LLVM::Value NativeCharge) noexcept {
+    bool CountInstructions) noexcept {
   const auto Codes =
       GasMode == GasModule::Standalone ? emitGasOps() : LLVM::Value{};
   LLVM::Builder Builder(LLContext);
@@ -426,8 +447,7 @@ void Compiler::CompileContext::compileGasCharge(
   Cost.addIncoming(Sum, Shared);
   Width.addIncoming(Size, Shared);
   Prefix.addIncoming(Zero, Shared);
-  emitSharedCharge(Builder, Fn, Gas, Limit, Cost, Next, Retry, Retries,
-                   NativeCharge);
+  emitSharedCharge(Builder, Fn, Gas, Limit, Cost, Next, Retry, Retries);
 
   Builder.positionAtEnd(Retry);
   Builder.createCondBr(Builder.createICmpEQ(Width, One), Fail, Loop);

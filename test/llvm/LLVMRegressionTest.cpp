@@ -879,6 +879,7 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //  11.  Repeat equal-length calls near the maximum total.
   //  12.  Keep a wide batch cost intact before the shared charge.
   //  13.  Change the cost of a skipped write between calls.
+  //  14.  Share a weighted countdown between two workers at the limit.
 
   // (module
   //   (global (export "g") (mut i32) (i32.const 0))
@@ -1038,16 +1039,18 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     // Concurrent invocations share the exact limit or fall one unit short.
     const auto CheckShared = [&](std::string_view Name, uint32_t Iterations,
                                  uint64_t Weight = 1, uint32_t Calls = 1,
-                                 uint32_t ShortCalls = 0) {
+                                 uint32_t ShortCalls = 0,
+                                 size_t WorkerCount = 4) {
       SCOPED_TRACE(Name);
       SCOPED_TRACE(Iterations);
       SCOPED_TRACE(Weight);
       SCOPED_TRACE(Calls);
       SCOPED_TRACE(ShortCalls);
+      SCOPED_TRACE(WorkerCount);
       const uint64_t Count = Calls * (Name == "spin" ? Iterations * 6ULL + 2
                                                      : Iterations * 12ULL + 7);
       for (const uint64_t Shortfall : {0U, 1U}) {
-        std::array<std::thread, 4> Workers;
+        std::vector<std::thread> Workers(WorkerCount);
         const uint64_t Total = (Workers.size() - 1) * Count +
                                (ShortCalls ? ShortCalls * 8U : Count);
         const uint64_t Initial = Weight == 1 ? 0 : UINT64_MAX - Total * Weight;
@@ -1085,6 +1088,7 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     };
     CheckShared("again", 2048);
     CheckShared("spin", 2048);
+    CheckShared("spin", 128, 1, 64, 0, 2);
 
     // The first header fits. The next one overflows after the back edge.
     Stats.setCostTable({});
@@ -1148,6 +1152,10 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX);
     EXPECT_EQ(Stats.getInstrCount(), 16U);
     EXPECT_EQ(Global->getValue().get<uint32_t>(), 2U);
+
+    // Two writers spend the remaining budget or miss the final debit by one.
+    std::fill(Weights.begin(), Weights.end(), 3);
+    CheckShared("spin", 128, 3, 64, 0, 2);
   }
 }
 

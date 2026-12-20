@@ -1470,8 +1470,8 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
   if (Instrs.front().getOpCode() == OpCode::Loop) {
     const bool WholeLoop =
         !Batch.PrefixSize && Instrs.front().getJumpEnd() == Instrs.size();
-    Inline =
-        WholeLoop && !IsLazyJIT ? GasInlining::Both : GasInlining::Exclusive;
+    Inline = WholeLoop && (!IsLazyJIT || GasRetries) ? GasInlining::Both
+                                                     : GasInlining::Exclusive;
   } else if (Batch.PrefixSize && !ControlStack.empty() &&
              ControlStack.back().Tail.Cost) {
     Inline = GasInlining::Exclusive;

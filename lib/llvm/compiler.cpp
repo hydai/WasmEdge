@@ -7,7 +7,6 @@
 #include "compiler/function_compiler.h"
 
 #include "common/spdlog.h"
-#include "common/statistics.h"
 #include "data.h"
 #include "llvm.h"
 
@@ -725,14 +724,8 @@ LLVM::Compiler::compileInfrastructure(const AST::Module &Module) noexcept {
   if (Conf.getStatisticsConfigure().isCostMeasuring() &&
       Module.getDefinedFuncCount() != 0) {
     Context->declareGasCharge(CompileContext::GasModule::Infrastructure);
-    LLVM::Value NativeCharge;
-#if WASMEDGE_OS_MACOS && defined(__aarch64__)
-    using Budget = Statistics::ExecutionBudget;
-    NativeCharge = LLContext.getInt64(reinterpret_cast<uintptr_t>(
-        &Budget::chargeCounter<Budget::CompiledBackoff>));
-#endif
     Context->compileGasCharge(
-        Conf.getStatisticsConfigure().isInstructionCounting(), NativeCharge);
+        Conf.getStatisticsConfigure().isInstructionCounting());
   }
 
   // Set initializer for constant value
