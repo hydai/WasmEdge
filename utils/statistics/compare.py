@@ -161,6 +161,141 @@ def load_cases(iterations, seen, source):
     return cases
 
 
+SHORT_LOOPS = {
+    "skip": """(param $n i32) (param $k i32) (result i32)
+    (local $j i32) (local $z i32) (local $t i32)
+    local.get $n local.set $j
+    loop $outer
+      block $none
+        local.get $k i32.eqz br_if $none
+        i32.const 2 local.set $t
+        loop $inner
+          local.get $z i32.const 3 i32.mul local.get $j i32.add
+          i32.const 5 i32.xor local.set $z
+          local.get $t i32.const 1 i32.sub local.tee $t br_if $inner
+        end
+        local.get $z i32.const 7 i32.mul i32.const 1 i32.add
+        i32.const 9 i32.xor local.set $z
+      end
+      local.get $z i32.const 1 i32.add local.set $z
+      local.get $j i32.const 1 i32.sub local.tee $j br_if $outer
+    end
+    local.get $z""",
+    "arms": """(param $n i32) (param $k i32) (result i32)
+    (local $j i32) (local $z i32)
+    local.get $n local.set $j
+    loop $outer
+      local.get $j i32.const 1 i32.and
+      if
+        local.get $z i32.const 3 i32.mul i32.const 1 i32.add
+        i32.const 5 i32.xor i32.const 7 i32.mul i32.const 11 i32.add
+        i32.const 2 i32.rotl local.set $z
+      else
+        local.get $z i32.const 5 i32.mul i32.const 3 i32.add
+        i32.const 9 i32.xor i32.const 3 i32.mul i32.const 13 i32.add
+        i32.const 3 i32.rotl local.set $z
+      end
+      local.get $z i32.const 1 i32.add local.set $z
+      local.get $j i32.const 1 i32.sub local.tee $j br_if $outer
+    end
+    local.get $z""",
+    "small-arms": """(param $n i32) (result i32) (local $j i32) (local $z i32)
+    local.get $n local.set $j
+    loop $outer
+      local.get $j i32.const 17 i32.eq
+      if
+        local.get $j i32.const 2 i32.mul local.set $z
+      else
+        local.get $z i32.const 1 i32.add local.set $z
+      end
+      local.get $j i32.const 1 i32.sub local.tee $j br_if $outer
+    end
+    local.get $z""",
+    "small-take": """(param $n i32) (result i32) (local $j i32) (local $z i32)
+    local.get $n local.set $j
+    loop $outer
+      i32.const 2 local.set $z
+      loop $inner
+        local.get $z i32.const 1 i32.sub local.tee $z br_if $inner
+      end
+      local.get $j i32.const 1 i32.sub local.tee $j br_if $outer
+    end
+    local.get $n""",
+    "early": """(param $n i32) (result i32) (local $z i32)
+    block $out
+      loop $again
+        local.get $n br_if $out
+        local.get $n i32.const 7 i32.add local.set $z
+        local.get $z i32.const 1 i32.sub local.tee $z br_if $again
+      end
+    end
+    local.get $n""",
+    "exit": f"""(param $n i32) (result i32) (local $z i32)
+    block $out
+      loop $again
+        local.get $n br_if $out
+        {"local.get $z i32.const 3 i32.mul local.set $z " * 12}
+        br $again
+      end
+    end
+    local.get $n""",
+    "split": """(param $n i32) (result i32)
+    local.get $n i32.const 1 i32.eq
+    if (result i32)
+      local.get $n i32.const 0 i32.add
+    else
+      i32.const 4
+    end""",
+    "straight": f"""(param $n i32) (result i32)
+    local.get $n {"i32.const 1 i32.mul " * 22}""",
+}
+
+
+def short_model(shape, count):
+    z = 0
+    for j in range(count, 0, -1):
+        if shape == "take":
+            for _ in range(2):
+                z = ((z * 3 + j) & MASK) ^ 5
+            z = ((z * 7 + 1) & MASK) ^ 9
+        elif shape == "arms" and j & 1:
+            z = rotate(((((z * 3 + 1) & MASK) ^ 5) * 7 + 11) & MASK, 2)
+        elif shape == "arms":
+            z = rotate(((((z * 5 + 3) & MASK) ^ 9) * 3 + 13) & MASK, 3)
+        z = (z + 1) & MASK
+    return z
+
+
+def short_cases(iterations, source):
+    shapes = (
+        ("skip", "skip", " i32.const 0", (1, 2, 16)),
+        ("take", "skip", " i32.const 1", (1, 2, 16)),
+        ("arms", "arms", " i32.const 0", (1, 2, 16)),
+        ("small-arms", "small-arms", "", (1, 2, 16)),
+        ("small-take", "small-take", "", (1, 2, 16)),
+        ("early", "early", "", (1,)),
+        ("exit", "exit", "", (1,)),
+        ("split", "split", "", (1,)),
+        ("straight", "straight", "", (1,)),
+    )
+    cases = {}
+    module = ["(module"]
+    for shape, callee, extra, counts in shapes:
+        for count in counts:
+            name = f"{shape}-{count}" if len(counts) > 1 else shape
+            cases[name] = (iterations, short_model(shape, count) * iterations & MASK)
+            module.append(f"""  (func $c-{name} {SHORT_LOOPS[callee]})
+  (func (export "{name}") (param $i i32) (result i32) (local $out i32)
+    loop $next
+      local.get $out i32.const {count}{extra} call $c-{name}
+      i32.add local.set $out
+      local.get $i i32.const 1 i32.sub local.tee $i br_if $next
+    end
+    local.get $out)""")
+    source.write_text("\n".join(module) + ")\n", encoding="utf-8")
+    return cases
+
+
 def workload_args(cases, engine, flags):
     for name, (iterations, expected) in cases.items():
         repeats = 1
@@ -392,6 +527,11 @@ def main():
         help="Run only scalar load loops with up to 16384 iterations.",
     )
     workloads.add_argument(
+        "--short-loops",
+        action="store_true",
+        help="Run only callees that leave after 1, 2 or 16 loop iterations, an early exit or a branch.",
+    )
+    workloads.add_argument(
         "--sort-sizes",
         nargs="+",
         type=int,
@@ -468,6 +608,9 @@ def main():
     if args.load_loops:
         source = output / "loads.wat"
         cases = load_cases(args.iterations, seen, source)
+    elif args.short_loops:
+        source = output / "short.wat"
+        cases = short_cases(args.iterations, source)
     elif args.sort_sizes:
         source = HERE / "sort.wat"
         cases = sort_cases(args.sort_sizes, seen)

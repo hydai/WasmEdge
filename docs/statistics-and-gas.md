@@ -684,6 +684,32 @@ reads a previous element and each shift moves one element to the right.
 The reference counts a final comparison only if an element remains to
 the left. Accepted sizes range from 1 to 4,096.
 
+Use `--short-loops` for a module of callees that return after a short
+time. The tool saves the generated source as `short.wat`. Each export
+calls its own copy of one callee `--iterations` times and adds the
+results. A case with a number gives its callee 1, 2 or 16 iterations of
+the outer loop. The other cases pass 1. A length counts the instructions
+from `loop` through its matching `end`.
+
+| Case | Callee |
+| --- | --- |
+| `skip-N` | A nest of 41 instructions. A guard skips the inner loop and the code after it |
+| `take-N` | The same nest. The inner loop runs twice in each outer iteration |
+| `arms-N` | A loop of 45 instructions. Each iteration runs one of two arms of 14 instructions |
+| `small-arms-N` | A loop of 21 instructions. Each iteration runs the `else` arm of four instructions |
+| `small-take-N` | A loop of 16 instructions. Its inner loop runs twice in each outer iteration |
+| `early` | A loop of 13 instructions that exits at its first branch |
+| `exit` | A loop of 53 instructions that exits at its first branch |
+| `split` | One arm of an `if` with an `else`, without a loop |
+| `straight` | 45 instructions without a branch |
+
+```sh
+python3 utils/statistics/compare.py build/baseline build \
+  --short-loops --iterations 4096 --rounds 6 --samples 5 --tight-limit \
+  --engines jit lazy aot --profiles off stats gas all weighted \
+  --output build/short-loops
+```
+
 With `--tight-limit`, each build measures the gas for one call during
 warm-up. The runner sets the limit to that cost times the number of calls
 before each timed sample and verifies the final total. This allows each
