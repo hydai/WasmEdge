@@ -128,10 +128,12 @@ struct Compiler::CompileContext {
                              LLVM::Value Offset) noexcept;
   LLVM::Value loadGasWriters(LLVM::Builder &Builder,
                              LLVM::Value Total) noexcept;
+  enum class GasInlining { None, Exclusive, ExclusiveFixedCost, Both };
   LLVM::Value emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn,
                             LLVM::Value Total, LLVM::Value Limit,
                             LLVM::Value Cost, LLVM::BasicBlock Success,
-                            LLVM::BasicBlock Fail, bool InlineShared = false,
+                            LLVM::BasicBlock Fail,
+                            GasInlining Inline = GasInlining::None,
                             LLVM::Value Retries = {}) noexcept;
   void emitSharedCharge(LLVM::Builder &Builder, LLVM::Value Fn,
                         LLVM::Value Total, LLVM::Value Limit, LLVM::Value Cost,

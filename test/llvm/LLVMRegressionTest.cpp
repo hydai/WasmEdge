@@ -872,7 +872,7 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
   //   4.  Charge a loop in one batch per iteration.
   //   5.  Exit through the header or body with a value on the stack.
   //   6.  Share a budget across concurrent loop invocations.
-  //   7.  Reject overflow in the total or in the combined cost.
+  //   7.  Check the total and the batch cost at the 64-bit limit.
   //   8.  Check partial charges with a shared counter.
   //   9.  Retry weighted concurrent charges near the maximum total.
   //  10.  Mix short and long invocations on an exposed counter.
@@ -1011,9 +1011,12 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     auto *Global = VM.getActiveModule()->findGlobalExports("g");
     ASSERT_NE(Global, nullptr);
     const auto Run = [&](std::string_view Name, uint64_t Limit,
-                         uint32_t Arg = 3) {
+                         uint32_t Arg = 3, uint64_t Initial = 0) {
       Stats.clear();
       Stats.setCostLimit(Limit);
+      if (Initial) {
+        EXPECT_TRUE(Stats.addCost(Initial));
+      }
       Global->getValue().emplace<uint32_t>(0U);
       return VM.execute(Name, {ValVariant(Arg)}, {ValType(TypeCode::I32)});
     };
@@ -1146,6 +1149,32 @@ TEST(LLVMRegressionTest, LoopTailMetering) {
     EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
     EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX - 1);
     EXPECT_EQ(Stats.getInstrCount(), 13U);
+
+    // The inner multiply and write spend the last two units.
+    std::fill(Weights.begin(), Weights.end(), 0);
+    Weights[static_cast<uint16_t>(OpCode::I32__mul)] = 1;
+    Weights[static_cast<uint16_t>(OpCode::Global__set)] = 1;
+    ASSERT_TRUE(Run("nested", UINT64_MAX, 1, UINT64_MAX - 2));
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX);
+    EXPECT_EQ(Stats.getInstrCount(), 62U);
+    EXPECT_EQ(Global->getValue().get<uint32_t>(), 1U);
+
+    // Only the multiply fits when one unit remains.
+    Result = Run("nested", UINT64_MAX, 1, UINT64_MAX - 1);
+    ASSERT_FALSE(Result);
+    EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), UINT64_MAX);
+    EXPECT_EQ(Stats.getInstrCount(), 21U);
+    EXPECT_EQ(Global->getValue().get<uint32_t>(), 0U);
+
+    // The batch itself exceeds the maximum budget even with an empty counter.
+    Weights[static_cast<uint16_t>(OpCode::Global__set)] = UINT64_MAX;
+    Result = Run("nested", UINT64_MAX, 1);
+    ASSERT_FALSE(Result);
+    EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), 1U);
+    EXPECT_EQ(Stats.getInstrCount(), 21U);
+    EXPECT_EQ(Global->getValue().get<uint32_t>(), 0U);
 
     // A mutable reference keeps subsequent invocations on the shared path.
     std::fill(Weights.begin(), Weights.end(), 1);

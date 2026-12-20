@@ -152,7 +152,8 @@ Compiler::CompileContext::loadGasWriters(LLVM::Builder &Builder,
 LLVM::Value Compiler::CompileContext::emitGasCharge(
     LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
     LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
-    LLVM::BasicBlock Fail, bool InlineShared, LLVM::Value Retries) noexcept {
+    LLVM::BasicBlock Fail, GasInlining Inline, LLVM::Value Retries) noexcept {
+  const bool InlineShared = Inline == GasInlining::Both;
   using Budget = Statistics::ExecutionBudget;
   auto State = loadGasWriters(Builder, Total);
   if (InlineShared && GasMode == GasModule::Standalone) {
@@ -176,8 +177,13 @@ LLVM::Value Compiler::CompileContext::emitGasCharge(
   auto Old = Builder.createLoad(Int64Ty, Total);
   Old.setAlignment(8);
   Old.setOrdering(LLVMAtomicOrderingMonotonic);
-  auto New = Builder.createAdd(Builder.createZExt(Old, Int128Ty), Cost);
-  auto Fits = Builder.createICmpULE(New, Builder.createZExt(Limit, Int128Ty));
+  auto WideOld = Builder.createZExt(Old, Int128Ty);
+  auto New = Builder.createAdd(WideOld, Cost);
+  auto WideLimit = Builder.createZExt(Limit, Int128Ty);
+  auto Fits =
+      Inline == GasInlining::ExclusiveFixedCost
+          ? Builder.createICmpSLE(WideOld, Builder.createSub(WideLimit, Cost))
+          : Builder.createICmpULE(New, WideLimit);
   if (!CheckOwnerFirst) {
     Fits = Builder.createAnd(Alone, Fits);
   }

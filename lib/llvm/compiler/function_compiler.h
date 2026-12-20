@@ -90,7 +90,7 @@ private:
   GasBatch makeGasBatch(AST::InstrView Instrs) noexcept;
   LLVM::Value instructionCost(OpCode Code) noexcept;
   LLVM::Value recordGasOps(AST::InstrView Instrs) noexcept;
-  enum class GasInlining { None, Exclusive, Both };
+  using GasInlining = LLVM::Compiler::CompileContext::GasInlining;
   void emitMetering(LLVM::Value Size, LLVM::Value Cost, LLVM::Value Offset,
                     GasInlining Inline = GasInlining::None) noexcept;
   LLVM::Value batchCost(AST::InstrView Instrs) noexcept;

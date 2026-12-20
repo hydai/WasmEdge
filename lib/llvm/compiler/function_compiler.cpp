@@ -1488,7 +1488,9 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
                                                      : GasInlining::Exclusive;
   } else if (Batch.PrefixSize && !ControlStack.empty() &&
              ControlStack.back().Tail.Cost) {
-    Inline = GasInlining::Exclusive;
+    Inline = Batch.SplitExit && ControlStack.back().CostInsertionPoint
+                 ? GasInlining::ExclusiveFixedCost
+                 : GasInlining::Exclusive;
   } else if (GasRetries && IsLazyJIT && ControlStack.size() > 1 &&
              Instrs.size() > 1) {
     Inline = GasInlining::Exclusive;
@@ -1517,7 +1519,7 @@ void FunctionCompiler::emitMetering(LLVM::Value Size, LLVM::Value Cost,
     auto Retry = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_retry");
     Context.emitGasCharge(Builder, F.Fn, Context.getGas(Builder, ExecCtx),
                           Context.getGasLimit(Builder, ExecCtx), Cost, Done,
-                          Retry, Inline == GasInlining::Both, GasRetries);
+                          Retry, Inline, GasRetries);
     Builder.positionAtEnd(Retry);
   }
   const std::array Args{F.Fn.getFirstParam().getNextParam(),
