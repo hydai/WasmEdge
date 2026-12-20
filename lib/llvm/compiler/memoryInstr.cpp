@@ -347,7 +347,17 @@ void FunctionCompiler::compileLoadOp(unsigned MemoryIndex, uint64_t Offset,
   if constexpr (LLVM::kForceUnalignment) {
     Alignment = 0;
   }
-  auto Off = Builder.createZExt(stackPop(), Context.Int64Ty);
+  auto Address = stackPop();
+  auto Off = Builder.createZExt(Address, Context.Int64Ty);
+#if defined(__aarch64__) && LLVM_VERSION_MAJOR == 23
+  if (Context.MemoryAddrTypes[MemoryIndex].getIntegerBitWidth() == 32 &&
+      LLVMGetValueKind(Address.unwrap()) == LLVMInstructionValueKind) {
+    const auto Op = LLVMGetInstructionOpcode(Address.unwrap());
+    if (Op == LLVMMul || Op == LLVMShl) {
+      Off = Builder.createAnd(Off, LLContext.getInt64(UINT32_MAX));
+    }
+  }
+#endif
   boundsCheckMemory(MemoryIndex, Off, Offset,
                     LoadTy.getPrimitiveSizeInBits() / 8, Batch);
   if (Offset != 0) {
@@ -374,7 +384,17 @@ void FunctionCompiler::compileStoreOp(uint32_t MemoryIndex, uint64_t Offset,
     Alignment = 0;
   }
   auto V = stackPop();
-  auto Off = Builder.createZExt(stackPop(), Context.Int64Ty);
+  auto Address = stackPop();
+  auto Off = Builder.createZExt(Address, Context.Int64Ty);
+#if defined(__aarch64__) && LLVM_VERSION_MAJOR == 23
+  if (Context.MemoryAddrTypes[MemoryIndex].getIntegerBitWidth() == 32 &&
+      LLVMGetValueKind(Address.unwrap()) == LLVMInstructionValueKind) {
+    const auto Op = LLVMGetInstructionOpcode(Address.unwrap());
+    if (Op == LLVMMul || Op == LLVMShl) {
+      Off = Builder.createAnd(Off, LLContext.getInt64(UINT32_MAX));
+    }
+  }
+#endif
   boundsCheckMemory(MemoryIndex, Off, Offset,
                     LoadTy.getPrimitiveSizeInBits() / 8);
   if (Offset != 0) {

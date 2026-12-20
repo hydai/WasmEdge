@@ -1376,60 +1376,76 @@ TEST(LLVMRegressionTest, CountedScaledAddress) {
   // Test memory32 address arithmetic in unoptimized AOT code.
   //
   //   1.  Wrap the scaled index to zero before a store and a load.
-  //   2.  Trap on a store starting at the first byte past memory.
+  //   2.  Wrap a shifted index to zero before a store and a load.
+  //   3.  Trap on a store starting at the first byte past memory.
 
   // (module
   //   (memory 1)
   //   (func (export "access") (param i32) (result i32)
   //     local.get 0 i32.const 4 i32.mul i32.const 17 i32.store
-  //     local.get 0 i32.const 4 i32.mul i32.load))
-  const std::array<Byte, 61> Wasm{
-      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01,
-      0x60, 0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x05, 0x03,
-      0x01, 0x00, 0x01, 0x07, 0x0a, 0x01, 0x06, 0x61, 0x63, 0x63, 0x65,
-      0x73, 0x73, 0x00, 0x00, 0x0a, 0x16, 0x01, 0x14, 0x00, 0x20, 0x00,
-      0x41, 0x04, 0x6c, 0x41, 0x11, 0x36, 0x02, 0x00, 0x20, 0x00, 0x41,
-      0x04, 0x6c, 0x28, 0x02, 0x00, 0x0b};
+  //     local.get 0 i32.const 4 i32.mul i32.load)
+  //   (func (export "shift") (param i32) (result i32)
+  //     local.get 0 i32.const 2 i32.shl i32.const 17 i32.store
+  //     local.get 0 i32.const 2 i32.shl i32.load))
+  const std::array<Byte, 91> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60,
+      0x01, 0x7f, 0x01, 0x7f, 0x03, 0x03, 0x02, 0x00, 0x00, 0x05, 0x03, 0x01,
+      0x00, 0x01, 0x07, 0x12, 0x02, 0x06, 0x61, 0x63, 0x63, 0x65, 0x73, 0x73,
+      0x00, 0x00, 0x05, 0x73, 0x68, 0x69, 0x66, 0x74, 0x00, 0x01, 0x0a, 0x2b,
+      0x02, 0x14, 0x00, 0x20, 0x00, 0x41, 0x04, 0x6c, 0x41, 0x11, 0x36, 0x02,
+      0x00, 0x20, 0x00, 0x41, 0x04, 0x6c, 0x28, 0x02, 0x00, 0x0b, 0x14, 0x00,
+      0x20, 0x00, 0x41, 0x02, 0x74, 0x41, 0x11, 0x36, 0x02, 0x00, 0x20, 0x00,
+      0x41, 0x02, 0x74, 0x28, 0x02, 0x00, 0x0b};
 
-  Configure Conf;
-  Conf.getRuntimeConfigure().setRunMode(RunMode::AOT);
-  Conf.getStatisticsConfigure().setInstructionCounting(true);
-  Conf.getCompilerConfigure().setOptimizationLevel(
-      CompilerConfigure::OptimizationLevel::O0);
-  Conf.getCompilerConfigure().setOutputFormat(
-      CompilerConfigure::OutputFormat::Wasm);
-  const ScopedTempFile Artifact("CountedScaledAddress", ".wasm");
-  auto Mod = Loader::Loader(Conf).parseModule(Wasm);
-  ASSERT_TRUE(Mod);
-  ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
-  auto Data = LLVM::Compiler(Conf).compile(**Mod);
-  ASSERT_TRUE(Data);
-  ASSERT_TRUE(
-      LLVM::CodeGen(Conf).codegen(Wasm, std::move(*Data), Artifact.get()));
+  for (bool Count : {false, true}) {
+    SCOPED_TRACE(Count);
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(RunMode::AOT);
+    Conf.getStatisticsConfigure().setInstructionCounting(Count);
+    Conf.getCompilerConfigure().setOptimizationLevel(
+        CompilerConfigure::OptimizationLevel::O0);
+    Conf.getCompilerConfigure().setOutputFormat(
+        CompilerConfigure::OutputFormat::Wasm);
+    const ScopedTempFile Artifact("CountedScaledAddress", ".wasm");
+    auto Mod = Loader::Loader(Conf).parseModule(Wasm);
+    ASSERT_TRUE(Mod);
+    ASSERT_TRUE(Validator::Validator(Conf).validate(**Mod));
+    auto Data = LLVM::Compiler(Conf).compile(**Mod);
+    ASSERT_TRUE(Data);
+    ASSERT_TRUE(
+        LLVM::CodeGen(Conf).codegen(Wasm, std::move(*Data), Artifact.get()));
 
-  VM::VM VM(Conf);
-  ASSERT_TRUE(VM.loadWasm(Artifact.get()));
-  ASSERT_TRUE(VM.validate());
-  ASSERT_TRUE(VM.instantiate());
-  const auto *Func = VM.getActiveModule()->findFuncExports("access");
-  ASSERT_NE(Func, nullptr);
-  ASSERT_TRUE(Func->isCompiledFunction());
-  auto &Stats = VM.getStatistics();
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.loadWasm(Artifact.get()));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto *Func = VM.getActiveModule()->findFuncExports("access");
+    ASSERT_NE(Func, nullptr);
+    ASSERT_TRUE(Func->isCompiledFunction());
+    auto &Stats = VM.getStatistics();
 
-  // The high bits of the product do not contribute to the address.
-  auto Wrapped =
-      VM.execute("access", {ValVariant(0x40000000U)}, {ValType(TypeCode::I32)});
-  ASSERT_TRUE(Wrapped);
-  EXPECT_EQ((*Wrapped)[0].first.get<uint32_t>(), 17U);
-  EXPECT_EQ(Stats.getInstrCount(), 10U);
+    // The high bits of the product do not contribute to the address.
+    auto Wrapped = VM.execute("access", {ValVariant(0x40000000U)},
+                              {ValType(TypeCode::I32)});
+    ASSERT_TRUE(Wrapped);
+    EXPECT_EQ((*Wrapped)[0].first.get<uint32_t>(), 17U);
+    EXPECT_EQ(Stats.getInstrCount(), Count ? 10U : 0U);
 
-  // The failing store counts, and the following load does not run.
-  Stats.clear();
-  auto Past =
-      VM.execute("access", {ValVariant(16384U)}, {ValType(TypeCode::I32)});
-  ASSERT_FALSE(Past);
-  EXPECT_EQ(Past.error(), ErrCode::Value::MemoryOutOfBounds);
-  EXPECT_EQ(Stats.getInstrCount(), 5U);
+    Stats.clear();
+    auto Shifted = VM.execute("shift", {ValVariant(0x40000000U)},
+                              {ValType(TypeCode::I32)});
+    ASSERT_TRUE(Shifted);
+    EXPECT_EQ((*Shifted)[0].first.get<uint32_t>(), 17U);
+    EXPECT_EQ(Stats.getInstrCount(), Count ? 10U : 0U);
+
+    // The failing store counts, and the following load does not run.
+    Stats.clear();
+    auto Past =
+        VM.execute("access", {ValVariant(16384U)}, {ValType(TypeCode::I32)});
+    ASSERT_FALSE(Past);
+    EXPECT_EQ(Past.error(), ErrCode::Value::MemoryOutOfBounds);
+    EXPECT_EQ(Stats.getInstrCount(), Count ? 5U : 0U);
+  }
 }
 
 TEST(LLVMRegressionTest, CountedMemoryLoops) {

@@ -1947,14 +1947,8 @@ public:
                               const char *Features, LLVMCodeGenOptLevel Level,
                               LLVMRelocMode Reloc,
                               LLVMCodeModel CodeModel) noexcept {
-    auto TM = LLVMCreateTargetMachine(T.unwrap(), Triple, CPU, Features, Level,
-                                      Reloc, CodeModel);
-#if defined(__aarch64__) && LLVM_VERSION_MAJOR == 23
-    if (TM && Level == LLVMCodeGenLevelNone) {
-      LLVMSetTargetMachineGlobalISel(TM, false);
-    }
-#endif
-    return TM;
+    return LLVMCreateTargetMachine(T.unwrap(), Triple, CPU, Features, Level,
+                                   Reloc, CodeModel);
   }
 
 #if LLVM_VERSION_MAJOR < 16
