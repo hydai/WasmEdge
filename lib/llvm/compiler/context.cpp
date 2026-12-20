@@ -257,42 +257,16 @@ void Compiler::CompileContext::emitSharedCharge(
 #if WASMEDGE_OS_MACOS && defined(__aarch64__)
   auto First = Attempt(LoadTotal());
   auto Miss = LLVM::BasicBlock::create(LLContext, Fn, "gas_miss");
-  auto Wait = LLVM::BasicBlock::create(LLContext, Fn, "gas_backoff");
-  auto Reload = LLVM::BasicBlock::create(LLContext, Fn, "gas_reload");
   Builder.createCondBr(
       Builder.createLikely(Builder.createExtractValue(First, 1)), Success,
       Miss);
   Builder.positionAtEnd(Miss);
-  using Budget = Statistics::ExecutionBudget;
-  constexpr auto Policy = Budget::CompiledBackoff;
-  auto Remaining = Builder.createLoad(Int32Ty, Retries);
-  auto Exhausted = Builder.createIsNull(Remaining);
-  auto Writers = Builder.createAnd(loadGasWriters(Builder, Total),
-                                   LLContext.getInt64(Budget::WriterMask));
-  auto Pair = Builder.createICmpULE(Writers, LLContext.getInt64(2));
-  auto Sustained =
-      Builder.createSelect(Pair, LLContext.getInt32(Budget::PairYields),
-                           LLContext.getInt32(Budget::MaxYields));
-  auto Delay = Builder.createSelect(Exhausted, Sustained,
-                                    LLContext.getInt32(Policy.Yields));
-  auto Decreased = Builder.createSub(Remaining, LLContext.getInt32(1));
-  Builder.createStore(Builder.createSelect(Exhausted, Remaining, Decreased),
-                      Retries);
-  auto ShouldWait =
-      Builder.createICmpULE(Remaining, LLContext.getInt32(Policy.Delayed));
-  Builder.createCondBr(ShouldWait, Wait, Reload);
-  Builder.positionAtEnd(Wait);
-  auto Left = Builder.createPHI(Int32Ty);
-  Left.addIncoming(Delay, Miss);
-  Builder.createIntrinsic(LLVM::Core::AArch64Hint, {}, {LLContext.getInt32(1)});
-  auto Next = Builder.createSub(Left, LLContext.getInt32(1));
-  Left.addIncoming(Next, Wait);
-  Builder.createCondBr(Builder.createIsNull(Next), Reload, Wait);
-  Builder.positionAtEnd(Reload);
+  auto Initial = Builder.createCall(GasBackoff, {Total, Retries});
+#else
+  auto Initial = LoadTotal();
 #endif
 
   auto Entry = Builder.getInsertBlock();
-  auto Initial = LoadTotal();
   auto Check = LLVM::BasicBlock::create(LLContext, Fn, "gas_check");
   Builder.createBr(Check);
   Builder.positionAtEnd(Check);
@@ -324,7 +298,6 @@ void Compiler::CompileContext::declareGasCharge(GasModule Kind) noexcept {
     Func.Fn.addFnAttr(NoStackArgProbe);
     Func.Fn.addFnAttr(StrictFP);
     Func.Fn.addFnAttr(UWTable);
-    Func.Fn.addFnAttr(NoInline);
   };
   const std::array Params{ExecCtxPtrTy, Int128Ty, OpsTy,
                           Int64Ty,      Int64Ty,  Int32PtrTy};
@@ -336,9 +309,18 @@ void Compiler::CompileContext::declareGasCharge(GasModule Kind) noexcept {
           LLVM::Type::getFunctionType(
               VoidTy, Span<const LLVM::Type>(Params).first(Arity)),
           "charge_gas");
+  ChargeGas.Fn.addFnAttr(NoInline);
   Declare(SumGas,
           LLVM::Type::getFunctionType(Int128Ty, {ExecCtxPtrTy, OpsTy, Int64Ty}),
           "sum_gas");
+  SumGas.Fn.addFnAttr(NoInline);
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+  if (Local) {
+    Declare(GasBackoff,
+            LLVM::Type::getFunctionType(Int64Ty, {Int64PtrTy, Int32PtrTy}),
+            "gas_backoff");
+  }
+#endif
 }
 
 LLVM::Value Compiler::CompileContext::emitGasOps() noexcept {
@@ -359,8 +341,59 @@ Compiler::CompileContext::gasOpsArgument(LLVM::Builder &Builder,
   return Builder.createInBoundsGEP1(Int16Ty, Base, Offset);
 }
 
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+void Compiler::CompileContext::compileGasBackoff() noexcept {
+  LLVM::Builder Builder(LLContext);
+  auto Fn = GasBackoff.Fn;
+  if (Fn.hasMultipleUses()) {
+    Fn.addFnAttr(NoInline);
+  }
+  auto Total = Fn.getFirstParam();
+  auto Retries = Total.getNextParam();
+  auto Miss = LLVM::BasicBlock::create(LLContext, Fn, "entry");
+  auto Wait = LLVM::BasicBlock::create(LLContext, Fn, "gas_backoff");
+  auto Reload = LLVM::BasicBlock::create(LLContext, Fn, "gas_reload");
+  Builder.positionAtEnd(Miss);
+  using Budget = Statistics::ExecutionBudget;
+  constexpr auto Policy = Budget::CompiledBackoff;
+  auto Remaining = Builder.createLoad(Int32Ty, Retries);
+  auto Exhausted = Builder.createIsNull(Remaining);
+  auto Writers = Builder.createAnd(loadGasWriters(Builder, Total),
+                                   LLContext.getInt64(Budget::WriterMask));
+  auto Pair = Builder.createICmpULE(Writers, LLContext.getInt64(2));
+  auto Sustained =
+      Builder.createSelect(Pair, LLContext.getInt32(Budget::PairYields),
+                           LLContext.getInt32(Budget::MaxYields));
+  auto Delay = Builder.createSelect(Exhausted, Sustained,
+                                    LLContext.getInt32(Policy.Yields));
+  auto Decreased = Builder.createSub(Remaining, LLContext.getInt32(1));
+  Builder.createStore(Builder.createSelect(Exhausted, Remaining, Decreased),
+                      Retries);
+  auto ShouldWait =
+      Builder.createICmpULE(Remaining, LLContext.getInt32(Policy.Delayed));
+  Builder.createCondBr(ShouldWait, Wait, Reload);
+  Builder.positionAtEnd(Wait);
+  auto Left = Builder.createPHI(Int32Ty);
+  Left.addIncoming(Delay, Miss);
+  Builder.createIntrinsic(LLVM::Core::AArch64Hint, {}, {LLContext.getInt32(1)});
+  auto Next = Builder.createSub(Left, LLContext.getInt32(1));
+  Left.addIncoming(Next, Wait);
+  Builder.createCondBr(Builder.createIsNull(Next), Reload, Wait);
+  Builder.positionAtEnd(Reload);
+  auto Current = Builder.createLoad(Int64Ty, Total);
+  Current.setAlignment(8);
+  Current.setOrdering(LLVMAtomicOrderingMonotonic);
+  Builder.createRet(Current);
+}
+#endif
+
 void Compiler::CompileContext::compileGasCharge(
     bool CountInstructions) noexcept {
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+  if (GasBackoff.Fn) {
+    compileGasBackoff();
+  }
+#endif
   const auto Codes =
       GasMode == GasModule::Standalone ? emitGasOps() : LLVM::Value{};
   LLVM::Builder Builder(LLContext);

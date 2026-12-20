@@ -892,6 +892,10 @@ public:
   Value getNextGlobal() noexcept { return LLVMGetNextGlobal(Ref); }
   Value getNextFunction() noexcept { return LLVMGetNextFunction(Ref); }
   bool isDeclaration() const noexcept { return LLVMIsDeclaration(Ref) != 0; }
+  bool hasMultipleUses() const noexcept {
+    auto First = LLVMGetFirstUse(Ref);
+    return First && LLVMGetNextUse(First);
+  }
   unsigned int countBasicBlocks() noexcept { return LLVMCountBasicBlocks(Ref); }
 
   Type getType() const noexcept { return LLVMTypeOf(Ref); }
