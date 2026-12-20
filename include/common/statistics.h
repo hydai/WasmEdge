@@ -244,10 +244,17 @@ private:
               uint32_t *Retries) noexcept {
     const uint32_t Delay =
         Retries ? Policy.delay(*Retries, Shared.Writers) : 4096;
+    if (Delay) {
+      waitForRetry(Delay);
+    }
+    return chargeShared(Shared.Total, Limit, Cost);
+  }
+
+  [[gnu::noinline, gnu::aligned(16)]] static void
+  waitForRetry(uint32_t Delay) noexcept {
     for (uint32_t I = 0; I < Delay; ++I) {
       __yield();
     }
-    return chargeShared(Shared.Total, Limit, Cost);
   }
 #else
   bool charge(uint64_t Cost, uint32_t * = nullptr) noexcept {
