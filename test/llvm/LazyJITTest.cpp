@@ -431,6 +431,76 @@ TEST(LazyJITTest, Execution) {
   }
 }
 
+TEST(LazyJITTest, GasAcrossBatches) {
+  // Test weighted charges across lazy compilation batches.
+  //
+  //   1.  Reject the final end of the first function.
+  //   2.  Reject the multiply in a second batch at the same limit.
+  //   3.  Change the weights and call both cached functions again.
+
+  using Level = CompilerConfigure::OptimizationLevel;
+  for (auto Opt : {Level::O0, Level::O3}) {
+    SCOPED_TRACE(static_cast<int>(Opt));
+    for (bool Count : {false, true}) {
+      SCOPED_TRACE(Count);
+      Configure Conf;
+      Conf.getRuntimeConfigure().setRunMode(RunMode::LazyJIT);
+      Conf.getCompilerConfigure().setOptimizationLevel(Opt);
+      Conf.getStatisticsConfigure().setCostMeasuring(true);
+      Conf.getStatisticsConfigure().setInstructionCounting(Count);
+      VM::VM VM(Conf);
+      ASSERT_TRUE(VM.loadWasm(SimpleWasm));
+      ASSERT_TRUE(VM.validate());
+      ASSERT_TRUE(VM.instantiate());
+
+      auto &Stats = VM.getStatistics();
+      auto Weights = Stats.getCostTable();
+      Weights[static_cast<uint16_t>(OpCode::Local__get)] = 2;
+      Weights[static_cast<uint16_t>(OpCode::I32__add)] = 3;
+      Weights[static_cast<uint16_t>(OpCode::I32__mul)] = 7;
+      Weights[static_cast<uint16_t>(OpCode::End)] = 1;
+      Stats.setCostLimit(7);
+      const auto Run = [&](std::string_view Name) {
+        Stats.clear();
+        return VM.execute(Name, {ValVariant(10U), ValVariant(5U)},
+                          {ValType(TypeCode::I32), ValType(TypeCode::I32)});
+      };
+
+      // The addition fits but its end does not.
+      auto Result = Run("add");
+      ASSERT_FALSE(Result);
+      EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+      EXPECT_EQ(Stats.getTotalCost(), 7U);
+      EXPECT_EQ(Stats.getInstrCount(), Count ? 4U : 0U);
+      EXPECT_EQ(VM.getLazyCompiledFuncCount(), 1U);
+
+      // Only the two local reads fit.
+      Result = Run("mul");
+      ASSERT_FALSE(Result);
+      EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+      EXPECT_EQ(Stats.getTotalCost(), 4U);
+      EXPECT_EQ(Stats.getInstrCount(), Count ? 3U : 0U);
+      EXPECT_EQ(VM.getLazyCompiledFuncCount(), 2U);
+
+      // Revisit the first batch after the second has been linked.
+      Weights[static_cast<uint16_t>(OpCode::I32__add)] = 8;
+      Weights[static_cast<uint16_t>(OpCode::I32__mul)] = 2;
+      Result = Run("add");
+      ASSERT_FALSE(Result);
+      EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+      EXPECT_EQ(Stats.getTotalCost(), 4U);
+      EXPECT_EQ(Stats.getInstrCount(), Count ? 3U : 0U);
+      Result = Run("mul");
+      ASSERT_TRUE(Result);
+      ASSERT_EQ(Result->size(), 1U);
+      EXPECT_EQ((*Result)[0].first.get<uint32_t>(), 50U);
+      EXPECT_EQ(Stats.getTotalCost(), 7U);
+      EXPECT_EQ(Stats.getInstrCount(), Count ? 4U : 0U);
+      EXPECT_EQ(VM.getLazyCompiledFuncCount(), 2U);
+    }
+  }
+}
+
 TEST(LazyJITTest, EagerVsLazyMatch) {
   // Test the eager JIT against the lazy JIT.
   //

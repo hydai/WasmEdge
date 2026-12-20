@@ -118,7 +118,12 @@ struct Compiler::CompileContext {
   LLVM::FunctionCallee ChargeGas;
   LLVM::FunctionCallee SumGas;
   std::vector<uint16_t> GasOps;
-  void declareGasCharge() noexcept;
+  LLVM::Value GasOpsBase;
+  enum class GasModule { Standalone, Infrastructure, Batch };
+  void declareGasCharge(GasModule Kind) noexcept;
+  LLVM::Value emitGasOps() noexcept;
+  LLVM::Value gasOpsArgument(LLVM::Builder &Builder,
+                             LLVM::Value Offset) noexcept;
   LLVM::Value loadGasWriters(LLVM::Builder &Builder,
                              LLVM::Value Total) noexcept;
   LLVM::Value emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn,

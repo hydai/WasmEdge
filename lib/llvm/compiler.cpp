@@ -258,6 +258,9 @@ Expect<Data> Compiler::compile(const AST::Module &Module) noexcept {
   compileSections(Module, false);
   // Compile all function bodies.
   const auto DefinedCount = Module.getDefinedFuncCount();
+  if (Conf.getStatisticsConfigure().isCostMeasuring() && DefinedCount != 0) {
+    Context->declareGasCharge(CompileContext::GasModule::Standalone);
+  }
   for (uint32_t I = 0; I < DefinedCount; ++I) {
     EXPECTED_TRY(compileFunctionBody(I));
   }
@@ -682,10 +685,6 @@ Expect<void> Compiler::compileFunctionBody(uint32_t LocalFuncIndex) noexcept {
                                             return false;
                                           }
                                         });
-  if (Conf.getStatisticsConfigure().isCostMeasuring() &&
-      !Context->ChargeGas.Fn) {
-    Context->declareGasCharge();
-  }
   FunctionCompiler FC(*Context, F, Locals, Type.second.size(),
                       Conf.getCompilerConfigure().isInterruptible(),
                       Conf.getStatisticsConfigure().isInstructionCounting(),
@@ -722,6 +721,19 @@ LLVM::Compiler::compileInfrastructure(const AST::Module &Module) noexcept {
   compileSections(Module, false);
   // Compile ExportSection
   compile(Module.getExportSection());
+
+  if (Conf.getStatisticsConfigure().isCostMeasuring() &&
+      Module.getDefinedFuncCount() != 0) {
+    Context->declareGasCharge(CompileContext::GasModule::Infrastructure);
+    LLVM::Value NativeCharge;
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+    using Budget = Statistics::ExecutionBudget;
+    NativeCharge = LLContext.getInt64(reinterpret_cast<uintptr_t>(
+        &Budget::chargeCounter<Budget::CompiledBackoff>));
+#endif
+    Context->compileGasCharge(
+        Conf.getStatisticsConfigure().isInstructionCounting(), NativeCharge);
+  }
 
   // Set initializer for constant value
   Context->finalizeIntrinsicsTable();
@@ -773,19 +785,15 @@ Compiler::compileFunctions(Data &&LLData, const AST::Module &Module,
   // infrastructure module, then declare the functions and compile the
   // requested bodies.
   compileSections(Module, true);
+  if (Conf.getStatisticsConfigure().isCostMeasuring()) {
+    Context->declareGasCharge(CompileContext::GasModule::Batch);
+  }
 
   for (uint32_t FuncIndex : Sorted) {
     EXPECTED_TRY(compileFunctionBody(FuncIndex));
   }
-  if (Context->ChargeGas.Fn) {
-    LLVM::Value NativeCharge;
-#if WASMEDGE_OS_MACOS && defined(__aarch64__)
-    using Budget = Statistics::ExecutionBudget;
-    NativeCharge = LLContext.getInt64(reinterpret_cast<uintptr_t>(
-        &Budget::chargeCounter<Budget::CompiledBackoff>));
-#endif
-    Context->compileGasCharge(
-        Conf.getStatisticsConfigure().isInstructionCounting(), NativeCharge);
+  if (Context->GasOpsBase) {
+    Context->GasOpsBase.setInitializer(Context->emitGasOps());
   }
 
   spdlog::info("[lazy-jit]: verify batch ({} funcs) start"sv, Sorted.size());

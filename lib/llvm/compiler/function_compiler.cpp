@@ -1342,9 +1342,11 @@ FunctionCompiler::makeGasBatch(AST::InstrView Instrs) noexcept {
     constexpr size_t MinOutlinedSize = 4;
     if (Code == OpCode::Loop && Ops.size() >= MinOutlinedSize) {
       return Builder.createCall(
-          Context.SumGas, {F.Fn.getFirstParam().getNextParam(),
-                           Builder.createAdd(Offset, LLContext.getInt64(Skip)),
-                           LLContext.getInt64(Ops.size())});
+          Context.SumGas,
+          {F.Fn.getFirstParam().getNextParam(),
+           Context.gasOpsArgument(
+               Builder, Builder.createAdd(Offset, LLContext.getInt64(Skip))),
+           LLContext.getInt64(Ops.size())});
     }
     return batchCost(Ops);
   };
@@ -1452,7 +1454,8 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
     Builder.positionAtEnd(Exit);
     auto Length = IncludeTail(LLContext.getInt64(Batch.PrefixSize), TailSize);
     auto Sum = Builder.createCall(
-        Context.SumGas, {F.Fn.getFirstParam().getNextParam(), Offset, Length});
+        Context.SumGas, {F.Fn.getFirstParam().getNextParam(),
+                         Context.gasOpsArgument(Builder, Offset), Length});
     emitMetering(Length, Sum, Offset);
     Builder.createBr(Done);
     Builder.positionAtEnd(Next);
@@ -1505,7 +1508,7 @@ void FunctionCompiler::emitMetering(LLVM::Value Size, LLVM::Value Cost,
   }
   const std::array Args{F.Fn.getFirstParam().getNextParam(),
                         Cost,
-                        Offset,
+                        Context.gasOpsArgument(Builder, Offset),
                         Size,
                         Count,
                         GasRetries};

@@ -278,18 +278,25 @@ void Compiler::CompileContext::emitSharedCharge(
       Check);
 }
 
-void Compiler::CompileContext::declareGasCharge() noexcept {
-  auto Declare = [this](LLVM::FunctionCallee &Func, LLVM::Type Ty,
-                        const char *Name) {
+void Compiler::CompileContext::declareGasCharge(GasModule Kind) noexcept {
+  const bool Local = Kind == GasModule::Standalone;
+  const auto Linkage = Local ? LLVMPrivateLinkage : LLVMExternalLinkage;
+  const auto OpsTy = Local ? Int64Ty : Int16Ty.getPointerTo();
+  if (Kind == GasModule::Batch) {
+    GasOpsBase = LLModule.get().addGlobal(OpsTy, true, LLVMPrivateLinkage, {},
+                                          "gas_ops_base");
+  }
+  auto Declare = [this, Linkage, Local](LLVM::FunctionCallee &Func,
+                                        LLVM::Type Ty, const char *Name) {
     Func.Ty = Ty;
-    Func.Fn = LLModule.get().addFunction(Ty, LLVMPrivateLinkage, Name);
-    Func.Fn.setDSOLocal(true);
+    Func.Fn = LLModule.get().addFunction(Ty, Linkage, Name);
+    Func.Fn.setDSOLocal(Local);
     Func.Fn.addFnAttr(NoStackArgProbe);
     Func.Fn.addFnAttr(StrictFP);
     Func.Fn.addFnAttr(UWTable);
     Func.Fn.addFnAttr(NoInline);
   };
-  const std::array Params{ExecCtxPtrTy, Int128Ty, Int64Ty,
+  const std::array Params{ExecCtxPtrTy, Int128Ty, OpsTy,
                           Int64Ty,      Int64Ty,  Int32PtrTy};
   auto Arity = Params.size();
   if constexpr (Statistics::ExecutionBudget::CompiledBackoff.retries() == 0) {
@@ -299,23 +306,40 @@ void Compiler::CompileContext::declareGasCharge() noexcept {
           LLVM::Type::getFunctionType(
               VoidTy, Span<const LLVM::Type>(Params).first(Arity)),
           "charge_gas");
-  Declare(
-      SumGas,
-      LLVM::Type::getFunctionType(Int128Ty, {ExecCtxPtrTy, Int64Ty, Int64Ty}),
-      "sum_gas");
+  Declare(SumGas,
+          LLVM::Type::getFunctionType(Int128Ty, {ExecCtxPtrTy, OpsTy, Int64Ty}),
+          "sum_gas");
 }
 
-void Compiler::CompileContext::compileGasCharge(
-    bool CountInstructions, LLVM::Value NativeCharge) noexcept {
+LLVM::Value Compiler::CompileContext::emitGasOps() noexcept {
   auto Data = LLVM::Value::getConstArray16(LLContext, GasOps);
   auto Codes = LLModule.get().addGlobal(Data.getType(), true,
                                         LLVMPrivateLinkage, Data, "gas_ops");
   LLVM::Builder Builder(LLContext);
+  return Builder.createConstInBoundsGEP2_64(Data.getType(), Codes, 0, 0);
+}
+
+LLVM::Value
+Compiler::CompileContext::gasOpsArgument(LLVM::Builder &Builder,
+                                         LLVM::Value Offset) noexcept {
+  if (!GasOpsBase) {
+    return Offset;
+  }
+  auto Base = Builder.createLoad(Int16Ty.getPointerTo(), GasOpsBase);
+  return Builder.createInBoundsGEP1(Int16Ty, Base, Offset);
+}
+
+void Compiler::CompileContext::compileGasCharge(
+    bool CountInstructions, LLVM::Value NativeCharge) noexcept {
+  const auto Codes = ChargeGas.Fn.getLinkage() == LLVMPrivateLinkage
+                         ? emitGasOps()
+                         : LLVM::Value{};
+  LLVM::Builder Builder(LLContext);
   auto LoadCost = [&](LLVM::Value Exec, LLVM::Value Offset, LLVM::Value Index) {
-    auto Code = Builder.createLoad(
-        Int16Ty,
-        Builder.createInBoundsGEP2(Data.getType(), Codes, LLContext.getInt64(0),
-                                   Builder.createAdd(Offset, Index)));
+    auto Addr = Codes ? Builder.createInBoundsGEP1(
+                            Int16Ty, Codes, Builder.createAdd(Offset, Index))
+                      : Builder.createInBoundsGEP1(Int16Ty, Offset, Index);
+    auto Code = Builder.createLoad(Int16Ty, Addr);
     auto Ptr = Builder.createInBoundsGEP2(
         LLVM::Type::getArrayType(Int64Ty, UINT16_MAX + 1),
         getCostTable(Builder, Exec), LLContext.getInt64(0),
