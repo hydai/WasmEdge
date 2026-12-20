@@ -7,6 +7,7 @@
 #include "llvm.h"
 
 #include "aot/version.h"
+#include "common/defines.h"
 #include "system/allocator.h"
 
 #include <cstdint>
@@ -117,7 +118,6 @@ struct Compiler::CompileContext {
   LLVM::FunctionCallee Trap;
   LLVM::FunctionCallee ChargeGas;
   LLVM::FunctionCallee SumGas;
-  LLVM::FunctionCallee GasBackoff;
   std::vector<uint16_t> GasOps;
   LLVM::Value GasOpsBase;
   enum class GasModule { Standalone, Infrastructure, Batch };
@@ -131,18 +131,18 @@ struct Compiler::CompileContext {
                                LLVM::Value Slot) noexcept;
   LLVM::Value loadGasWriters(LLVM::Builder &Builder,
                              LLVM::Value Total) noexcept;
-  enum class GasInlining { None, Exclusive, ExclusiveFixedCost, Both };
-  LLVM::Value emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn,
-                            LLVM::Value Total, LLVM::Value Limit,
-                            LLVM::Value Cost, LLVM::BasicBlock Success,
-                            LLVM::BasicBlock Fail,
-                            GasInlining Inline = GasInlining::None,
-                            LLVM::Value Retries = {}) noexcept;
-  void emitSharedCharge(LLVM::Builder &Builder, LLVM::Value Fn,
-                        LLVM::Value Total, LLVM::Value Limit, LLVM::Value Cost,
-                        LLVM::BasicBlock Success, LLVM::BasicBlock Fail,
-                        LLVM::Value Retries) noexcept;
-  void compileGasBackoff() noexcept;
+  /// LazyJIT inlines the exclusive check of a nested batch on the one platform
+  /// where it was measured.
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+  static constexpr bool InlineNestedLazyBatches = true;
+#else
+  static constexpr bool InlineNestedLazyBatches = false;
+#endif
+  enum class GasInlining { None, Exclusive, ExclusiveFixedCost };
+  void emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
+                     LLVM::Value Limit, LLVM::Value Cost,
+                     LLVM::BasicBlock Success, LLVM::BasicBlock Fail,
+                     GasInlining Inline = GasInlining::None) noexcept;
   void compileGasCharge(bool CountInstructions) noexcept;
   CompileContext(LLVM::Context C, LLVM::Module &M,
                  bool IsGenericBinary) noexcept;

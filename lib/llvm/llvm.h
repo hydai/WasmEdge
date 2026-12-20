@@ -205,7 +205,6 @@ public:
   static inline unsigned int X86XOpVPHAddWD = 0;
 #endif
 #if defined(__aarch64__)
-  static inline unsigned int AArch64Hint = 0;
   static inline unsigned int AArch64NeonFRIntN = 0;
   static inline unsigned int AArch64NeonSAddLP = 0;
   static inline unsigned int AArch64NeonSQRDMulH = 0;
@@ -303,7 +302,6 @@ private:
     X86XOpVPHAddWD = getIntrinsicID("llvm.x86.xop.vphaddwd"sv);
 #endif
 #if defined(__aarch64__)
-    AArch64Hint = getIntrinsicID("llvm.aarch64.hint"sv);
     AArch64NeonFRIntN = getIntrinsicID("llvm.aarch64.neon.frintn"sv);
     AArch64NeonSAddLP = getIntrinsicID("llvm.aarch64.neon.saddlp"sv);
     AArch64NeonSQRDMulH = getIntrinsicID("llvm.aarch64.neon.sqrdmulh"sv);
@@ -892,10 +890,6 @@ public:
   Value getNextGlobal() noexcept { return LLVMGetNextGlobal(Ref); }
   Value getNextFunction() noexcept { return LLVMGetNextFunction(Ref); }
   bool isDeclaration() const noexcept { return LLVMIsDeclaration(Ref) != 0; }
-  bool hasMultipleUses() const noexcept {
-    auto First = LLVMGetFirstUse(Ref);
-    return First && LLVMGetNextUse(First);
-  }
   unsigned int countBasicBlocks() noexcept { return LLVMCountBasicBlocks(Ref); }
 
   Type getType() const noexcept { return LLVMTypeOf(Ref); }

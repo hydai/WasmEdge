@@ -1055,6 +1055,9 @@ public:
                              const Runtime::Instance::ModuleInstance *ModInst,
                              ValVariant *Out, const uint32_t PopPayload,
                              const uint32_t NeedRef) noexcept;
+  /// Returns 1 when the charge is accepted and 0 when it is refused.
+  Expect<uint32_t> proxyChargeGas(Runtime::StackManager &StackMgr,
+                                  const uint64_t Cost) noexcept;
   /// @}
 
   /// Callbacks for compiled modules

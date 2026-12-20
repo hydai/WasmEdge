@@ -286,7 +286,6 @@ private:
   std::vector<std::pair<LLVM::Type, LLVM::Value>> Local;
   std::vector<LLVM::Value> Stack;
   LLVM::Value LocalInstrCount = nullptr;
-  LLVM::Value GasRetries = nullptr;
   LLVM::Value GasSum = nullptr;
   LLVM::Value UnitCosts = nullptr;
   // Entry-block slot reused by every call that resolves its callee at runtime.

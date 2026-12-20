@@ -3,7 +3,6 @@
 
 #include "compiler/function_compiler.h"
 
-#include "common/statistics.h"
 #include "runtime/instance/function.h"
 
 #include <algorithm>
@@ -47,11 +46,6 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
     if (InstructionCounting) {
       LocalInstrCount = Builder.createAlloca(Context.Int64Ty);
     }
-    if constexpr (Statistics::ExecutionBudget::CompiledBackoff.retries() != 0) {
-      if (Context.ChargeGas.Fn) {
-        GasRetries = Builder.createAlloca(Context.Int32Ty);
-      }
-    }
     if (Context.ChargeGas.Fn && !Context.SumGas.Fn) {
       GasSum = Builder.createAlloca(Context.Int128Ty);
     }
@@ -75,12 +69,6 @@ FunctionCompiler::FunctionCompiler(LLVM::Compiler::CompileContext &Context,
 
     if (LocalInstrCount) {
       Builder.createStore(LLContext.getInt64(0), LocalInstrCount);
-    }
-    if (GasRetries) {
-      Builder.createStore(
-          LLContext.getInt32(
-              Statistics::ExecutionBudget::CompiledBackoff.retries()),
-          GasRetries);
     }
     auto LocalIt = Local.begin();
     for (LLVM::Value Arg = F.Fn.getFirstParam().getNextParam().getNextParam();
@@ -1523,17 +1511,14 @@ void FunctionCompiler::accountInstructions(const GasBatch &Batch,
   Cost = IncludeTail(Cost, Tail.Cost);
   auto Inline = GasInlining::None;
   if (Instrs.front().getOpCode() == OpCode::Loop) {
-    const bool WholeLoop =
-        !Batch.PrefixSize && Instrs.front().getJumpEnd() == Instrs.size();
-    Inline = WholeLoop && (!IsLazyJIT || GasRetries) ? GasInlining::Both
-                                                     : GasInlining::Exclusive;
+    Inline = GasInlining::Exclusive;
   } else if (Batch.PrefixSize && !ControlStack.empty() &&
              ControlStack.back().Tail.Cost) {
     Inline = Batch.SplitExit && ControlStack.back().CostInsertionPoint
                  ? GasInlining::ExclusiveFixedCost
                  : GasInlining::Exclusive;
-  } else if (GasRetries && IsLazyJIT && ControlStack.size() > 1 &&
-             Instrs.size() > 1) {
+  } else if (LLVM::Compiler::CompileContext::InlineNestedLazyBatches &&
+             IsLazyJIT && ControlStack.size() > 1 && Instrs.size() > 1) {
     Inline = GasInlining::Exclusive;
   }
   emitMetering(Size, Cost, Offset, Inline);
@@ -1560,18 +1545,12 @@ void FunctionCompiler::emitMetering(LLVM::Value Size, LLVM::Value Cost,
     auto Retry = LLVM::BasicBlock::create(LLContext, F.Fn, "gas_retry");
     Context.emitGasCharge(Builder, F.Fn, Context.getGas(Builder, ExecCtx),
                           Context.getGasLimit(Builder, ExecCtx), Cost, Done,
-                          Retry, Inline, GasRetries);
+                          Retry, Inline);
     Builder.positionAtEnd(Retry);
   }
-  const std::array Args{F.Fn.getFirstParam().getNextParam(),
-                        Cost,
-                        Context.gasOpsArgument(Builder, Offset),
-                        Size,
-                        Count,
-                        GasRetries};
-  Builder.createCall(
-      Context.ChargeGas,
-      Span<const LLVM::Value>(Args).first(Context.ChargeGas.Ty.getNumParams()));
+  Builder.createCall(Context.ChargeGas,
+                     {F.Fn.getFirstParam().getNextParam(), Cost,
+                      Context.gasOpsArgument(Builder, Offset), Size, Count});
   if (Done) {
     Builder.createBr(Done);
     Builder.positionAtEnd(Done);
