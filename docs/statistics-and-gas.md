@@ -138,10 +138,11 @@ thirteen. Recompile the artifact before comparing engines.
 
 ### Metering in the execution engines
 
-The interpreter binds the enabled counter and budget pointers once per
-dispatch loop. It inlines the per-instruction check. Counting alone still
-performs one relaxed atomic increment per attempt. Gas alone still checks
-the limit before dispatch.
+The interpreter binds the enabled counter and the gas cell of its thread
+once per dispatch loop, and reads the cell again after each call. It
+inlines the per-instruction charge on that cell. Counting alone still
+performs one relaxed atomic increment per attempt. Gas alone still
+charges before dispatch.
 
 The [LLVM compiler](../lib/llvm/compiler/function_compiler.cpp) groups
 up to 16 instructions. It can combine local operations, non-trapping
@@ -184,8 +185,9 @@ The compiler computes the header and tail weights before entering the
 loop. A helper sums sequences of four or more weights there to
 reduce generated code size. Short sums use inline loads. The debit runs
 inside the loop. The sum of up to 32 weights and the previous total fits
-in 128 bits. After a successful limit check the writer publishes the
-64-bit total according to the ownership rules below. Keep weights and
+in 128 bits. After a successful check the code stores the 64-bit total
+in the cell of its thread, as the
+[ledger rules](#leased-gas-accounting) describe. Keep weights and
 table storage stable throughout execution. The next invocation reads
 the table again.
 
@@ -228,14 +230,15 @@ the loop, accounting for blocks opened earlier in the same batch.
   Both paths debit the budget at the original point in the loop.
   When counting is enabled they also count the selected operations.
 
-On a body fallthrough with a precomputed cost, the exclusive writer
-can check `total <= limit - cost`. The compiler zero-extends the
+On a body fallthrough with a precomputed cost, the inline check can
+test `total <= limit - cost`. The compiler zero-extends the
 64-bit total and limit and performs the subtraction and comparison
 as signed 128-bit operations. A body batch contains at most 16
 unsigned 64-bit weights, so the difference fits even when it is
 negative. A negative threshold sends the batch to the usual helper
 for partial charges. Only the threshold can move out of the loop.
-Each attempt still checks ownership and reads the current total.
+Each attempt still checks the state of the cell and reads the current
+total.
 
 For a scalar load in a loop header, eager JIT and AOT can also
 specialize the failure path. The header and any deferred tail must
@@ -249,13 +252,27 @@ deferred tail only on a back edge that executed it.
 The usual partial debit handles a limit inside that range. Other
 load batches still select between the prefix and full costs.
 
-The shared helper uses one retry loop for both the full charge and
-individual charges. It starts with the batch width and an
-empty accepted prefix. When a multi-instruction charge fails, the helper
-starts again at the first opcode with width one. Each successful debit
-advances the prefix. A rejected single opcode ends the retry and publishes
-the outstanding instruction count, including the rejected attempt,
-before trapping.
+The shared helper first repeats the inline check and returns when the
+cell of the thread can pay. Otherwise it goes to a slow function of its
+own, so the helper saves no register for the runtime calls on the usual
+path. The slow function calls the runtime through the `kChargeGas`
+intrinsic, which charges on the [ledger](#leased-gas-accounting). It
+uses one retry loop for both the full charge and individual charges. It
+starts with the batch width and an empty accepted prefix. When a
+multi-instruction charge fails, it starts again at the first opcode
+with width one. Each successful debit advances the prefix. A rejected
+single opcode ends the retry and publishes the outstanding instruction
+count, including the rejected attempt, before trapping. The runtime
+takes a 64-bit cost. A larger cost is above every limit and goes to the
+retry without a call.
+
+Each engine thus has one slow path. The ledger has the only limit, so a
+new limit applies at the next charge that reaches the ledger, in the
+interpreter and in compiled code. Earlier, compiled code kept the limit
+of its entry until the activation returned. An `Executor` sets the
+limit of its statistics context from its configuration when it is
+constructed. On a shared context this also changes the limit of Wasm
+that other executors run at that time.
 
 Eager JIT and AOT keep both helpers private to their compilation unit.
 They read 16-bit opcode indices from one constant array. Call sites pass
@@ -331,109 +348,121 @@ original checks preserve earlier writes, 32-bit arithmetic and the
 exact faulting instruction. Near the end of memory the conservative
 bounds may reject a valid range. No gas check moves across an access.
 
-### Single-writer gas accounting
+### Leased gas accounting
 
-The [budget](../include/common/statistics.h) owns the writer state. Two
-executors using the same statistics context therefore coordinate through
-one counter. The first 64-bit word holds the accepted cost. The next
-word uses the low 62 bits to count registered writers. Bit 63 denotes
-exclusive access. Bit 62 records that a caller obtained a mutable
-reference to the total. None of these bits reduce the range of gas values.
+The [budget](../include/common/statistics.h) is a ledger. It has the
+claimed total, the limit, a lock and a list of cells. Each thread that
+runs Wasm charges on a cell of its own. A cell holds a part of the
+units that remain, and its thread charges on the part without a write
+to shared memory.
 
-| Event | Transition |
+A cell has two 64-bit words. The first is `UINT64_MAX` minus the unused
+units of the part. The limit in the execution context is always
+`UINT64_MAX`, so the inline check of compiled code accepts a cost up to
+the unused units. The second word is the state: empty, recalled, or
+the value that the inline check expects. The owner thread reads the
+state and writes the first word without the lock.
+
+1. The claimed total is the spent units plus the unused units of all
+   cells.
+2. A thread has a cell of the budget only while it runs Wasm. A host
+   function runs without the cell of its caller.
+3. On one thread, only the innermost cell holds a part.
+4. Each change of the ledger or of a cell state has the lock. A charge
+   on a part does not take it.
+5. The ledger refuses a charge only when no cell holds a part and the
+   claimed total plus the cost is above the limit.
+6. No part goes out while a thread waits for a recall, or after a
+   caller took a mutable reference to the total.
+7. A thread that recalls the parts takes the parts of its own cells
+   back itself. No thread waits for itself.
+
+The limit is thus exact. A charge fails if and only if the spent total
+plus the cost is above the limit.
+
+| Event | Ledger action |
 | --- | --- |
-| Compiled entry with handoff support | Compare an idle state with zero and atomically claim one exclusive writer. Otherwise register a shared writer. |
-| Interpreter, earlier compiled code or direct charge | Increment the writer count. If an owner is active, wait for it to drop bit 63 before touching the total. |
-| Successful exclusive charge | Check for exactly one exclusive writer, add in 128 bits, check the limit and publish the accepted total with a relaxed atomic store. |
-| Another writer arrives | The owner observes the request at a charge, clears bit 63 with release ordering and switches to compare-and-exchange. Waiting writers use an acquire load. |
-| Runtime call | Drop ownership before the call. Resume only if the returning caller previously owned the budget and the state still shows one unexposed writer. |
-| Function address lookup | Stay shared because the returned function could contain older code without a handoff check. |
-| Mutable total reference | Set bit 62 and wait for any owner to release. The reference can outlive a call or a clear, so the budget stays shared for its lifetime. |
-| Return or trap | Unregister the writer and release any remaining ownership. A fault releases ownership before collecting the stack trace. |
+| A thread enters Wasm, or a host function calls Wasm | Enroll a new cell and give it a part in one lock round trip. Remove the cell on return. |
+| Wasm calls Wasm, also across engines | Charge on the cell of the caller. |
+| The cell cannot pay a charge | Take the part back, pay the cost from the ledger, then give a new part. Each engine uses this one slow path. |
+| The ledger cannot pay while other cells hold parts | Recall: mark those cells, release the lock and wait until no cell holds a part. Then decide again. |
+| A marked cell charges | Its thread gives the part back and pays from the ledger. |
+| Host function | Take the part back and remove the cell with the charge of the declared cost. A refused cost keeps the cell. The return enrolls a cell on the thread that the call is in then. |
+| `memory.atomic.wait`, a logging callback, a LazyJIT compilation or a wait for one, the stack trace of a failure | Give the part back first. Take a part at the next charge. |
+| Read or refund | Subtract the unused units of all cells under the lock. No cell gives its part back. |
+| `clear` | Recall all parts, then set the total to zero. The limit stays. |
+| Lower limit | Mark all cells and do not wait. Each thread uses the new limit from its next charge. |
+| Mutable reference to the total | Recall all parts. After that no cell takes a part, and each charge goes through the ledger. |
 
-A writer arriving between the owner's state check and store must wait.
-The owner's release publishes that store before the new writer proceeds.
-A registered writer prevents a new exclusive claim. A callback can enter
-the same executor, another executor or another thread while the original
-caller remains registered. No lock spans the callback. A caller waiting
-for handoff depends on the owner being scheduled. This protocol does
-not guarantee a bound on the wait.
+[LLVM](../lib/llvm/compiler/context.cpp) emits the check of a part
+inline at loop headers and at selected conditional batches in loops
+with a combined tail. On macOS arm64, LazyJIT also emits it for
+multi-instruction batches inside nested control frames. Each other
+batch calls the module helper.
 
-[LLVM](../lib/llvm/compiler/context.cpp) emits the exclusive check inline
-at loop headers and selected conditional batches in loops with a combined
-tail. JIT and AOT also inline shared compare-and-exchange for a loop
-whose entire iteration forms a single batch without a conditional prefix.
-On macOS arm64, LazyJIT can call the native shared charge directly
-from the same kind of loop. It checks for an exclusive update first.
-A pending handoff or a failed debit goes to the module helper as
-before. LazyJIT also inlines the exclusive check for multi-instruction
-batches inside nested control frames on this platform.
+While only one thread used the budget since the last clear, its cell
+takes all that remains, so a tight limit adds no slow path. After two
+threads had cells at the same time, a part is the remainder divided by
+twice the highest number of such threads. A thread in a host function
+has no cell and does not count. A cell takes no part below 64 times the
+cost of the present charge. Parts thus become smaller near the limit,
+and a recall is rare. The limit does not depend on these numbers.
 
-Other shared LazyJIT updates go through the module helper. It checks
-the writer state before loading the total for an exclusive update.
-A shared writer skips that calculation and checks the balance in
-the atomic update. The helper handles handoff and retries individual
-operations in order when a batch fails.
+A top-level call makes two lock round trips, and one more with
+automatic reports. A host call makes two, and each walks the list of
+cells to count the threads. A recall has no time bound. It ends when
+each holder charges, enters a host function, waits or returns.
 
-A read-only snapshot can observe published charges during execution.
-Timing data and the instruction count can change at different points.
+The cells of a thread are in a heap block behind a thread-local pointer
+without a destructor. The block goes away when the thread ends with no
+cell in use. Wasm that a thread-local destructor runs after that gets a
+new block until its outermost activation ends.
 
-Change the limit or cost table and clear statistics between executions.
-The protocol coordinates charges and refunds. It does not synchronize
-concurrent changes to the table, timer or configuration. Rebuild C++
-callers that embed an execution budget or statistics object because the
-additional word changes their size. C callers use opaque handles.
+A host function can stop its call and let it go on later, out of order
+or in another thread, as a fiber or coroutine library does. The Rust
+SDK runs an async call on a fiber that stops in an async host function,
+and its future can move to another thread (`wasmedge-sys` 0.21.1, read
+and not run). So a thread has no cell of the budget while a host
+function runs. The return takes a cell on the thread that the call is
+in then, and the interpreter reads the cell of its thread again after
+each call. Two tests switch stacks with `ucontext`, in both orders and
+to a second thread. A call with a compiled frame must go on in its
+thread, in the reverse order of the starts. The compiled engines keep
+the executor, the stack and the execution context in thread-local
+variables, as they did before the ledger. This is
+[not decided](#further-evaluation). A logging callback must return in
+the thread and on the stack of its call.
 
-On macOS arm64 a shared charge starts with a strong compare-and-exchange.
-Only a failed first exchange counts as a collision. Each interpreter
-dispatch loop and each gas-metered compiled function keeps its own
-countdown on the stack. A compiled charge can cover several instructions,
-so it reaches the longer delay in fewer collisions.
+`WasmEdge_LogSetCallback` and `Log::setLoggingCallback` install a
+logger that runs a hook before the callback, and before it takes the
+lock of the callback sink. The executor registers the hook. It gives
+back the part of the calling thread, if the thread holds one. The
+default logger and a sink that a caller adds to spdlog directly do not
+run the hook, so a thread can wait for the lock of such a sink with a
+part. A sink that clears the total, takes the mutable reference,
+charges or runs Wasm on a shared statistics context while it holds its
+lock can thus wait for a recall that does not end. A program outside
+the tree showed it with two interpreter threads that trap, and
+`f45c8f962` completed that program. `LazyJITEngine::compileOnDemand`
+calls a function of its caller before it compiles and before it waits
+for another thread that compiles. The VM passes the same give-back
+function.
 
-| Action | Interpreter collision number | Compiled collision number |
-| --- | ---: | ---: |
-| Retry immediately | 1–4 | 1–2 |
-| Short wait | 5–8 | 3–4 |
-| Sustained contention | 9 onward | 5 onward |
+A read during a run gives a value between the spent total at its start
+and the spent total at its end, because the cells charge while the read
+adds them up. Timing data and the instruction count can change at
+different points.
+The lock coordinates charges, refunds, reads, clears and limit
+changes. It does not synchronize changes to the cost table, the timer
+or the configuration, so make these between executions. Rebuild C++
+callers that embed an execution budget or statistics object, because
+its layout changed. C callers use opaque handles.
 
-The short wait issues 4,096 Arm `YIELD` hints in the interpreter and
-2,048 in compiled code. Once the countdown reaches zero, each further
-collision uses 6,144 hints for at most two active writers or
-8,192 for three or more. The writer count excludes the ownership and
-exposure flags. It can change during a wait and affects only the
-number of hints. Successful charges leave the countdown unchanged.
-Direct charges outside these loops retain their fixed delay of 4,096
-hints.
-
-After a collision, reload the total and recheck the limit. Later attempts
-on the same charge use the value returned by the failed exchange without
-another delay. A charge that already exceeds the limit skips the delay.
-A rejected batch can still lead to several individual charge attempts.
-
-On macOS arm64, the [LazyJIT compiler](../lib/llvm/compiler/context.cpp)
-supplies the address of the native shared charge function only to code
-for the current process. The module helper and eligible loops both pass
-a 128-bit batch cost. The function checks the cost against the limit
-before narrowing it to 64 bits, then checks the remaining balance on
-every attempt. Eligible LazyJIT loops recheck ownership after a
-failed exclusive update. Regular JIT and AOT emit the entire update
-in LLVM IR. Sites that miss the first exchange share a private wait
-function within the module. Each caller supplies its own countdown.
-No process address goes into a persisted module.
-
-On macOS arm64, the interpreter and LazyJIT call the same aligned
-function for a nonzero native delay. Keeping the short wait loop
-together avoids the penalty observed when its instructions span a
-4 KiB boundary. The
-[placement measurements](#retry-time-on-macos-arm64) cover both
-loop time and call latency.
-
-The hints do not ask the scheduler to switch threads. The count bounds
-the added work per charge. It gives no guarantee about elapsed time,
-fairness or how many retries are needed. Other platforms keep their
-existing policy. The counter layout, C API and AOT version stay unchanged.
-Recompile existing AOT modules to apply this policy to their generated
-instructions.
+Earlier revisions of this branch coordinated writers on one counter
+with an exclusive state, a shared state and delays after a contested
+charge. That code is gone. The measurement subsections before
+[the leased budget](#a-leased-budget-for-shared-contexts) that speak of
+writers, ownership, handoff or retries describe it.
 
 ### Ownership and output
 
@@ -496,11 +525,25 @@ a thread-local counter and zero weights for that case. The compiler
 uses binary version 5 for code with gas checks and continues to emit
 version 4 for other code.
 
-| Artifact | Runtime through `f6f7e1f34` | Runtime at `67fdb29a0` |
-| --- | --- | --- |
-| Version 4, supported metering | Compiled | Compiled with shared gas updates |
-| Version 5, universal Wasm | Interpret the embedded Wasm | Compiled with handoff support |
-| Version 5, native library | Reject the binary version | Compiled with handoff support |
+Version 5 code charges on the cell of its thread and calls the runtime
+when the cell cannot pay. Version 4 code with gas checks updates the
+shared total itself, without a call to the runtime, so it cannot use a
+cell. Only revisions of this branch before `67fdb29a0` made such code.
+With gas on, the runtime treats it as code without gas checks.
+
+| Artifact | Runtime through `f6f7e1f34` | Runtime at `67fdb29a0` | Runtime with the leased budget |
+| --- | --- | --- | --- |
+| Version 4 without gas checks, supported metering | Compiled | Compiled | Compiled |
+| Version 4 with gas checks | Compiled | Compiled with shared gas updates | Compiled with gas off. With gas on, interpret the embedded Wasm |
+| Version 5, universal Wasm | Interpret the embedded Wasm | Compiled with handoff support | Compiled, charges on a cell |
+| Version 5, native library | Reject the binary version | Compiled with handoff support | Compiled, charges on a cell |
+
+Compile a version 5 artifact from an earlier revision of this branch
+again. No check refuses it. Its helper does not call the runtime. It
+reports `CostLimitExceeded` when its cell has no part or the part is
+used up, before the limit. It does not answer a recall, so a thread
+that recalls waits until that code returns or calls a host function.
+It does not charge above the limit.
 
 Deploy the runtime first when upgrading native artifacts. Keep version 4
 artifacts for hosts that still use the earlier runtime. A version 5
@@ -4141,36 +4184,223 @@ instruction counter has a cost of the same order.
 The exclusive charge of compiled code fits a lease. It reads the total
 through the gas pointer and the limit from the execution context. The
 runtime can set these to a counter of the worker and to the end of its
-part. A design must first decide three things:
+part. The [leased budget](#a-leased-budget-for-shared-contexts) settled
+the three open points:
 
-- A charge can fail while other workers hold unused parts. To keep the
-  limit exact, a worker must recall those parts, or the parts must
-  shrink near the limit.
-- A reader of the total during a run sees the parts that workers hold
-  as spent, unless each part returns before a host call and a read.
-- Refunds, direct charges and a mutable reference to the total act on
-  the shared total, so the part must return first.
+- A charge can fail while other workers hold unused parts. Smaller
+  parts near the limit do not make the limit exact, because a part
+  that is out stays above zero. A worker must recall those parts and
+  wait for them. Smaller parts make that recall rare.
+- A reader of the total subtracts the unused parts under the lock of
+  the ledger. It sees the spent total, and no worker gives a part back
+  for a read.
+- Refunds and direct charges act on the ledger under the same lock. A
+  part returns before a host call. A mutable reference to the total
+  recalls all parts and stops further ones.
+
+#### A leased budget for shared contexts
+
+This local round added the [ledger](#leased-gas-accounting). It compares
+`b8c26cccb` with `f45c8f962`, each from a copy of its build tree. The
+settings are those of the two previous subsections.
+
+##### One worker
+
+The table gives the median ratio of `b8c26cccb` to `f45c8f962` for each
+set. The load loops and the short loops ran three times, once with the
+two builds in the other roles. Their cells are the median of the three
+medians. Two copies of `b8c26cccb` gave medians within 0.014 of 1 on
+each set.
+
+| Set | Profile | Interpreter | JIT | LazyJIT | AOT |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Six workloads | `off` | 0.999 | 1.001 | 1.001 | 1.000 |
+| Six workloads | `stats` | 0.984 | 0.999 | 1.003 | 1.000 |
+| Six workloads | Gas | 1.025 | 0.999 | 0.989 | 0.984 |
+| Six workloads | All channels | 0.962 | 0.990 | 0.987 | 0.996 |
+| Six workloads | Custom weights | 1.015 | 0.997 | 0.989 | 0.998 |
+| Load loops | `off` | 0.987 | 0.999 | 0.999 | 1.000 |
+| Load loops | `stats` | 1.004 | 1.005 | 1.001 | 1.000 |
+| Load loops | Gas | 0.938 | 1.000 | 0.995 | 1.005 |
+| Load loops | All channels | 0.921 | 0.993 | 0.993 | 0.999 |
+| Load loops | Custom weights | 1.005 | 1.001 | 0.999 | 1.005 |
+| Sorts | `off` | | 0.998 | 1.000 | 1.009 |
+| Sorts | `stats` | | 1.002 | 1.010 | 1.008 |
+| Sorts | Gas | | 0.983 | 0.999 | 0.996 |
+| Sorts | All channels | | 0.991 | 1.003 | 0.979 |
+| Sorts | Custom weights | | 0.988 | 0.995 | 0.999 |
+| Short loops | `off` | | 1.002 | 1.000 | 1.006 |
+| Short loops | `stats` | | 1.001 | 1.003 | 1.000 |
+| Short loops | Gas | | 0.958 | 0.869 | 0.929 |
+| Short loops | All channels | | 0.985 | 0.867 | 0.989 |
+| Short loops | Custom weights | | 0.914 | 0.881 | 0.913 |
+
+The helper of compiled code now repeats the inline check before it
+saves a register. Two medians were above the range of the control, both
+for the six workloads in the interpreter: 1.025 with gas and 1.015 with
+custom weights. Four more runs of that set gave 0.965 to 1.023 and
+0.973 to 0.998. Only the host workload was above 1 in each run.
+
+The host workload took 1.07 to 1.11 times as long with gas on the four
+engines, and 1.09 to 1.15 with custom weights. Each host call removes
+the cell of its caller and enrolls one at the return. One iteration of
+the workload took 77 to 106 ns with gas, against 69 to 93 ns for
+`f45c8f962`.
+
+Eleven cases had a lower quartile above 1.10 in the first run and a
+ratio above 1.10 in both repeats: seven short loops and four load
+loops. The six workloads and the sorts had none. The control had one
+case with a lower quartile above 1.10, the branch workload on AOT with
+gas at 1.14.
+
+- `take-16` and `take-2` with all channels took 1.28 to 1.63 and 1.22
+  to 1.33 times as long on JIT. On AOT, `take-2` took 1.21 to 1.33
+  times as long, and `take-16` 1.05, 1.37 and 1.42 in the three runs.
+  The artifact of `f45c8f962` ran `take-16` in 179 to 189 µs in 18 of
+  40 processes, in 226 to 246 µs in 12 and in 298 to 315 µs in ten. On
+  the new runtime it gave 16, 19 and five. The artifact of `b8c26cccb`
+  took 288 to 299 µs in all 40. At level 2 it took 261 to 277 µs in 15
+  of 16 processes, and the old artifact took 225 to 285 µs in nine and
+  334 to 376 µs in seven. These are the timing modes
+  [above](#cases-that-move-without-a-code-change). The runtime does not
+  select them. A helper with a frame took 317 to 337 µs at level 2.
+- `small-take-16` took 1.32 to 1.35 times as long with gas and 1.28 to
+  1.33 with all channels, on JIT and AOT. On AOT with all channels it
+  took 1.4 times as long at levels 1 and 2, and the same time at level
+  `s`. The cause is not known.
+- AOT `zero-plain` took 1.11 to 1.16 times as long with gas and with
+  custom weights, AOT `zero-store` 1.11 to 1.14 with gas, and JIT
+  `zero-twice` 1.23 to 1.27 with all channels. Without the register
+  names, the functions of `zero-plain` and `zero-twice` differ in the
+  two builds only in the argument that the helper no longer takes.
+
+##### Four workers
+
+Four workers each made one call for a sample. The table divides the
+time on one statistics context by the time with one context for each
+worker, as the [table for `012345951`](#one-budget-for-four-workers)
+does. Each cell is the median of the six workloads and their range.
+
+| Profile | Interpreter | JIT | LazyJIT | AOT |
+| --- | ---: | ---: | ---: | ---: |
+| `off` | 1.0 | 1.0 | 1.0 | 1.0 (0.9 to 1.1) |
+| `stats` | 18.1 (15.4 to 19.7) | 6.3 (2.3 to 29.1) | 4.4 (1.4 to 26.4) | 6.1 (2.3 to 21.5) |
+| Gas | 1.0 (1.0 to 7.7) | 1.8 (1.4 to 10.7) | 1.6 (1.1 to 9.9) | 1.7 (1.2 to 9.1) |
+| All channels | 17.7 (15.9 to 20.7) | 5.3 (2.0 to 37.5) | 4.2 (1.3 to 27.3) | 5.4 (1.7 to 21.8) |
+| Custom weights | 1.0 (1.0 to 9.5) | 1.8 (1.3 to 11.1) | 1.6 (1.1 to 9.8) | 1.7 (1.3 to 9.8) |
+
+In the same runs `f45c8f962` gave 12.3, 15.2, 9.5 and 15.9 with gas.
+The rows with instruction counting keep the shared counter. The upper
+end of each gas range is the host workload.
+
+**Without host calls.** The gas medians were 1.0, 1.5, 1.2 and 1.3.
+One budget added 6 to 21 µs to a sample on the compiled engines, and
+the time did not grow with the call. A call of 8 to 71 µs thus took
+1.1 to 2.6 times as long. With 16 times the iterations the same
+workloads took 1.01 to 1.13 times as long, apart from `simd` on
+LazyJIT with gas at 1.28. The sort has a fixed size and stayed at 1.16
+to 1.39. Without `--tight-limit` the medians of the six workloads were
+1.0, 1.5, 1.2 and 1.3 with gas. The first thread of a sample takes the
+whole remainder while it is alone. The next threads recall it, and
+each thread charges on the ledger until the recall ends. With the
+tight limit, the last units of the budget are charged on the ledger
+too.
+
+**Host calls.** Each worker made 512 host calls. A call removes the
+cell and enrolls one at the return. Each of these two ledger updates
+walks the list of cells, and four workers make them at the rate of one
+lock. A sample took 568 to 734 µs with gas or custom weights, against
+56 to 84 µs with separate budgets. On one budget `f45c8f962` took 189
+to 210 µs on the compiled engines and 526 to 547 µs in the interpreter.
+
+A lock whose waiters read the word until it is free was tested while a
+host call still kept its cell. A copy of that ledger outside the
+runtime ran the host pattern in 74 to 95 µs in place of 155 to 177 µs.
+In the runtime the host cells took 0.79 to 1.26 times as long as with
+the present lock, 0.93 in the geometric mean of 16 cells. The change
+was not kept, and the test was not repeated.
+
+##### Checks
+
+The common, executor, VM, AOT, LLVM, API and driver test targets
+passed on `b8c26cccb`, and the six spec test targets passed with the
+pinned suite. `StatisticsTest` passed 50 runs, the two fiber tests,
+`CostLimit` and `SharedCostLimit` 20 runs, and the gas tests of the
+LLVM target with `LazyJITTest` 20 runs. A ThreadSanitizer build of
+`StatisticsTest` passed 30 runs without a report.
+
+GCC 13.3.0 built the core library and the common and executor test
+targets on x86-64 Linux, under emulation and without LLVM.
+`StatisticsTest`, the two fiber tests, `CostLimit` and
+`SharedCostLimit` passed 20 runs there. Clang 23.1.7 on macOS compiled
+the 30 built source files that the branch changed with the warning set
+of the Windows clang-cl job. It reported one error, in macOS-only code
+of `eaa304d3f`.
+
+These did not run: MSVC, clang-cl on Windows, GCC with LLVM, the other
+test targets on Linux, x86-64 without emulation, a sanitizer build of
+the fiber tests and a big-endian target. The fiber tests are compiled
+only on macOS and with glibc.
 
 ### Regression coverage
 
 | Existing test | What to verify |
 | --- | --- |
-| [StatisticsTest](../test/common/StatisticsTest.cpp) | Limit copies, overflow, shared charges, concurrent overflow checks, delay transitions, writer flags, table isolation, the unit cost state and clear |
-| [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, plus host re-entry |
+| [StatisticsTest](../test/common/StatisticsTest.cpp) | Limit copies, overflow, shared charges, concurrent overflow checks, table isolation, the unit cost state and clear |
+| [StatisticsTest.Lease](../test/common/StatisticsTest.cpp) | The spent total while a part is out, give back and withdraw, the part size, a recall, a refusal only with no part out, refunds, clear and the exposed total, a limit change with a part out, two cells on one thread, a recall by a thread that holds a part and no new part during a recall |
+| [StatisticsTest.LeaseHostCalls](../test/common/StatisticsTest.cpp) | A host call that removes the cell and a return that enrolls it, a refused cost, a charge without a cell, the count of threads while one is in a host function and a part at a host call |
+| [ExecutorRegressionTest.CostLimit](../test/executor/ExecutorRegressionTest.cpp) | Both interpreter arms and host charges with all eight flag combinations, host re-entry, a host function without a Wasm frame, a limit change during a host call, Wasm that a thread-local destructor runs and a fault in a host function below compiled code |
+| [ExecutorFiberTest.CostLimitOnOneThread](../test/executor/ExecutorFiberTest.cpp) | Interpreter calls at their exact limits that stop in a host function and go on in one thread: the last one first, in turns, the first one first, and two calls of one executor |
+| [ExecutorFiberTest.CostLimitAcrossThreads](../test/executor/ExecutorFiberTest.cpp) | An interpreter call at its exact limit that stops in a host function, goes on in a second thread and ends there or in the first one, and a call of a third thread after it |
+| [ExecutorRegressionTest.SharedCostLimit](../test/executor/ExecutorRegressionTest.cpp) | Two threads on one limit: a wait in a host function and in `memory.atomic.wait`, direct charges, refunds, reads and clears from a host function, nested host functions, a reader during a loop, and log callbacks that clear, charge, wait or run Wasm |
 | [LLVMRegressionTest.BranchMetering](../test/llvm/LLVMRegressionTest.cpp) | Branch targets, custom weights, traps and writes at the boundary across interpreter, JIT and LazyJIT |
 | [LLVMRegressionTest.GasBatchMetering](../test/llvm/LLVMRegressionTest.cpp) | Partial debits, overflow, SIMD, writes, loads, conditional branches and branch tables across all four engines |
-| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, header and body exits with results, leaf calls, write boundaries, concurrent single-batch loops, two charged loops in one function, skipped and repeated nested writes, shared limits, mixed and repeated equal-length calls, partial charges with a nonzero initial total and batches above UINT64_MAX across all four engines |
+| [LLVMRegressionTest.LoopTailMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry, multiple back edges, fallthrough, header and body exits with results, leaf calls, write boundaries, concurrent single-batch loops, two charged loops in one function, skipped and repeated nested writes, shared limits, mixed and repeated equal-length calls, partial charges with a nonzero initial total, batches above UINT64_MAX and weighted charges of two workers before the total is exposed across all four engines |
 | [LLVMRegressionTest.BudgetHandoff](../test/llvm/LLVMRegressionTest.cpp) | Progress during a compiled loop, a second executor, direct charges and refunds, and a mutable reference retained across a clear |
+| [LLVMRegressionTest.CrossEngineMetering](../test/llvm/LLVMRegressionTest.cpp) | One limit across two modules in different engines: direct and indirect calls at the exact limit, four workers at the limit and one unit short, an exception thrown in one engine and caught in the other, and a trap in the callee before an exact next call |
 | [LazyJITTest.GasAcrossBatches](../test/llvm/LazyJITTest.cpp) | Distinct weighted prefixes, changed weights on cached code and failed charges with counting on and off at O0 and O3 |
+| [LazyJITTest.CompileOnDemand](../test/llvm/LazyJITTest.cpp) | The function that an on-demand compilation calls before it compiles and before it waits for another thread, also while another thread clears the total |
 | [LLVMRegressionTest.CountedMemoryLoops](../test/llvm/LLVMRegressionTest.cpp) | Top- and bottom-tested descending scans, scaled indices, fixed stores, early exits, wrapped indices, wide stores, offsets, growth, earlier writes and exact fault counts across all four engines, plus gas exhaustion before a fault and reuse after growth on LazyJIT |
 | [LLVMRegressionTest.CountedScaledAddress](../test/llvm/LLVMRegressionTest.cpp) | Wrapped memory32 address in unoptimized arm64 AOT, complete instruction count and a genuine out-of-bounds store |
 | [LLVMRegressionTest.LoadPrefixMetering](../test/llvm/LLVMRegressionTest.cpp) | Entry and back-edge faults on either load, conditional exits, direct back edges, skipped high-cost suffixes, write visibility and limits through UINT64_MAX with counting on or off |
 | [LLVMRegressionTest.MemoryTrapMetering](../test/llvm/LLVMRegressionTest.cpp) | Atomic alignment, memory bounds and trap counts with gas on or off |
 | [LLVMRegressionTest.MeteringRunsWithStatisticsOff](../test/llvm/LLVMRegressionTest.cpp) | One metered native artifact under all eight run-time combinations |
-| [LLVMRegressionTest.MeteringCapabilities](../test/llvm/LLVMRegressionTest.cpp) | Native and universal capability combinations, version mismatch, separate executors and cross-module calls |
+| [LLVMRegressionTest.MeteringCapabilities](../test/llvm/LLVMRegressionTest.cpp) | Native and universal capability combinations, version mismatch, gas refused in a version 4 artifact, separate executors and cross-module calls |
 | [APIUnitTest.StatisticsSnapshot](../test/api/APIUnitTest.cpp) | Default callback, opt-out, successful and failed calls, failed start, clear and null contexts |
 | [DriverToolTest.Statistics](../test/driver/DriverToolTest.cpp) | One final report on success, start failure and initializer failure, silent when disabled |
 | [DriverToolTest.Run](../test/driver/DriverToolTest.cpp) | A lifted core export stops at a limit of three and succeeds at four |
+
+Each change below was applied alone to `b8c26cccb`. The test then
+failed, did not end, or ended with a fatal signal.
+
+| Change | Test |
+| --- | --- |
+| A charge that does not fit fails while another thread holds a part | `Lease`, `LoopTailMetering` |
+| `memory.atomic.wait` keeps the part while it waits | `SharedCostLimit` |
+| A host call charges on the cell of its caller and keeps it | `SharedCostLimit`, `CostLimitOnOneThread`, `CostLimitAcrossThreads` |
+| A charge on the ledger leaves the part of its own cell out | `LeaseHostCalls`, `Lease` |
+| A read of the total counts unused parts as spent | `Lease`, `SharedCostLimit` |
+| A direct charge loads and stores the total in two steps | `Lease`, `BudgetHandoff` |
+| The part size follows the present number of threads | `Lease` |
+| A lower limit recalls no part | `Lease` |
+| A recall waits for the part of its own thread | `Lease` |
+| A cell that gives its part back stays leased | `Lease`, `CrossEngineMetering` |
+| A new cell takes a part during a recall or after the total is exposed | `Lease` |
+| The executor does not register the logging hook | `SharedCostLimit` |
+| LazyJIT keeps the part while it compiles on demand | `CompileOnDemand` |
+| LazyJIT keeps the part while it waits for another compilation | `CompileOnDemand` |
+| The cells of a thread are in a `thread_local` container | `CostLimit` |
+| A removed cell still counts as a thread | `LeaseHostCalls`, `Lease` |
+| A host call leaves the cell in the list of the budget | `LeaseHostCalls`, `CostLimit` |
+| A refused host cost removes the cell | `LeaseHostCalls`, `CostLimit` |
+| A host call leaves the cell on the stack of its thread | `CostLimit`, `CostLimitOnOneThread` |
+| The interpreter keeps its cell after a call | `CostLimitAcrossThreads` |
+| The landing after a fault in a host function only gives the part back | `CostLimit` |
+
+One more change passed each test: the landing after a fault in a host
+function takes no new cell. The scope of that activation then
+withdraws the cell of an outer activation, if one is still on the
+thread. No test reaches that state.
 
 ## Validation and remaining work
 
@@ -4287,12 +4517,43 @@ counts matched the reference.
   One more load of the total before the loop removed the slow mode in
   a copy of `zero-plain`. A total in a register was faster in each
   mode. An earlier copy of the total in a function slot did not gain.
+  Since the [leased budget](#a-leased-budget-for-shared-contexts),
+  `take-16` takes the slow time in each process at level 3, and
+  `take-2` and `small-take-16` take 1.2 to 1.4 times as long.
 - Decide whether the fault handler recovers the pending instruction
   count. Compiled code then needs no explicit bounds check with
   instruction counting. The handler needs a map from the fault address
   to that count on each platform.
-- Decide the limit, read and refund rules of a leased shared budget.
-  Then measure a prototype against separate budgets.
+- Decide whether the compiled engines support a call that goes on out
+  of order or in another thread after it waited in a host function, as
+  the fibers of the Rust SDK do. They keep the executor, the stack and
+  the execution context in thread-local variables. The interpreter
+  writes the stack trace of a failure to a thread-local buffer too. The
+  gas cells support such a call in the interpreter.
+- Decide how a host call leaves the ledger. Each host call removes the
+  cell of its caller and enrolls one at the return. Each of the two
+  updates takes the lock and walks the list of cells to count the
+  threads. With one worker a host call takes 7 to 15 ns more than in
+  `f45c8f962`. Four workers with many host calls on one budget run at
+  the rate of the ledger lock. They take 2.8 to 3.3 times as long as
+  with `f45c8f962` on the compiled engines, and 1.2 to 1.4 times in the
+  interpreter. A count of cells in place of threads would remove the
+  walks. A lock whose waiters read before the exchange gave no clear
+  gain in the runtime while a host call kept its cell.
+- Give each thread its own instruction counter through the list of
+  cells. `stats` and all channels keep the cost of the shared counter.
+- Let the number of threads that sizes a part go down when threads
+  leave. It stays at its highest value until `clear()`, and the first
+  thread after a `clear()` takes the whole remainder until a second
+  thread recalls it.
+- Give the part back before the default logger writes, and before a
+  sink that is installed directly with spdlog writes. Only the logging
+  callback of WasmEdge does so, and a directly added sink that recalls
+  with its lock held can stop two threads. A logging callback that runs
+  Wasm on the same statistics context holds the part of that call until
+  it returns.
+- Check whether an embedder keeps the reference of `getTotalCostRef`
+  during execution. Each charge is then a runtime call under the lock.
 - Decide whether an artifact can fix unit costs at compile time. The
   runtime must then refuse a custom table for that artifact.
 - Find the LazyJIT cost of the sort with four workers on one shared
@@ -4304,14 +4565,11 @@ counts matched the reference.
 - Recheck constant-address reads and stores on more arm64 hosts.
   Vary module order and function placement. Keep the 128-bit sum
   and exact partial debit when comparing code generation strategies.
-- Repeat the 136 and 144 iteration cases on other Apple silicon hosts.
-  Compare elapsed and on-CPU wait times for the slowest calls. Include
-  160, 192 and 1,024 iterations to catch delays shifted to longer calls.
-  Track shared host calls on new and reused threads.
-- Measure shared writer contention under different levels of CPU load
-  and oversubscription. Check the time to hand off the budget when an
-  owner is descheduled. Keep host re-entry and version 4 calls in the
-  concurrency tests.
+- Measure a recall under different levels of CPU load and
+  oversubscription. A recall waits while a holder is descheduled, and
+  while a holder is in a runtime call other than a host call or
+  `memory.atomic.wait`, at most one bulk operation. Keep host re-entry
+  in the concurrency tests.
 - Check nested host timing, shared contexts, component transitions and
   concurrent reconfiguration. Specify which operations require a quiescent
   context. Verify the precedence of an explicit context limit.
@@ -4326,7 +4584,7 @@ counts matched the reference.
 
 | Topic | Prior discussion | Decision or evidence needed |
 | --- | --- | --- |
-| Gas ownership | [Writer transitions](#single-writer-gas-accounting), [binary compatibility](#aot-compatibility) | Reproduce with one and four writers. Record the AOT binary version, shared context, exact limit, accepted total and attempted count. |
+| Gas ownership | [Ledger rules](#leased-gas-accounting), [binary compatibility](#aot-compatibility) | Reproduce with one and four workers. Record the AOT binary version, shared context, exact limit, accepted total and attempted count. |
 | Budget arithmetic | [#5228](https://github.com/WasmEdge/WasmEdge/issues/5228), [#5242](https://github.com/WasmEdge/WasmEdge/issues/5242) | Check whether embedders rely on refunds. Existing tests reject a full refund. |
 | Partial instrumentation | [#5246](https://github.com/WasmEdge/WasmEdge/pull/5246), [#5779](https://github.com/WasmEdge/WasmEdge/pull/5779) | Review interpreter fallback at load time and rejection after binding compiled code. |
 | C API limits | [#5209](https://github.com/WasmEdge/WasmEdge/issues/5209#issuecomment-5204528432), [#5215](https://github.com/WasmEdge/WasmEdge/issues/5215) | Decide precedence between an explicit context limit and executor configuration before adding setters. |
