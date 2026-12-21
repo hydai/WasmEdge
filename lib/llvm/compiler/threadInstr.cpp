@@ -366,7 +366,7 @@ void FunctionCompiler::compileAtomicNotify(unsigned MemoryIndex,
     Offset = Builder.createAdd(Addr, LLContext.getInt64(MemoryOffset));
   }
   compileAtomicCheckOffsetAlignment(Offset, Context.Int32Ty);
-  boundsCheckMemory64(MemoryIndex, Addr, MemoryOffset, sizeof(uint32_t));
+  boundsCheckMemory(MemoryIndex, Addr, MemoryOffset, sizeof(uint32_t));
   stackPush(Builder.createTrunc(
       Builder.createCall(
           Context.getIntrinsic(
@@ -392,7 +392,12 @@ void FunctionCompiler::compileAtomicWait(unsigned MemoryIndex,
     Offset = Builder.createAdd(Addr, LLContext.getInt64(MemoryOffset));
   }
   compileAtomicCheckOffsetAlignment(Offset, TargetType);
-  boundsCheckMemory64(MemoryIndex, Addr, MemoryOffset, BitWidth / 8);
+  // The runtime refuses a memory that is not shared before it reads the
+  // address. A 64-bit address plus the offset can wrap, so it keeps the check.
+  if (Context.MemoryShared[MemoryIndex] ||
+      Context.MemoryAddrTypes[MemoryIndex].getIntegerBitWidth() == 64) {
+    boundsCheckMemory(MemoryIndex, Addr, MemoryOffset, BitWidth / 8);
+  }
   stackPush(Builder.createTrunc(
       Builder.createCall(
           Context.getIntrinsic(
@@ -408,6 +413,27 @@ void FunctionCompiler::compileAtomicWait(unsigned MemoryIndex,
       Context.Int32Ty));
 }
 
+LLVM::Value
+FunctionCompiler::compileAtomicOffset(unsigned MemoryIndex, LLVM::Value Addr,
+                                      uint64_t MemoryOffset,
+                                      LLVM::Type TargetType) noexcept {
+  const auto Size = TargetType.getPrimitiveSizeInBits() / 8;
+  const bool IsMemory64 =
+      Context.MemoryAddrTypes[MemoryIndex].getIntegerBitWidth() == 64;
+  if (IsMemory64) {
+    boundsCheckMemory(MemoryIndex, Addr, MemoryOffset, Size);
+  }
+  auto Offset = Addr;
+  if (MemoryOffset != 0) {
+    Offset = Builder.createAdd(Addr, LLContext.getInt64(MemoryOffset));
+  }
+  compileAtomicCheckOffsetAlignment(Offset, TargetType);
+  if (!IsMemory64) {
+    boundsCheckMemory(MemoryIndex, Addr, MemoryOffset, Size);
+  }
+  return Offset;
+}
+
 void FunctionCompiler::compileAtomicLoad(unsigned MemoryIndex,
                                          uint64_t MemoryOffset,
                                          unsigned Alignment, LLVM::Type IntType,
@@ -415,13 +441,8 @@ void FunctionCompiler::compileAtomicLoad(unsigned MemoryIndex,
                                          bool Signed) noexcept {
 
   auto Addr = Builder.createZExt(Stack.back(), Context.Int64Ty);
-  boundsCheckMemory64(MemoryIndex, Addr, MemoryOffset,
-                      TargetType.getPrimitiveSizeInBits() / 8);
-  auto Offset = Addr;
-  if (MemoryOffset != 0) {
-    Offset = Builder.createAdd(Addr, LLContext.getInt64(MemoryOffset));
-  }
-  compileAtomicCheckOffsetAlignment(Offset, TargetType);
+  auto Offset =
+      compileAtomicOffset(MemoryIndex, Addr, MemoryOffset, TargetType);
   auto VPtr = Builder.createInBoundsGEP1(
       Context.Int8Ty, Context.getMemory(Builder, ModCtx, MemoryIndex), Offset);
 
@@ -451,13 +472,8 @@ void FunctionCompiler::compileAtomicStore(unsigned MemoryIndex,
   }
   V = switchEndian(V);
   auto Addr = Builder.createZExt(stackPop(), Context.Int64Ty);
-  boundsCheckMemory64(MemoryIndex, Addr, MemoryOffset,
-                      TargetType.getPrimitiveSizeInBits() / 8);
-  auto Offset = Addr;
-  if (MemoryOffset != 0) {
-    Offset = Builder.createAdd(Addr, LLContext.getInt64(MemoryOffset));
-  }
-  compileAtomicCheckOffsetAlignment(Offset, TargetType);
+  auto Offset =
+      compileAtomicOffset(MemoryIndex, Addr, MemoryOffset, TargetType);
   auto VPtr = Builder.createInBoundsGEP1(
       Context.Int8Ty, Context.getMemory(Builder, ModCtx, MemoryIndex), Offset);
   auto Ptr = Builder.createBitCast(VPtr, TargetType.getPointerTo());
@@ -472,13 +488,8 @@ void FunctionCompiler::compileAtomicRMWOp(
     LLVM::Type IntType, LLVM::Type TargetType, bool Signed) noexcept {
   auto Value = Builder.createSExtOrTrunc(stackPop(), TargetType);
   auto Addr = Builder.createZExt(Stack.back(), Context.Int64Ty);
-  boundsCheckMemory64(MemoryIndex, Addr, MemoryOffset,
-                      TargetType.getPrimitiveSizeInBits() / 8);
-  auto Offset = Addr;
-  if (MemoryOffset != 0) {
-    Offset = Builder.createAdd(Addr, LLContext.getInt64(MemoryOffset));
-  }
-  compileAtomicCheckOffsetAlignment(Offset, TargetType);
+  auto Offset =
+      compileAtomicOffset(MemoryIndex, Addr, MemoryOffset, TargetType);
   auto VPtr = Builder.createInBoundsGEP1(
       Context.Int8Ty, Context.getMemory(Builder, ModCtx, MemoryIndex), Offset);
   auto Ptr = Builder.createBitCast(VPtr, TargetType.getPointerTo());
@@ -547,13 +558,8 @@ void FunctionCompiler::compileAtomicCompareExchange(
   auto Replacement = Builder.createSExtOrTrunc(stackPop(), TargetType);
   auto Expected = Builder.createSExtOrTrunc(stackPop(), TargetType);
   auto Addr = Builder.createZExt(Stack.back(), Context.Int64Ty);
-  boundsCheckMemory64(MemoryIndex, Addr, MemoryOffset,
-                      TargetType.getPrimitiveSizeInBits() / 8);
-  auto Offset = Addr;
-  if (MemoryOffset != 0) {
-    Offset = Builder.createAdd(Addr, LLContext.getInt64(MemoryOffset));
-  }
-  compileAtomicCheckOffsetAlignment(Offset, TargetType);
+  auto Offset =
+      compileAtomicOffset(MemoryIndex, Addr, MemoryOffset, TargetType);
   auto VPtr = Builder.createInBoundsGEP1(
       Context.Int8Ty, Context.getMemory(Builder, ModCtx, MemoryIndex), Offset);
   auto Ptr = Builder.createBitCast(VPtr, TargetType.getPointerTo());

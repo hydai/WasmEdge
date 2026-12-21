@@ -80,6 +80,7 @@ public:
     kThrow,
     kThrowRef,
     kCatchPop,
+    kChargeGas,
     kIntrinsicMax,
   };
   using IntrinsicsTable = void * [uint32_t(Intrinsics::kIntrinsicMax)];

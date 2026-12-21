@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The WasmEdge Authors
 
 #include "compiler/context.h"
+#include "common/endian.h"
+#include "common/statistics.h"
 
 #include <array>
 #include <cstdint>
@@ -135,6 +137,285 @@ Compiler::CompileContext::CompileContext(LLVM::Context C, LLVM::Module &M,
   }
 
   compileTrap();
+}
+
+LLVM::Value Compiler::CompileContext::loadGasState(LLVM::Builder &Builder,
+                                                   LLVM::Value Total) noexcept {
+  auto State = Builder.createLoad(
+      Int64Ty, Builder.createConstInBoundsGEP1_64(Int64Ty, Total, 1));
+  State.setAlignment(8);
+  State.setOrdering(LLVMAtomicOrderingMonotonic);
+  return State;
+}
+
+void Compiler::CompileContext::emitGasCharge(
+    LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
+    LLVM::Value Limit, LLVM::Value Cost, LLVM::BasicBlock Success,
+    LLVM::BasicBlock Fail, GasInlining Inline) noexcept {
+  using Budget = Statistics::ExecutionBudget;
+  auto State = loadGasState(Builder, Total);
+  auto Alone =
+      Builder.createICmpEQ(State, LLContext.getInt64(Budget::SoleWriter));
+  const bool CheckOwnerFirst = GasMode == GasModule::Infrastructure;
+  if (CheckOwnerFirst) {
+    auto Owned = LLVM::BasicBlock::create(LLContext, Fn, "gas_owner");
+    Builder.createCondBr(Builder.createLikely(Alone), Owned, Fail);
+    Builder.positionAtEnd(Owned);
+  }
+  auto Old = Builder.createLoad(Int64Ty, Total);
+  Old.setAlignment(8);
+  Old.setOrdering(LLVMAtomicOrderingMonotonic);
+  auto WideOld = Builder.createZExt(Old, Int128Ty);
+  auto New = Builder.createAdd(WideOld, Cost);
+  auto WideLimit = Builder.createZExt(Limit, Int128Ty);
+  auto Fits =
+      Inline == GasInlining::ExclusiveFixedCost
+          ? Builder.createICmpSLE(WideOld, Builder.createSub(WideLimit, Cost))
+          : Builder.createICmpULE(New, WideLimit);
+  if (!CheckOwnerFirst) {
+    Fits = Builder.createAnd(Alone, Fits);
+  }
+  auto Commit = LLVM::BasicBlock::create(LLContext, Fn, "gas_owned");
+  Builder.createCondBr(Builder.createLikely(Fits), Commit, Fail);
+  Builder.positionAtEnd(Commit);
+  auto Store = Builder.createStore(Builder.createTrunc(New, Int64Ty), Total);
+  Store.setAlignment(8);
+  Store.setOrdering(LLVMAtomicOrderingMonotonic);
+  Builder.createBr(Success);
+}
+
+void Compiler::CompileContext::declareGasCharge(GasModule Kind) noexcept {
+  GasMode = Kind;
+  const bool Local = Kind == GasModule::Standalone;
+  const auto Linkage = Local ? LLVMPrivateLinkage : LLVMExternalLinkage;
+  const auto OpsTy = Local ? Int64Ty : Int16Ty.getPointerTo();
+  if (Kind == GasModule::Batch) {
+    GasOpsBase = LLModule.get().addGlobal(OpsTy, true, LLVMPrivateLinkage, {},
+                                          "gas_ops_base");
+  }
+  auto Declare = [this, Linkage, Local](LLVM::FunctionCallee &Func,
+                                        LLVM::Type Ty, const char *Name) {
+    Func.Ty = Ty;
+    Func.Fn = LLModule.get().addFunction(Ty, Linkage, Name);
+    Func.Fn.setDSOLocal(Local);
+    Func.Fn.addFnAttr(NoStackArgProbe);
+    Func.Fn.addFnAttr(StrictFP);
+    Func.Fn.addFnAttr(UWTable);
+  };
+  Declare(ChargeGas,
+          LLVM::Type::getFunctionType(
+              VoidTy, {ExecCtxPtrTy, Int128Ty, OpsTy, Int64Ty, Int64Ty}),
+          "charge_gas");
+  ChargeGas.Fn.addFnAttr(NoInline);
+  if (Local) {
+    Declare(
+        SumGas,
+        LLVM::Type::getFunctionType(
+            Int128Ty, {LLContext.getInt1Ty(), ExecCtxPtrTy, OpsTy, Int64Ty}),
+        "sum_gas");
+    SumGas.Fn.addFnAttr(NoInline);
+  }
+}
+
+LLVM::Value Compiler::CompileContext::emitGasOps() noexcept {
+  auto Data = LLVM::Value::getConstArray16(LLContext, GasOps);
+  auto Codes = LLModule.get().addGlobal(Data.getType(), true,
+                                        LLVMPrivateLinkage, Data, "gas_ops");
+  LLVM::Builder Builder(LLContext);
+  return Builder.createConstInBoundsGEP2_64(Data.getType(), Codes, 0, 0);
+}
+
+LLVM::Value
+Compiler::CompileContext::gasOpsArgument(LLVM::Builder &Builder,
+                                         LLVM::Value Offset) noexcept {
+  if (!GasOpsBase) {
+    return Offset;
+  }
+  auto Base = Builder.createLoad(Int16Ty.getPointerTo(), GasOpsBase);
+  return Builder.createInBoundsGEP1(Int16Ty, Base, Offset);
+}
+
+LLVM::Value Compiler::CompileContext::emitNativeGasSum(
+    LLVM::Builder &Builder, LLVM::Value Table, LLVM::Value Ops,
+    LLVM::Value Size, LLVM::Value Slot) noexcept {
+  // LazyJIT does not optimize the machine code of its IR helpers, so a native
+  // function adds the weights. Its address is valid only in this process.
+  const auto Sum = +[](const uint64_t *Weights, const uint16_t *Codes,
+                       uint64_t Count, uint64_t *Out) noexcept {
+    uint64_t Low = 0;
+    uint64_t High = 0;
+    for (uint64_t I = 0; I < Count; ++I) {
+      const uint64_t Weight = Weights[Codes[I]];
+      Low += Weight;
+      High += Low < Weight;
+    }
+    Out[Endian::native == Endian::little ? 0 : 1] = Low;
+    Out[Endian::native == Endian::little ? 1 : 0] = High;
+  };
+  auto Ty = LLVM::Type::getFunctionType(
+      VoidTy, {Table.getType(), Ops.getType(), Int64Ty, Slot.getType()});
+  auto Address = LLContext.getInt64(reinterpret_cast<uintptr_t>(Sum));
+  auto Callee = Builder.createIntToPtr(Address, Ty.getPointerTo());
+  Builder.createCall(LLVM::FunctionCallee{Ty, Callee},
+                     {Table, Ops, Size, Slot});
+  // Read both halves with one load. Two 64-bit loads joined by a shift make
+  // the unoptimized code generation of each function slower.
+  return Builder.createLoad(Int128Ty, Slot);
+}
+
+void Compiler::CompileContext::compileGasCharge(
+    bool CountInstructions) noexcept {
+  const auto Codes =
+      GasMode == GasModule::Standalone ? emitGasOps() : LLVM::Value{};
+  LLVM::Builder Builder(LLContext);
+  auto LoadCost = [&](LLVM::Value Exec, LLVM::Value Offset, LLVM::Value Index) {
+    auto Addr = Codes ? Builder.createInBoundsGEP1(
+                            Int16Ty, Codes, Builder.createAdd(Offset, Index))
+                      : Builder.createInBoundsGEP1(Int16Ty, Offset, Index);
+    auto Code = Builder.createLoad(Int16Ty, Addr);
+    auto Ptr = Builder.createInBoundsGEP2(
+        LLVM::Type::getArrayType(Int64Ty, UINT16_MAX + 1),
+        getCostTable(Builder, Exec), LLContext.getInt64(0),
+        Builder.createZExt(Code, Int64Ty));
+    return Builder.createZExt(Builder.createLoad(Int64Ty, Ptr), Int128Ty);
+  };
+  if (SumGas.Fn) {
+    auto Fn = SumGas.Fn;
+    auto Unit = Fn.getFirstParam();
+    auto Ctx = Unit.getNextParam();
+    auto Offset = Ctx.getNextParam();
+    auto Size = Offset.getNextParam();
+    auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
+    auto Count = LLVM::BasicBlock::create(LLContext, Fn, "count");
+    auto Table = LLVM::BasicBlock::create(LLContext, Fn, "table");
+    auto Loop = LLVM::BasicBlock::create(LLContext, Fn, "loop");
+    auto Done = LLVM::BasicBlock::create(LLContext, Fn, "done");
+    // With unit costs the sum of a sequence is its size.
+    Builder.positionAtEnd(Entry);
+    Builder.createCondBr(Builder.createLikely(Unit), Count, Table);
+    Builder.positionAtEnd(Count);
+    Builder.createRet(Builder.createZExt(Size, Int128Ty));
+    Builder.positionAtEnd(Table);
+    auto Exec = Builder.createLoad(ExecCtxTy, Ctx);
+    Builder.createBr(Loop);
+    Builder.positionAtEnd(Loop);
+    auto Index = Builder.createPHI(Int64Ty);
+    auto Sum = Builder.createPHI(Int128Ty);
+    Index.addIncoming(LLContext.getInt64(0), Table);
+    Sum.addIncoming(LLVM::Value::getConstInt(Int128Ty, 0), Table);
+    auto Total = Builder.createAdd(Sum, LoadCost(Exec, Offset, Index));
+    auto Next = Builder.createAdd(Index, LLContext.getInt64(1));
+    Sum.addIncoming(Total, Loop);
+    Index.addIncoming(Next, Loop);
+    Builder.createCondBr(Builder.createICmpEQ(Next, Size), Done, Loop);
+    Builder.positionAtEnd(Done);
+    Builder.createRet(Total);
+  }
+  // The slow path is a function of its own. The helper then saves no register
+  // for the runtime calls when the inline check passes.
+  LLVM::FunctionCallee Slow(
+      ChargeGas.Ty, LLModule.get().addFunction(ChargeGas.Ty, LLVMPrivateLinkage,
+                                               "charge_gas_slow"));
+  Slow.Fn.setDSOLocal(true);
+  Slow.Fn.addFnAttr(NoStackArgProbe);
+  Slow.Fn.addFnAttr(StrictFP);
+  Slow.Fn.addFnAttr(UWTable);
+  Slow.Fn.addFnAttr(NoInline);
+  {
+    auto Fn = ChargeGas.Fn;
+    auto Ctx = Fn.getFirstParam();
+    auto Sum = Ctx.getNextParam();
+    auto Offset = Sum.getNextParam();
+    auto Size = Offset.getNextParam();
+    auto Count = Size.getNextParam();
+    auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
+    auto Success = LLVM::BasicBlock::create(LLContext, Fn, "success");
+    auto Refused = LLVM::BasicBlock::create(LLContext, Fn, "gas_slow");
+    Builder.positionAtEnd(Entry);
+    auto Exec = Builder.createLoad(ExecCtxTy, Ctx);
+    auto Gas = getGas(Builder, Exec);
+    auto Limit = getGasLimit(Builder, Exec);
+    emitGasCharge(Builder, Fn, Gas, Limit, Sum, Success, Refused);
+    Builder.positionAtEnd(Refused);
+    Builder.createCall(Slow, {Ctx, Sum, Offset, Size, Count}).setTailCall();
+    Builder.createRetVoid();
+    Builder.positionAtEnd(Success);
+    Builder.createRetVoid();
+  }
+  auto Fn = Slow.Fn;
+  auto Ctx = Fn.getFirstParam();
+  auto Sum = Ctx.getNextParam();
+  auto Offset = Sum.getNextParam();
+  auto Size = Offset.getNextParam();
+  auto Count = Size.getNextParam();
+  auto Entry = LLVM::BasicBlock::create(LLContext, Fn, "entry");
+  auto Retry = LLVM::BasicBlock::create(LLContext, Fn, "retry");
+  auto Loop = LLVM::BasicBlock::create(LLContext, Fn, "loop");
+  auto Next = LLVM::BasicBlock::create(LLContext, Fn, "next");
+  auto Success = LLVM::BasicBlock::create(LLContext, Fn, "success");
+  auto Fail = LLVM::BasicBlock::create(LLContext, Fn, "fail");
+  Builder.positionAtEnd(Entry);
+  auto Exec = Builder.createLoad(ExecCtxTy, Ctx);
+  auto Attempt = LLVM::BasicBlock::create(LLContext, Fn, "gas_attempt");
+  Builder.createBr(Attempt);
+
+  auto Zero = LLContext.getInt64(0);
+  auto One = LLContext.getInt64(1);
+  Builder.positionAtEnd(Attempt);
+  auto Cost = Builder.createPHI(Int128Ty);
+  auto Width = Builder.createPHI(Int64Ty);
+  auto Prefix = Builder.createPHI(Int64Ty);
+  Cost.addIncoming(Sum, Entry);
+  Width.addIncoming(Size, Entry);
+  Prefix.addIncoming(Zero, Entry);
+  // The runtime takes a 64-bit cost. A larger cost is above every limit.
+  auto Runtime = LLVM::BasicBlock::create(LLContext, Fn, "gas_runtime");
+  auto Narrow = Builder.createICmpULE(
+      Cost, LLVM::Value::getConstInt(Int128Ty, UINT64_MAX));
+  Builder.createCondBr(Builder.createLikely(Narrow), Runtime, Retry);
+  Builder.positionAtEnd(Runtime);
+  auto Charged = Builder.createCall(
+      getIntrinsic(Builder, Executable::Intrinsics::kChargeGas,
+                   LLVM::Type::getFunctionType(Int32Ty, {Int64Ty})),
+      {Builder.createTrunc(Cost, Int64Ty)});
+  Builder.createCondBr(Builder.createLikely(Builder.createICmpNE(
+                           Charged, LLContext.getInt32(0))),
+                       Next, Retry);
+
+  Builder.positionAtEnd(Retry);
+  Builder.createCondBr(Builder.createICmpEQ(Width, One), Fail, Loop);
+  Builder.positionAtEnd(Next);
+  auto Accepted = Builder.createAdd(Prefix, Width);
+  Builder.createCondBr(
+      Builder.createLikely(Builder.createICmpEQ(Accepted, Size)), Success,
+      Loop);
+
+  Builder.positionAtEnd(Loop);
+  auto Index = Builder.createPHI(Int64Ty);
+  Index.addIncoming(Zero, Retry);
+  Index.addIncoming(Accepted, Next);
+  Cost.addIncoming(LoadCost(Exec, Offset, Index), Loop);
+  Width.addIncoming(One, Loop);
+  Prefix.addIncoming(Index, Loop);
+  Builder.createBr(Attempt);
+
+  Builder.positionAtEnd(Success);
+  Builder.createRetVoid();
+  Builder.positionAtEnd(Fail);
+  if (CountInstructions) {
+    auto Attempts = Builder.createAdd(Count, Builder.createAdd(Prefix, One));
+    auto Updated [[maybe_unused]] = Builder.createAtomicRMW(
+        LLVMAtomicRMWBinOpAdd, getInstrCount(Builder, Exec), Attempts,
+        LLVMAtomicOrderingMonotonic);
+#if LLVM_VERSION_MAJOR >= 13
+    Updated.setAlignment(8);
+#endif
+  }
+  auto Call =
+      Builder.createCall(Trap, {LLContext.getInt32(static_cast<uint32_t>(
+                                   ErrCode::Value::CostLimitExceeded))});
+  Call.addCallSiteAttribute(NoReturn);
+  Builder.createUnreachable();
 }
 
 bool isVoidReturn(Span<const ValType> ValTypes) noexcept {

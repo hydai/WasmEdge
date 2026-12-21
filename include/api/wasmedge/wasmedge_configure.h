@@ -529,6 +529,11 @@ WASMEDGE_CAPI_EXPORT extern uint64_t WasmEdge_StatisticsGetTotalCost(
 
 /// Set the costs of instructions.
 ///
+/// The interpreter uses the new costs at its next instruction. Compiled code
+/// reads the table when a call enters it, so code that already runs can keep
+/// the old costs until it returns. To give every instruction of a call the new
+/// costs, set the table before the call.
+///
 /// \param Cxt the WasmEdge_StatisticsContext to set the cost table.
 /// \param CostArr the cost table array.
 /// \param Len the length of the cost table array.

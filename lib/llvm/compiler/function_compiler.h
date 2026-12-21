@@ -14,12 +14,27 @@ namespace WasmEdge {
 
 class FunctionCompiler {
   struct Control;
+  struct LoopTail {
+    AST::InstrView Instrs;
+    LLVM::Value Cost;
+    LLVM::Value Backedge;
+    LLVM::Value Offset;
+  };
+  struct GasBatch {
+    AST::InstrView Instrs;
+    LLVM::Value Cost;
+    size_t PrefixSize = 0;
+    LLVM::Value PrefixCost{};
+    LLVM::Value Offset{};
+    LoopTail Tail{};
+    bool SplitExit = false;
+  };
 
 public:
   FunctionCompiler(LLVM::Compiler::CompileContext &Context,
                    LLVM::FunctionCallee F, Span<const ValType> Locals,
                    size_t ReturnArity, bool Interruptible,
-                   bool InstructionCounting, bool GasMeasuring, bool IsLazyJIT,
+                   bool InstructionCounting, bool IsLazyJIT,
                    bool StackCheck) noexcept;
 
   LLVM::BasicBlock getTrapBB(ErrCode::Value Error) noexcept;
@@ -31,7 +46,6 @@ public:
   Expect<void> compile(AST::InstrView Instrs) noexcept;
   Expect<void> compileAtomicOp(const AST::Instruction &Instr) noexcept;
   Expect<void> compileVectorOp(const AST::Instruction &Instr) noexcept;
-  Expect<void> compileMemoryOp(const AST::Instruction &Instr) noexcept;
   Expect<void> compileNumericOp(const AST::Instruction &Instr) noexcept;
   Expect<void> compileRefOp(const AST::Instruction &Instr) noexcept;
   void compileSignedTrunc(LLVM::Type IntType) noexcept;
@@ -69,11 +83,23 @@ public:
 
   void updateInstrCount() noexcept;
 
-  void updateGas() noexcept;
-
-  void updateGasAtTrap() noexcept;
-
 private:
+  LLVM::Value loopMemoryPages(AST::InstrView Instrs) noexcept;
+  LLVM::Value descendingLoopGuard(AST::InstrView Instrs,
+                                  LLVM::Value Pages) noexcept;
+  GasBatch makeGasBatch(AST::InstrView Instrs) noexcept;
+  LLVM::Value instructionCost(OpCode Code) noexcept;
+  LLVM::Value recordGasOps(AST::InstrView Instrs) noexcept;
+  using GasInlining = LLVM::Compiler::CompileContext::GasInlining;
+  void emitMetering(LLVM::Value Size, LLVM::Value Cost, LLVM::Value Offset,
+                    GasInlining Inline = GasInlining::None) noexcept;
+  LLVM::Value batchCost(AST::InstrView Instrs) noexcept;
+  LLVM::Value sumGas(LLVM::Value Offset, LLVM::Value Size) noexcept;
+  void accountInstructions(const GasBatch &Batch,
+                           LLVM::Value UsePrefix = {}) noexcept;
+  Expect<void> compileMemoryOp(const AST::Instruction &Instr,
+                               const GasBatch *Batch = nullptr) noexcept;
+
   void compileTryTableOp(const AST::Instruction &Instr) noexcept;
 
   void compileThrowOp(const uint32_t TagIndex) noexcept;
@@ -94,13 +120,16 @@ private:
 
   void compileReturnCallRefOp(const unsigned int TypeIndex) noexcept;
 
-  void boundsCheckMemory64(unsigned MemoryIndex, LLVM::Value Addr,
-                           uint64_t Offset, uint64_t AccessSize) noexcept;
+  void boundsCheckMemory(unsigned MemoryIndex, LLVM::Value Addr,
+                         uint64_t Offset, uint64_t AccessSize,
+                         const GasBatch *Batch = nullptr) noexcept;
   void compileLoadOp(unsigned MemoryIndex, uint64_t Offset, unsigned Alignment,
-                     LLVM::Type LoadTy) noexcept;
-  void compileLoadOp(unsigned MemoryIndex, uint64_t Offset, unsigned Alignment,
-                     LLVM::Type LoadTy, LLVM::Type ExtendTy,
-                     bool Signed) noexcept;
+                     LLVM::Type LoadTy, LLVM::Type ExtendTy = {},
+                     bool Signed = false,
+                     const GasBatch *Batch = nullptr) noexcept;
+  LLVM::Value compileAtomicOffset(unsigned MemoryIndex, LLVM::Value Addr,
+                                  uint64_t Offset,
+                                  LLVM::Type TargetType) noexcept;
   void compileVectorLoadOp(unsigned MemoryIndex, uint64_t Offset,
                            unsigned Alignment, LLVM::Type LoadTy) noexcept;
   void compileVectorLoadOp(unsigned MemoryIndex, uint64_t Offset,
@@ -236,7 +265,7 @@ private:
            Span<const std::tuple<std::vector<LLVM::Value>, LLVM::BasicBlock>>
                Incomings) noexcept;
 
-  void setLableJumpPHI(unsigned int Index) noexcept;
+  void setLableJumpPHI(unsigned int Index, bool FromTail = false) noexcept;
 
   LLVM::BasicBlock getLabel(unsigned int Index) const noexcept;
 
@@ -257,7 +286,8 @@ private:
   std::vector<std::pair<LLVM::Type, LLVM::Value>> Local;
   std::vector<LLVM::Value> Stack;
   LLVM::Value LocalInstrCount = nullptr;
-  LLVM::Value LocalGas = nullptr;
+  LLVM::Value GasSum = nullptr;
+  LLVM::Value UnitCosts = nullptr;
   // Entry-block slot reused by every call that resolves its callee at runtime.
   // Only entry-block allocas become static frame slots; one inside a loop body
   // grows the native stack on every iteration.
@@ -269,6 +299,7 @@ private:
   std::unordered_map<ErrCode::Value, LLVM::BasicBlock> TrapBB;
   bool IsUnreachable = false;
   bool Interruptible = false;
+  bool MakesCalls = false;
   struct Control {
     size_t StackSize;
     bool Unreachable;
@@ -276,6 +307,10 @@ private:
     LLVM::BasicBlock NextBlock;
     LLVM::BasicBlock ElseBlock;
     LLVM::BasicBlock TryDispatchBB;
+    LoopTail Tail{};
+    LLVM::Value CostInsertionPoint;
+    LLVM::Value MemoryPages;
+    bool MemoryChecked = false;
     std::vector<LLVM::Value> Args;
     std::pair<std::vector<ValType>, std::vector<ValType>> Type;
     std::vector<std::tuple<std::vector<LLVM::Value>, LLVM::BasicBlock>>

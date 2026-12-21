@@ -836,6 +836,8 @@ public:
         [&C](const uint8_t Element) { return C.getInt8(Element).unwrap(); });
     return LLVMConstVector(Data.data(), static_cast<unsigned int>(Data.size()));
   }
+  static Value getConstArray16(Context &C,
+                               Span<const uint16_t> Elements) noexcept;
   static Value getConstVector16(Context &C,
                                 Span<const uint16_t> Elements) noexcept {
     std::vector<LLVMValueRef> Data(Elements.size());

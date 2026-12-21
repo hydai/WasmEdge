@@ -45,13 +45,19 @@ Executor::SavedThreadLocal::SavedThreadLocal(
       Ex.Meter.InstrCount ? Ex.Meter.InstrCount : &UnusedInstrCount;
   if (auto *Budget = Ex.Meter.Budget) {
     ExecutionContext.CostTable = std::as_const(*Budget).getCostTable().data();
-    ExecutionContext.Gas = &Budget->getTotalCostRef();
-    ExecutionContext.GasLimit = Budget->getCostLimit();
+    ExecutionContext.UnitCosts = Budget->hasUnitCosts();
+    // The cell holds UINT64_MAX minus its unused units, so the limit of the
+    // budget is not in the context.
+    ExecutionContext.Gas = topLease()->counter();
+    ExecutionContext.GasLimit = UINT64_MAX;
   } else {
-    static thread_local std::atomic_uint64_t UnusedGas{0};
+    // Every cost is zero, and the state lets the inline check accept it.
+    static thread_local Statistics::ExecutionBudget::Counter UnusedGas{
+        {0}, {Statistics::ExecutionBudget::SoleWriter}};
     static std::array<uint64_t, UINT16_MAX + 1> ZeroCostTable{};
     ExecutionContext.CostTable = ZeroCostTable.data();
-    ExecutionContext.Gas = &UnusedGas;
+    ExecutionContext.UnitCosts = 0;
+    ExecutionContext.Gas = &UnusedGas.Total;
     ExecutionContext.GasLimit = UINT64_MAX;
   }
   // Native stack limit: this entry's budget, raised to the thread's stack

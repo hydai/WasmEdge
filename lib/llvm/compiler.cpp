@@ -257,8 +257,15 @@ Expect<Data> Compiler::compile(const AST::Module &Module) noexcept {
   compileSections(Module, false);
   // Compile all function bodies.
   const auto DefinedCount = Module.getDefinedFuncCount();
+  if (Conf.getStatisticsConfigure().isCostMeasuring() && DefinedCount != 0) {
+    Context->declareGasCharge(CompileContext::GasModule::Standalone);
+  }
   for (uint32_t I = 0; I < DefinedCount; ++I) {
     EXPECTED_TRY(compileFunctionBody(I));
+  }
+  if (Context->ChargeGas.Fn) {
+    Context->compileGasCharge(
+        Conf.getStatisticsConfigure().isInstructionCounting());
   }
   // Compile ExportSection.
   compile(Module.getExportSection());
@@ -511,6 +518,7 @@ void Compiler::compile(const AST::ImportSection &ImportSec) noexcept {
       const auto AddrType = MemType.getLimit().getAddrType();
       auto Type = toLLVMType(Context->LLContext, AddrType);
       Context->MemoryAddrTypes.push_back(Type);
+      Context->MemoryShared.push_back(MemType.getLimit().isShared());
       break;
     }
     case ExternalType::Global: // Global type
@@ -551,6 +559,7 @@ void Compiler::compile(const AST::MemorySection &MemorySec,
     const auto AddrType = MemType.getLimit().getAddrType();
     auto Type = toLLVMType(Context->LLContext, AddrType);
     Context->MemoryAddrTypes.push_back(Type);
+    Context->MemoryShared.push_back(MemType.getLimit().isShared());
   }
 }
 
@@ -678,7 +687,6 @@ Expect<void> Compiler::compileFunctionBody(uint32_t LocalFuncIndex) noexcept {
   FunctionCompiler FC(*Context, F, Locals, Type.second.size(),
                       Conf.getCompilerConfigure().isInterruptible(),
                       Conf.getStatisticsConfigure().isInstructionCounting(),
-                      Conf.getStatisticsConfigure().isCostMeasuring(),
                       Conf.getRuntimeConfigure().getRunMode() ==
                           RunMode::LazyJIT,
                       !IsSmallLeaf);
@@ -712,6 +720,13 @@ LLVM::Compiler::compileInfrastructure(const AST::Module &Module) noexcept {
   compileSections(Module, false);
   // Compile ExportSection
   compile(Module.getExportSection());
+
+  if (Conf.getStatisticsConfigure().isCostMeasuring() &&
+      Module.getDefinedFuncCount() != 0) {
+    Context->declareGasCharge(CompileContext::GasModule::Infrastructure);
+    Context->compileGasCharge(
+        Conf.getStatisticsConfigure().isInstructionCounting());
+  }
 
   // Set initializer for constant value
   Context->finalizeIntrinsicsTable();
@@ -763,9 +778,15 @@ Compiler::compileFunctions(Data &&LLData, const AST::Module &Module,
   // infrastructure module, then declare the functions and compile the
   // requested bodies.
   compileSections(Module, true);
+  if (Conf.getStatisticsConfigure().isCostMeasuring()) {
+    Context->declareGasCharge(CompileContext::GasModule::Batch);
+  }
 
   for (uint32_t FuncIndex : Sorted) {
     EXPECTED_TRY(compileFunctionBody(FuncIndex));
+  }
+  if (Context->GasOpsBase) {
+    Context->GasOpsBase.setInitializer(Context->emitGasOps());
   }
 
   spdlog::info("[lazy-jit]: verify batch ({} funcs) start"sv, Sorted.size());

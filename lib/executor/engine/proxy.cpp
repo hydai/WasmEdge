@@ -279,6 +279,7 @@ const Executable::IntrinsicsTable Executor::Intrinsics = {
     ENTRY(kThrow, proxyThrow),
     ENTRY(kThrowRef, proxyThrowRef),
     ENTRY(kCatchPop, proxyCatchPop),
+    ENTRY(kChargeGas, proxyChargeGas),
 #undef ENTRY
 };
 
@@ -830,6 +831,14 @@ Executor::proxyCatchPop(Runtime::StackManager &,
   }
   PendingExn = {};
   return {};
+}
+
+Expect<uint32_t> Executor::proxyChargeGas(Runtime::StackManager &,
+                                          const uint64_t Cost) noexcept {
+  if (!Meter.Budget) {
+    return 1U;
+  }
+  return TopLease->charge(Cost) ? 1U : 0U;
 }
 
 } // namespace Executor

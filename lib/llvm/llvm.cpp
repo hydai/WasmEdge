@@ -3,7 +3,9 @@
 
 #include "llvm.h"
 
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/LLVMContext.h>
 #include <llvm/Object/ObjectFile.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #if LLVM_VERSION_MAJOR < 12 || WASMEDGE_OS_WINDOWS
@@ -85,6 +87,13 @@ void LLVMSetWeak(LLVMValueRef CmpXchgInst, LLVMBool IsWeak) noexcept {
 #endif
 
 namespace WasmEdge::LLVM {
+
+Value Value::getConstArray16(Context &C,
+                             Span<const uint16_t> Elements) noexcept {
+  return llvm::wrap(llvm::ConstantDataArray::get(
+      *llvm::unwrap(C.unwrap()),
+      llvm::ArrayRef<uint16_t>(Elements.data(), Elements.size())));
+}
 
 void Value::setDSOLocal(bool Local) noexcept {
   llvm::cast<llvm::GlobalValue>(reinterpret_cast<llvm::Value *>(Ref))

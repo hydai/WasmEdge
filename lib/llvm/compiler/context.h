@@ -7,6 +7,7 @@
 #include "llvm.h"
 
 #include "aot/version.h"
+#include "common/defines.h"
 #include "system/allocator.h"
 
 #include <cstdint>
@@ -109,11 +110,39 @@ struct Compiler::CompileContext {
   std::vector<LLVM::Value> LazyJITCacheVars;
   uint32_t ImportCount = 0;
   std::vector<LLVM::Type> MemoryAddrTypes;
+  std::vector<bool> MemoryShared;
   std::vector<LLVM::Type> TableAddrTypes;
   std::vector<LLVM::Type> Globals;
   std::vector<uint32_t> Tags;
   LLVM::Value IntrinsicsTable;
   LLVM::FunctionCallee Trap;
+  LLVM::FunctionCallee ChargeGas;
+  LLVM::FunctionCallee SumGas;
+  std::vector<uint16_t> GasOps;
+  LLVM::Value GasOpsBase;
+  enum class GasModule { Standalone, Infrastructure, Batch };
+  GasModule GasMode = GasModule::Standalone;
+  void declareGasCharge(GasModule Kind) noexcept;
+  LLVM::Value emitGasOps() noexcept;
+  LLVM::Value gasOpsArgument(LLVM::Builder &Builder,
+                             LLVM::Value Offset) noexcept;
+  LLVM::Value emitNativeGasSum(LLVM::Builder &Builder, LLVM::Value Table,
+                               LLVM::Value Ops, LLVM::Value Size,
+                               LLVM::Value Slot) noexcept;
+  LLVM::Value loadGasState(LLVM::Builder &Builder, LLVM::Value Total) noexcept;
+  /// LazyJIT inlines the exclusive check of a nested batch on the one platform
+  /// where it was measured.
+#if WASMEDGE_OS_MACOS && defined(__aarch64__)
+  static constexpr bool InlineNestedLazyBatches = true;
+#else
+  static constexpr bool InlineNestedLazyBatches = false;
+#endif
+  enum class GasInlining { None, Exclusive, ExclusiveFixedCost };
+  void emitGasCharge(LLVM::Builder &Builder, LLVM::Value Fn, LLVM::Value Total,
+                     LLVM::Value Limit, LLVM::Value Cost,
+                     LLVM::BasicBlock Success, LLVM::BasicBlock Fail,
+                     GasInlining Inline = GasInlining::None) noexcept;
+  void compileGasCharge(bool CountInstructions) noexcept;
   CompileContext(LLVM::Context C, LLVM::Module &M,
                  bool IsGenericBinary) noexcept;
   LLVM::Value getMemory(LLVM::Builder &Builder, LLVM::Value ModCtx,
@@ -224,6 +253,13 @@ struct Compiler::CompileContext {
   LLVM::Value getStackLimit(LLVM::Builder &Builder,
                             LLVM::Value ExecCtx) noexcept {
     return Builder.createExtractValue(ExecCtx, 6);
+  }
+  // UnitCosts is the word after the fields that each function loads.
+  LLVM::Value getUnitCosts(LLVM::Builder &Builder,
+                           LLVM::Value ExecCtxPtr) noexcept {
+    auto Ptr = Builder.createConstInBoundsGEP1_64(ExecCtxTy, ExecCtxPtr, 1);
+    return Builder.createICmpNE(Builder.createLoad(Int64Ty, Ptr),
+                                LLContext.getInt64(0));
   }
   LLVM::FunctionCallee getIntrinsic(LLVM::Builder &Builder,
                                     Executable::Intrinsics Index,

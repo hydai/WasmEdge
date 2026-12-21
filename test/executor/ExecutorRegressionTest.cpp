@@ -16,14 +16,19 @@
 #include "common/spdlog.h"
 #include "common/types.h"
 #include "experimental/bit.hpp"
+#include "system/fault.h"
 #include "vm/vm.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <gtest/gtest.h>
 #include <initializer_list>
+#include <memory>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -580,6 +585,13 @@ TEST(ExecutorRegressionTest, CostLimit) {
   //   1.  A loop stops when its instructions exceed the limit.
   //   2.  An if that jumps to its else branch is charged for the else.
   //   3.  A host function is charged its cost.
+  //   4.  Each measurement is independent at branches and host calls.
+  //   5.  A host callback re-enters Wasm on the same budget.
+  //   6.  A host function invoked without a Wasm frame is charged its cost.
+  //   7.  A host function changes the limit during the call.
+  //   8.  A host function sets the cost table during the call.
+  //   9.  A thread-local destructor runs Wasm when its thread ends.
+  //  10.  A fault in a host function ends its compiled caller.
 
   // Host function with a cost of 10.
   class Costly : public Runtime::HostFunction<Costly> {
@@ -651,6 +663,655 @@ TEST(ExecutorRegressionTest, CostLimit) {
     const auto [Enough, Total] = Run("host", 100);
     ASSERT_TRUE(Enough);
     EXPECT_GE(Total, UINT64_C(11));
+  }
+
+  // Exercise both branches and a host call with each combination of options.
+  for (unsigned Mask = 0; Mask < 8; ++Mask) {
+    SCOPED_TRACE(Mask);
+    const bool Count = Mask & 1;
+    const bool Cost = Mask & 2;
+    const bool Time = Mask & 4;
+    Configure Conf;
+    auto &Options = Conf.getStatisticsConfigure();
+    Options.setInstructionCounting(Count);
+    Options.setCostMeasuring(Cost);
+    Options.setTimeMeasuring(Time);
+    Options.setCostLimit(Cost ? 24 : 0);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Costly>());
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto &Stats = VM.getStatistics();
+    for (uint32_t Cond : {0U, 1U}) {
+      ASSERT_TRUE(
+          VM.execute("else", {ValVariant(Cond)}, {ValType(TypeCode::I32)}));
+      EXPECT_EQ(Stats.getInstrCount(), Count ? 6U * (Cond + 1) : 0U);
+      EXPECT_EQ(Stats.getTotalCost(), Cost ? 6U * (Cond + 1) : 0U);
+    }
+    ASSERT_TRUE(VM.execute("host"));
+    EXPECT_EQ(Stats.getInstrCount(), Count ? 14U : 0U);
+    EXPECT_EQ(Stats.getTotalCost(), Cost ? 24U : 0U);
+    if (!Time) {
+      EXPECT_EQ(Stats.getTotalExecTime().count(), 0);
+    }
+  }
+
+  // Host function with a cost of 10 that calls the export "else".
+  class Reenter : public Runtime::HostFunction<Reenter> {
+  public:
+    Reenter() : HostFunction(10) {}
+    Expect<void> body(const Runtime::CallingFrame &Frame) {
+      const auto *Func = Frame.getModule()->findFuncExports("else");
+      EXPECTED_TRY(Frame.getExecutor()->invoke(Func, {ValVariant(UINT32_C(0))},
+                                               {ValType(TypeCode::I32)}));
+      return {};
+    }
+  };
+
+  // The call and callback fit, but the caller's final end exceeds the limit.
+  std::vector<RunMode> Modes{RunMode::Interpreter};
+#ifdef WASMEDGE_USE_LLVM
+  Modes.push_back(RunMode::JIT);
+  Modes.push_back(RunMode::LazyJIT);
+#endif
+  for (const auto Mode : Modes) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Conf.getStatisticsConfigure().setCostLimit(17);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Reenter>());
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto Result = VM.execute("host");
+    ASSERT_FALSE(Result);
+    EXPECT_EQ(Result.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(VM.getStatistics().getTotalCost(), 17U);
+    VM.getStatistics().clear();
+    VM.getStatistics().setCostLimit(18);
+    EXPECT_TRUE(VM.execute("host"));
+    EXPECT_EQ(VM.getStatistics().getTotalCost(), 18U);
+  }
+
+  // The cost fits in a limit of 10. A limit of 9 refuses it and charges
+  // nothing.
+  {
+    Configure Conf;
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Statistics::Statistics Stats;
+    Executor::Executor Exec(Conf, &Stats);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Costly>());
+    Runtime::StoreManager Store;
+    ASSERT_TRUE(Exec.registerModule(Store, HostMod));
+    const auto *Func = HostMod.findFuncExports("f");
+    ASSERT_NE(Func, nullptr);
+    Stats.setCostLimit(10);
+    EXPECT_TRUE(Exec.invoke(Func, {}, {}));
+    EXPECT_EQ(Stats.getTotalCost(), 10U);
+    Stats.clear();
+    Stats.setCostLimit(9);
+    auto Res = Exec.invoke(Func, {}, {});
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), 0U);
+  }
+
+  // The new limit applies to the next charge of the caller.
+  for (const auto Mode : Modes) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    struct Change {
+      Statistics::Statistics *Stats;
+      bool Raise;
+    };
+    class Relimit : public Runtime::HostFunction<Relimit> {
+    public:
+      explicit Relimit(const Change *Target)
+          : HostFunction(10), State(Target) {}
+      Expect<void> body(const Runtime::CallingFrame &) {
+        State->Stats->setCostLimit(State->Raise ? 12
+                                                : State->Stats->getTotalCost());
+        return {};
+      }
+
+    private:
+      const Change *State;
+    };
+    Change State{nullptr, true};
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Conf.getStatisticsConfigure().setCostLimit(11);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Relimit>(&State));
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    State.Stats = &Stats;
+    // The limit covers the call and the host function. The host function
+    // raises it for the final end.
+    State.Raise = true;
+    EXPECT_TRUE(VM.execute("host"));
+    EXPECT_EQ(Stats.getTotalCost(), 12U);
+    // The host function lowers the limit to the total. The final end does not
+    // fit.
+    Stats.clear();
+    Stats.setCostLimit(100);
+    State.Raise = false;
+    const auto Res = VM.execute("host");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Stats.getTotalCost(), 11U);
+  }
+
+  // The interpreter charges the new costs at once. Compiled code keeps the
+  // costs of its entry until the call returns.
+  for (const auto Mode : Modes) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    class Retable : public Runtime::HostFunction<Retable> {
+    public:
+      explicit Retable(Statistics::Statistics *const *Target)
+          : HostFunction(10), Stats(Target) {}
+      Expect<void> body(const Runtime::CallingFrame &) {
+        const std::vector<uint64_t> Costs(UINT16_MAX + 1U, 3);
+        (*Stats)->setCostTable(Costs);
+        return {};
+      }
+
+    private:
+      Statistics::Statistics *const *Stats;
+    };
+    Statistics::Statistics *Target = nullptr;
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Retable>(&Target));
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    Target = &Stats;
+    // The call costs 1 and the host function 10. The final end costs 3 or 1.
+    EXPECT_TRUE(VM.execute("host"));
+    EXPECT_EQ(Stats.getTotalCost(), Mode == RunMode::Interpreter ? 14U : 12U);
+    // The next call has the new costs in every engine.
+    Stats.clear();
+    EXPECT_TRUE(VM.execute("host"));
+    EXPECT_EQ(Stats.getTotalCost(), 16U);
+  }
+
+  // The object is made before the first call of the thread, so it ends after
+  // the executor's thread-local data. The caller keeps its cell in a callback.
+  {
+    struct AtExit {
+      std::function<void()> Run;
+      ~AtExit() {
+        if (Run) {
+          Run();
+        }
+      }
+    };
+    Configure Conf;
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Reenter>());
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    const auto Call = [&VM] { return VM.execute("host").has_value(); };
+    bool First = false;
+    bool Last = false;
+    std::thread Worker([&] {
+      thread_local AtExit Final;
+      Final.Run = [&] { Last = Call(); };
+      First = Call();
+    });
+    Worker.join();
+    EXPECT_TRUE(First);
+    EXPECT_TRUE(Last);
+    EXPECT_EQ(VM.getStatistics().getTotalCost(), 36U);
+  }
+
+#ifdef WASMEDGE_USE_LLVM
+  // The fault handler lands in the compiled caller, so the host function does
+  // not return. The limit is the exact cost of the two calls that follow.
+  {
+    class Faulty : public Runtime::HostFunction<Faulty> {
+    public:
+      Faulty() : HostFunction(10) {}
+      Expect<void> body(const Runtime::CallingFrame &) {
+        Fault::emitFault(ErrCode::Value::MemoryOutOfBounds);
+      }
+    };
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(RunMode::JIT);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Faulty>());
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    const auto Res = VM.execute("host");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::MemoryOutOfBounds);
+    EXPECT_EQ(Stats.getTotalCost(), 11U);
+    const auto Call = [&VM] {
+      return VM
+          .execute("else", {ValVariant(UINT32_C(0))}, {ValType(TypeCode::I32)})
+          .has_value();
+    };
+    Stats.setCostLimit(23);
+    EXPECT_TRUE(Call());
+    bool Other = false;
+    std::thread Worker([&] { Other = Call(); });
+    Worker.join();
+    EXPECT_TRUE(Other);
+    EXPECT_EQ(Stats.getTotalCost(), 23U);
+  }
+#endif
+}
+
+TEST(ExecutorRegressionTest, SharedCostLimit) {
+  // Test one cost limit shared by two threads.
+  //
+  //   1.  A thread waits in a host function while another uses the limit.
+  //   2.  A host function charges, refunds, reads and clears the total.
+  //   3.  A host function calls host functions, then waits.
+  //   4.  A thread waits in memory.atomic.wait while another uses the limit.
+  //   5.  A reader sees the spent total while a loop runs.
+  //   6.  A log callback clears and charges during a trap.
+  //   7.  A log callback waits while another thread clears the total.
+  //   8.  Two threads trap while the log callback clears the total.
+  //   9.  A host function logs, runs Wasm, then waits.
+
+  // Host function with a cost. Its body is a callable of the test.
+  class Hosted : public Runtime::HostFunction<Hosted> {
+  public:
+    using Body = std::function<Expect<void>(const Runtime::CallingFrame &)>;
+    Hosted(uint64_t Units, Body Fn) : HostFunction(Units), Run(std::move(Fn)) {}
+    Expect<void> body(const Runtime::CallingFrame &Frame) { return Run(Frame); }
+
+  private:
+    Body Run;
+  };
+
+  // (module
+  //   (import "host" "mark" (func $mark))
+  //   (import "host" "pause" (func $pause))
+  //   (import "host" "probe" (func $probe))
+  //   (import "host" "nest" (func $nest))
+  //   (memory 1 1 shared)
+  //   (func $spin (export "spin") (param i32)
+  //     loop local.get 0 i32.const 1 i32.sub local.tee 0 br_if 0 end)
+  //   (func (export "pause") call $pause)
+  //   (func (export "probe") call $probe)
+  //   (func (export "nest") call $nest)
+  //   (func (export "trap") unreachable)
+  //   (func (export "hold")
+  //     call $mark
+  //     loop i32.const 0 i32.atomic.load i32.eqz br_if 0 end)
+  //   (func (export "wait") (param i32)
+  //     call $mark
+  //     i32.const 0 i32.const 0 i64.const -1 memory.atomic.wait32 drop
+  //     local.get 0 call $spin)
+  //   (func (export "wake")
+  //     i32.const 0 i32.const 1 i32.atomic.store
+  //     i32.const 0 i32.const 1 memory.atomic.notify drop)
+  //   (func (export "reset") i32.const 0 i32.const 0 i32.atomic.store))
+  const std::array<WasmEdge::Byte, 263> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60,
+      0x00, 0x00, 0x60, 0x01, 0x7f, 0x00, 0x02, 0x33, 0x04, 0x04, 0x68, 0x6f,
+      0x73, 0x74, 0x04, 0x6d, 0x61, 0x72, 0x6b, 0x00, 0x00, 0x04, 0x68, 0x6f,
+      0x73, 0x74, 0x05, 0x70, 0x61, 0x75, 0x73, 0x65, 0x00, 0x00, 0x04, 0x68,
+      0x6f, 0x73, 0x74, 0x05, 0x70, 0x72, 0x6f, 0x62, 0x65, 0x00, 0x00, 0x04,
+      0x68, 0x6f, 0x73, 0x74, 0x04, 0x6e, 0x65, 0x73, 0x74, 0x00, 0x00, 0x03,
+      0x0a, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05,
+      0x04, 0x01, 0x03, 0x01, 0x01, 0x07, 0x43, 0x09, 0x04, 0x73, 0x70, 0x69,
+      0x6e, 0x00, 0x04, 0x05, 0x70, 0x61, 0x75, 0x73, 0x65, 0x00, 0x05, 0x05,
+      0x70, 0x72, 0x6f, 0x62, 0x65, 0x00, 0x06, 0x04, 0x6e, 0x65, 0x73, 0x74,
+      0x00, 0x07, 0x04, 0x74, 0x72, 0x61, 0x70, 0x00, 0x08, 0x04, 0x68, 0x6f,
+      0x6c, 0x64, 0x00, 0x09, 0x04, 0x77, 0x61, 0x69, 0x74, 0x00, 0x0a, 0x04,
+      0x77, 0x61, 0x6b, 0x65, 0x00, 0x0b, 0x05, 0x72, 0x65, 0x73, 0x65, 0x74,
+      0x00, 0x0c, 0x0a, 0x67, 0x09, 0x0e, 0x00, 0x03, 0x40, 0x20, 0x00, 0x41,
+      0x01, 0x6b, 0x22, 0x00, 0x0d, 0x00, 0x0b, 0x0b, 0x04, 0x00, 0x10, 0x01,
+      0x0b, 0x04, 0x00, 0x10, 0x02, 0x0b, 0x04, 0x00, 0x10, 0x03, 0x0b, 0x03,
+      0x00, 0x00, 0x0b, 0x10, 0x00, 0x10, 0x00, 0x03, 0x40, 0x41, 0x00, 0xfe,
+      0x10, 0x02, 0x00, 0x45, 0x0d, 0x00, 0x0b, 0x0b, 0x13, 0x00, 0x10, 0x00,
+      0x41, 0x00, 0x41, 0x00, 0x42, 0x7f, 0xfe, 0x01, 0x02, 0x00, 0x1a, 0x20,
+      0x00, 0x10, 0x04, 0x0b, 0x13, 0x00, 0x41, 0x00, 0x41, 0x01, 0xfe, 0x17,
+      0x02, 0x00, 0x41, 0x00, 0x41, 0x01, 0xfe, 0x00, 0x02, 0x00, 0x1a, 0x0b,
+      0x0a, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfe, 0x17, 0x02, 0x00, 0x0b};
+
+  std::vector<RunMode> Modes{RunMode::Interpreter};
+#ifdef WASMEDGE_USE_LLVM
+  Modes.push_back(RunMode::JIT);
+  Modes.push_back(RunMode::LazyJIT);
+#endif
+  for (const auto Mode : Modes) {
+    SCOPED_TRACE(static_cast<int>(Mode));
+    Configure Conf;
+    Conf.addProposal(Proposal::Threads);
+    Conf.getRuntimeConfigure().setRunMode(Mode);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    VM::VM VM(Conf);
+    auto &Stats = VM.getStatistics();
+
+    std::atomic<bool> Entered{false};
+    std::atomic<bool> Release{false};
+    bool ClearInside = false;
+    bool Reenter = false;
+    std::array<uint64_t, 3> Seen{};
+    std::array<ErrCode, 3> Inner{};
+    bool Added = false;
+    const auto Succeed = [](const Runtime::CallingFrame &) -> Expect<void> {
+      return {};
+    };
+    HostMod.addHostFunc(
+        "mark",
+        std::make_unique<Hosted>(
+            UINT64_C(0), [&](const Runtime::CallingFrame &) -> Expect<void> {
+              Entered = true;
+              return {};
+            }));
+    HostMod.addHostFunc(
+        "pause",
+        std::make_unique<Hosted>(
+            UINT64_C(3),
+            [&](const Runtime::CallingFrame &Frame) -> Expect<void> {
+              if (Reenter) {
+                const std::array<ValVariant, 1> Args{
+                    ValVariant(UINT32_C(1000))};
+                const std::array<ValType, 1> Types{ValType(TypeCode::I32)};
+                spdlog::error("message of a host function"sv);
+                EXPECT_TRUE(Frame.getExecutor()->invoke(
+                    VM.getActiveModule()->findFuncExports("spin"), Args,
+                    Types));
+              }
+              Entered = true;
+              while (!Release.load()) {
+                std::this_thread::yield();
+              }
+              return {};
+            }));
+    HostMod.addHostFunc(
+        "probe",
+        std::make_unique<Hosted>(
+            UINT64_C(10), [&](const Runtime::CallingFrame &) -> Expect<void> {
+              Seen[0] = Stats.getTotalCost();
+              EXPECT_TRUE(Stats.addCost(5));
+              Seen[1] = Stats.getTotalCost();
+              EXPECT_TRUE(Stats.subCost(2));
+              Seen[2] = Stats.getTotalCost();
+              if (ClearInside) {
+                Stats.clear();
+              }
+              return {};
+            }));
+    HostMod.addHostFunc("costly",
+                        std::make_unique<Hosted>(UINT64_MAX, Succeed));
+    HostMod.addHostFunc(
+        "failing",
+        std::make_unique<Hosted>(
+            UINT64_C(2), [](const Runtime::CallingFrame &) -> Expect<void> {
+              return Unexpect(ErrCode::Value::HostFuncError);
+            }));
+    HostMod.addHostFunc("cheap",
+                        std::make_unique<Hosted>(UINT64_C(3), Succeed));
+    HostMod.addHostFunc(
+        "nest", std::make_unique<Hosted>(
+                    UINT64_C(10),
+                    [&](const Runtime::CallingFrame &Frame) -> Expect<void> {
+                      size_t Index = 0;
+                      for (const auto Name : {"costly", "failing", "cheap"}) {
+                        const auto Res = Frame.getExecutor()->invoke(
+                            HostMod.findFuncExports(Name), {}, {});
+                        Inner[Index++] = Res ? ErrCode() : Res.error();
+                      }
+                      Entered = true;
+                      while (!Release.load()) {
+                        std::this_thread::yield();
+                      }
+                      Added = Stats.addCost(1);
+                      return {};
+                    }));
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+
+    // Runs an export. Each count is an i32 argument.
+    const auto Exec = [&VM](std::string_view Name,
+                            std::vector<uint32_t> Counts = {}) {
+      const std::vector<ValVariant> Args(Counts.begin(), Counts.end());
+      const std::vector<ValType> Types(Args.size(), ValType(TypeCode::I32));
+      return VM.execute(Name, Args, Types);
+    };
+    // Runs an export and returns one when the limit stops it.
+    const auto Fails = [&](std::string_view Name,
+                           std::vector<uint32_t> Counts = {}) -> uint64_t {
+      const auto Res = Exec(Name, std::move(Counts));
+      if (Res) {
+        return 0;
+      }
+      EXPECT_EQ(Res.error(), ErrCode::Value::CostLimitExceeded);
+      return 1;
+    };
+    // Clears the wake word, the flags and the total. The limit is the maximum.
+    const auto Reset = [&] {
+      Stats.clear();
+      Stats.setCostLimit(UINT64_MAX);
+      EXPECT_TRUE(Exec("reset"));
+      Entered = false;
+      Release = false;
+      Stats.clear();
+    };
+    // Measures an export when nothing blocks it.
+    const auto CostOf = [&](std::string_view Name,
+                            std::vector<uint32_t> Counts = {}) {
+      Reset();
+      Release = true;
+      EXPECT_TRUE(Exec("wake"));
+      Stats.clear();
+      EXPECT_TRUE(Exec(Name, std::move(Counts)));
+      return Stats.getTotalCost();
+    };
+    // Runs First on a second thread and a loop here while First waits. Returns
+    // the number of calls that the limit stopped.
+    const auto Overlap = [&](std::string_view First,
+                             const std::vector<uint32_t> &Counts, bool ByWake) {
+      std::atomic<uint64_t> Failed{0};
+      std::atomic<bool> Done{false};
+      std::thread Worker([&] {
+        Failed += Fails(First, Counts);
+        Done = true;
+      });
+      while (!Entered.load() && !Done.load()) {
+        std::this_thread::yield();
+      }
+      Failed += Fails("spin", {1000});
+      if (ByWake) {
+        Failed += Fails("wake");
+      } else {
+        Release = true;
+      }
+      Worker.join();
+      return Failed.load();
+    };
+    const uint64_t Spin = CostOf("spin", {1000});
+    const uint64_t Pause = CostOf("pause");
+    const uint64_t Nest = CostOf("nest");
+    const uint64_t Wait = CostOf("wait", {64});
+    const uint64_t Wake = CostOf("wake");
+    // The exact limit lets both threads finish. One unit less stops one call.
+    const auto Check = [&](std::string_view First,
+                           const std::vector<uint32_t> &Counts, uint64_t Cost,
+                           bool ByWake) {
+      SCOPED_TRACE(First);
+      for (const uint64_t Shortfall : {0U, 1U}) {
+        SCOPED_TRACE(Shortfall);
+        Reset();
+        Stats.setCostLimit(Cost + Spin - Shortfall);
+        EXPECT_EQ(Overlap(First, Counts, ByWake), Shortfall);
+        EXPECT_EQ(Stats.getTotalCost(), Stats.getCostLimit());
+      }
+    };
+
+    // The second thread uses the rest of the limit during the host function.
+    Check("pause", {}, Pause, false);
+
+    // The call and the host cost come before the body. The end comes after it.
+    Reset();
+    ASSERT_TRUE(Exec("probe"));
+    EXPECT_EQ(Seen, (std::array<uint64_t, 3>{11, 16, 14}));
+    EXPECT_EQ(Stats.getTotalCost(), 15U);
+    ClearInside = true;
+    Stats.clear();
+    ASSERT_TRUE(Exec("probe"));
+    EXPECT_EQ(Stats.getTotalCost(), 1U);
+    ClearInside = false;
+
+    // A refused cost adds nothing. A failed host function keeps its cost.
+    EXPECT_EQ(Nest, 18U);
+    Check("nest", {}, Nest, false);
+    EXPECT_EQ(Inner[0], ErrCode::Value::CostLimitExceeded);
+    EXPECT_EQ(Inner[1], ErrCode::Value::HostFuncError);
+    EXPECT_EQ(Inner[2], ErrCode::Value::Success);
+    EXPECT_TRUE(Added);
+
+    // The second thread wakes the first one, which then runs a loop.
+    Check("wait", {64}, Wait + Wake, true);
+
+    // The total does not go down, and it is not above the final total.
+    {
+      Reset();
+      std::atomic<bool> Done{false};
+      std::thread Worker([&] {
+        EXPECT_TRUE(Exec("hold"));
+        Done = true;
+      });
+      while (!Entered.load() && !Done.load()) {
+        std::this_thread::yield();
+      }
+      const auto Early = Stats.getTotalCost();
+      const auto Later = Stats.getTotalCost();
+      EXPECT_TRUE(Exec("wake"));
+      Worker.join();
+      const auto Final = Stats.getTotalCost();
+      EXPECT_GT(Early, 0U);
+      EXPECT_LE(Early, Later);
+      EXPECT_LE(Later, Final);
+    }
+
+    // The callback runs for each error message. The next call is exact.
+    {
+      Reset();
+      std::atomic<uint64_t> Calls{0};
+      const auto Logger = spdlog::default_logger();
+      WasmEdge::Log::setLoggingCallback([&](const spdlog::details::log_msg &) {
+        ++Calls;
+        Stats.clear();
+        EXPECT_EQ(Stats.getTotalCost(), 0U);
+        EXPECT_TRUE(Stats.addCost(1));
+      });
+      const auto Res = Exec("trap");
+      spdlog::set_default_logger(Logger);
+      ASSERT_FALSE(Res);
+      EXPECT_EQ(Res.error(), ErrCode::Value::Unreachable);
+      EXPECT_GT(Calls.load(), 0U);
+      Stats.clear();
+      Stats.setCostLimit(Spin);
+      EXPECT_TRUE(Exec("spin", {1000}));
+      EXPECT_EQ(Stats.getTotalCost(), Spin);
+    }
+
+    // The thread that traps holds no part while the callback runs.
+    {
+      Reset();
+      Stats.setCostLimit(UINT64_C(1) << 20);
+      std::atomic<bool> Waiting{false};
+      std::atomic<bool> Resume{false};
+      std::atomic<bool> Done{false};
+      const auto Logger = spdlog::default_logger();
+      WasmEdge::Log::setLoggingCallback([&](const spdlog::details::log_msg &) {
+        Waiting = true;
+        while (!Resume.load()) {
+          std::this_thread::yield();
+        }
+      });
+      std::thread Worker([&] {
+        EXPECT_FALSE(Exec("trap"));
+        Done = true;
+      });
+      while (!Waiting.load() && !Done.load()) {
+        std::this_thread::yield();
+      }
+      EXPECT_TRUE(Waiting.load());
+      // The ledger refuses a cost only when no part is out.
+      EXPECT_FALSE(Stats.addCost(UINT64_MAX));
+      Resume = true;
+      Worker.join();
+      spdlog::set_default_logger(Logger);
+      Stats.clear();
+      Stats.setCostLimit(Spin);
+      EXPECT_TRUE(Exec("spin", {1000}));
+      EXPECT_EQ(Stats.getTotalCost(), Spin);
+    }
+
+    // A thread that waits for the callback of the other one holds no part.
+    {
+      Reset();
+      Stats.setCostLimit(UINT64_C(1) << 20);
+      const auto Logger = spdlog::default_logger();
+      WasmEdge::Log::setLoggingCallback([&](const spdlog::details::log_msg &) {
+        EXPECT_FALSE(Stats.addCost(UINT64_MAX));
+      });
+      const auto Trap = [&] {
+        for (uint32_t I = 0; I < 100; ++I) {
+          EXPECT_FALSE(Exec("trap"));
+        }
+      };
+      std::thread Worker(Trap);
+      Trap();
+      Worker.join();
+      spdlog::set_default_logger(Logger);
+    }
+
+    // A log call in a host function finds no cell of the thread, and the inner
+    // call takes a new one. The level keeps its statistics report out.
+    {
+      const auto Logger = spdlog::default_logger();
+      WasmEdge::Log::setLoggingCallback(
+          [](const spdlog::details::log_msg &) {});
+      spdlog::default_logger()->set_level(spdlog::level::err);
+      Reenter = true;
+      Check("pause", {}, Pause + Spin, false);
+      Reenter = false;
+      spdlog::set_default_logger(Logger);
+    }
+
+    // Each mode ran the engine that it names.
+    const auto *Func = VM.getActiveModule()->findFuncExports("spin");
+    ASSERT_NE(Func, nullptr);
+    EXPECT_EQ(Func->isCompiledFunction(), Mode != RunMode::Interpreter);
   }
 }
 
