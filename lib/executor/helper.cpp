@@ -39,18 +39,17 @@ Executor::SavedThreadLocal::SavedThreadLocal(
   ExecutionContext.StopToken = &Ex.StopToken;
   ExecutionContext.PendingExnTagAddr =
       reinterpret_cast<void *const *>(&PendingExn.TagInst);
-  if (Ex.Stat) {
-    ExecutionContext.InstrCount = &Ex.Stat->getInstrCountRef();
-    ExecutionContext.CostTable = std::as_const(*Ex.Stat).getCostTable().data();
-    ExecutionContext.Gas = &Ex.Stat->getTotalCostRef();
-    ExecutionContext.GasLimit = Ex.Stat->getCostLimit();
+  // Compiled code may use either field even when its measurement is off.
+  static thread_local std::atomic_uint64_t UnusedInstrCount{0};
+  ExecutionContext.InstrCount =
+      Ex.Meter.InstrCount ? Ex.Meter.InstrCount : &UnusedInstrCount;
+  if (auto *Budget = Ex.Meter.Budget) {
+    ExecutionContext.CostTable = std::as_const(*Budget).getCostTable().data();
+    ExecutionContext.Gas = &Budget->getTotalCostRef();
+    ExecutionContext.GasLimit = Budget->getCostLimit();
   } else {
-    // Code compiled with instruction counting or gas measuring uses these
-    // fields even when the statistics are off.
-    static thread_local std::atomic_uint64_t UnusedInstrCount{0};
     static thread_local std::atomic_uint64_t UnusedGas{0};
     static std::array<uint64_t, UINT16_MAX + 1> ZeroCostTable{};
-    ExecutionContext.InstrCount = &UnusedInstrCount;
     ExecutionContext.CostTable = ZeroCostTable.data();
     ExecutionContext.Gas = &UnusedGas;
     ExecutionContext.GasLimit = UINT64_MAX;
@@ -180,16 +179,27 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
                        IsNativeEntry     // For native entry
     );
 
-    // Do the statistics if the statistics turned on.
-    if (Stat) {
-      // Check host function cost.
-      if (unlikely(!Stat->addCost(HostFunc.getCost()))) {
-        spdlog::error(ErrCode::Value::CostLimitExceeded);
-        return Unexpect(ErrCode::Value::CostLimitExceeded);
+    // The thread has no gas cell during the host function, which can stop
+    // the call and let it go on in another thread. Every way out takes a cell
+    // on the thread that the call is in then.
+    struct HostCall {
+      Statistics::ExecutionBudget *Budget;
+      ~HostCall() noexcept {
+        if (Budget) {
+          leaveHostCall(*Budget);
+        }
       }
-      // Start recording time of running host function.
-      Stat->stopRecordWasm();
-      Stat->startRecordHost();
+    };
+    bool Left = false;
+    if (Meter.Budget &&
+        unlikely(!enterHostCall(*Meter.Budget, HostFunc.getCost(), Left))) {
+      spdlog::error(ErrCode::Value::CostLimitExceeded);
+      return Unexpect(ErrCode::Value::CostLimitExceeded);
+    }
+    HostCall Exit{Left ? Meter.Budget : nullptr};
+    if (Meter.Timing) {
+      Meter.Timing->stopRecordWasm();
+      Meter.Timing->startRecordHost();
     }
 
     // Call pre-host-function
@@ -208,11 +218,9 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     // Call post-host-function
     HostFuncHelper.invokePostHostFunc();
 
-    // Do the statistics if the statistics turned on.
-    if (Stat) {
-      // Stop recording time of running host function.
-      Stat->stopRecordHost();
-      Stat->startRecordWasm();
+    if (Meter.Timing) {
+      Meter.Timing->stopRecordHost();
+      Meter.Timing->startRecordWasm();
     }
 
     // Check the host function execution status.
@@ -234,6 +242,8 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     const AST::InstrView::iterator Continuation = StackMgr.popFrame();
     return IsTailCall ? Continuation + 1 : Continuation;
   } else if (Func.isCompiledFunction()) {
+    const auto *Exec = Func.getSymbol().getExecutable();
+    EXPECTED_TRY(Meter.check(Exec));
     // Compiled function case: Execute the function and jump to the
     // continuation.
 
@@ -249,6 +259,7 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     // Prepare arguments.
     Span<ValVariant> Args = StackMgr.getTopSpan(ArgsN);
     std::vector<ValVariant> Rets(RetsN);
+    LeaseScope Gas(Meter.Budget);
     SavedThreadLocal Saved(*this, StackMgr, Func);
 
     ErrCode Err;
@@ -257,6 +268,7 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
       Fault FaultHandler;
       uint32_t Code = PREPARE_FAULT(FaultHandler);
       if (Code != 0) {
+        Gas.unwind();
         auto InnerStackTrace = FaultHandler.stacktrace();
         {
           std::array<void *, 256> Buffer;
@@ -284,6 +296,10 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
       Err = E;
     }
     if (unlikely(Err)) {
+      // A thread does not hold a part while it reports a failure.
+      if (Meter.Budget) {
+        giveBackGas();
+      }
       if (Err != ErrCode::Value::Terminated) {
         spdlog::error(Err);
       }

@@ -78,9 +78,11 @@ public:
   unregisterInstance(const Runtime::Instance::ModuleInstance &ModInst) noexcept;
 
   /// Compile the function and its reachable callees on demand. No-op for
-  /// functions which are not bound to this engine or already compiled.
+  /// functions which are not bound to this engine or already compiled. The
+  /// call runs BeforeWait before it waits for another thread or compiles.
   Expect<void>
-  compileOnDemand(const Runtime::Instance::FunctionInstance *FuncInst);
+  compileOnDemand(const Runtime::Instance::FunctionInstance *FuncInst,
+                  void (*BeforeWait)() = nullptr);
 
   /// Get the total number of lazily compiled functions.
   uint32_t compiledFunctionCount() const noexcept;

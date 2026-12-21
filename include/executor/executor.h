@@ -19,6 +19,7 @@
 #include "common/configure.h"
 #include "common/defines.h"
 #include "common/errcode.h"
+#include "common/spdlog.h"
 #include "common/statistics.h"
 #include "common/types.h"
 #include "runtime/callingframe.h"
@@ -143,18 +144,15 @@ private:
 class Executor {
 public:
   Executor(const Configure &Conf, Statistics::Statistics *S = nullptr) noexcept
-      : Conf(Conf) {
-    if (Conf.getStatisticsConfigure().isInstructionCounting() ||
-        Conf.getStatisticsConfigure().isCostMeasuring() ||
-        Conf.getStatisticsConfigure().isTimeMeasuring()) {
-      Stat = S;
-    } else {
-      Stat = nullptr;
-    }
-    if (Stat) {
-      Stat->setCostLimit(Conf.getStatisticsConfigure().getCostLimit());
-    }
+      : Conf(Conf), Meter(this->Conf.getStatisticsConfigure(), S) {
+    Log::setLoggingCallbackHook(&giveBackGas);
   }
+
+  /// Give the gas part of the calling thread back to its budget. A thread
+  /// calls it before it waits for a lock or runs a logging callback. A sink
+  /// that a caller adds to spdlog gets no such call, so it must not clear,
+  /// charge or run Wasm on a shared budget while it holds its lock.
+  static void giveBackGas() noexcept;
 
   /// Getter for configuration.
   const Configure &getConfigure() const { return Conf; }
@@ -483,7 +481,8 @@ private:
   /// ======= Control instructions =======
   Expect<void> runIfElseOp(Runtime::StackManager &StackMgr,
                            const AST::Instruction &Instr,
-                           AST::InstrView::iterator &PC) noexcept;
+                           AST::InstrView::iterator &PC,
+                           Statistics::ExecutionBudget::Lease *Cell) noexcept;
   Expect<void> runThrowOp(Runtime::StackManager &StackMgr,
                           const AST::Instruction &Instr,
                           AST::InstrView::iterator &PC) noexcept;
@@ -1152,11 +1151,130 @@ private:
   /// Record stack trace on error
   static thread_local std::array<StackTraceEntry, 256> StackTrace;
   static thread_local size_t StackTraceSize;
+  /// A host function can move a call to another thread or stack. So the gas
+  /// cells of a thread are behind functions that are not inline: no caller
+  /// keeps the address of a thread-local variable over a call.
+
+  /// Gas cells of a thread when an activation begins.
+  struct LeaseState {
+    /// The cell of the activation. Null without a budget.
+    Statistics::ExecutionBudget::Lease *Cell;
+    /// Budget of the innermost cell. Null when the thread has no cell.
+    Statistics::ExecutionBudget *Top;
+    /// Number of cells in use.
+    size_t Depth;
+    /// Number of activations that took a cell and did not end.
+    size_t Owners;
+    /// The activation took a new cell.
+    bool Pushed;
+  };
+  /// The innermost gas cell in use on the calling thread, of any budget. Null
+  /// when none.
+  static Statistics::ExecutionBudget::Lease *topLease() noexcept;
+  /// Gives an activation its cell: the innermost cell of the thread when it is
+  /// of the budget, else a new one. A null budget takes none.
+  static LeaseState beginLease(Statistics::ExecutionBudget *Budget) noexcept;
+  /// Withdraws the innermost cell of the calling thread.
+  static void endLease() noexcept;
+  /// Brings the cells of the thread back to the state at the beginning of an
+  /// activation, and gives the part of its cell back.
+  static void restoreLeases(const LeaseState &Begin) noexcept;
+  /// Charges the cost of a host function. The innermost cell leaves the budget
+  /// and the thread when it is of the budget. Returns false for a refused
+  /// cost, which changes nothing.
+  static bool enterHostCall(Statistics::ExecutionBudget &Budget, uint64_t Cost,
+                            bool &Left) noexcept;
+  /// Gives the calling thread a cell of the budget after a host function.
+  static void leaveHostCall(Statistics::ExecutionBudget &Budget) noexcept;
+
+  /// Gives one activation its gas cell.
+  class LeaseScope {
+  public:
+    explicit LeaseScope(Statistics::ExecutionBudget *Budget) noexcept
+        : Begin(beginLease(Budget)) {}
+    LeaseScope(const LeaseScope &) = delete;
+    LeaseScope &operator=(const LeaseScope &) = delete;
+    ~LeaseScope() noexcept {
+      if (Begin.Pushed) {
+        endLease();
+      }
+    }
+
+    /// The cell of the activation when it begins. Null without a budget.
+    Statistics::ExecutionBudget::Lease *get() const noexcept {
+      return Begin.Cell;
+    }
+
+    /// A longjmp skips the scopes of inner activations and the returns of
+    /// host functions. The landing calls this.
+    void unwind() noexcept { restoreLeases(Begin); }
+
+  private:
+    const LeaseState Begin;
+  };
 
   /// WasmEdge configuration
   const Configure Conf;
-  /// Executor statistics
-  Statistics::Statistics *Stat;
+  struct Metering {
+    Metering(const StatisticsConfigure &Options,
+             Statistics::Statistics *Stats) noexcept
+        : InstrCount(Stats && Options.isInstructionCounting()
+                         ? &Stats->getInstrCountRef()
+                         : nullptr),
+          Budget(Stats && Options.isCostMeasuring() ? &Stats->getBudget()
+                                                    : nullptr),
+          Timing(Options.isTimeMeasuring() ? Stats : nullptr),
+          Report(Options.isAutomaticLogging() &&
+                         (InstrCount || Budget || Timing)
+                     ? Stats
+                     : nullptr) {
+      if (Budget) {
+        Budget->setCostLimit(Options.getCostLimit());
+      }
+    }
+
+    Expect<void> check(const Executable *Exec) const noexcept {
+      if (!InstrCount && !Budget) {
+        return {};
+      }
+      if (unlikely(!Exec || !Exec->getMetering().supports(InstrCount != nullptr,
+                                                          Budget != nullptr))) {
+        using namespace std::literals;
+        spdlog::error(ErrCode::Value::InvalidAOTConfigure);
+        spdlog::error(
+            "    The compiled code has no metering for the statistics "
+            "of this executor."sv);
+        return Unexpect(ErrCode::Value::InvalidAOTConfigure);
+      }
+      return {};
+    }
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((always_inline))
+#elif defined(_MSC_VER)
+    __forceinline
+#endif
+    bool account(Statistics::ExecutionBudget::Lease *Cell,
+                 OpCode Code) const noexcept {
+      if (InstrCount) {
+        InstrCount->fetch_add(1, std::memory_order_relaxed);
+      }
+      return !Budget || Cell->charge(Budget->getCost(Code));
+    }
+
+    std::atomic_uint64_t *InstrCount;
+    Statistics::ExecutionBudget *Budget;
+    Statistics::Statistics *Timing;
+    const Statistics::Statistics *Report;
+  };
+  const Metering Meter;
+
+  void reportStatistics() const noexcept {
+    if (Meter.Report) {
+      Meter.Report->dumpToLog(Conf);
+    }
+  }
+
   /// Stop execution
   std::atomic_uint32_t StopToken = 0;
   /// Memory instance this Executor is currently waiting on (for stop()).

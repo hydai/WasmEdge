@@ -403,6 +403,11 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
                                        std::forward_as_tuple());
   }
 
+  // A thread does not hold a part of the budget while it waits.
+  if (Meter.Budget) {
+    giveBackGas();
+  }
+
   WaitingMemory.store(&MemInst, std::memory_order_release);
   cxx20::scope_exit ScopeExitHolder([&]() noexcept {
     WaitingMemory.store(nullptr, std::memory_order_release);

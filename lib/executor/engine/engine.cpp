@@ -25,8 +25,8 @@ Executor::runFunction(Runtime::StackManager &StackMgr,
                       const Runtime::Instance::FunctionInstance &Func,
                       Span<const ValVariant> Params) {
   // Set start time.
-  if (Stat && Conf.getStatisticsConfigure().isTimeMeasuring()) {
-    Stat->startRecordWasm();
+  if (Meter.Timing) {
+    Meter.Timing->startRecordWasm();
   }
 
   // Clear any trace from a previous execution; its entries may reference
@@ -67,14 +67,10 @@ Executor::runFunction(Runtime::StackManager &StackMgr,
     spdlog::debug(" Terminated."sv);
   }
 
-  if (Stat && Conf.getStatisticsConfigure().isTimeMeasuring()) {
-    Stat->stopRecordWasm();
+  if (Meter.Timing) {
+    Meter.Timing->stopRecordWasm();
   }
-
-  // If statistics are enabled, dump them here.
-  if (Stat) {
-    Stat->dumpToLog(Conf);
-  }
+  reportStatistics();
 
   if (!Res && likely(Res.error() == ErrCode::Value::Terminated)) {
     StackMgr.reset();
@@ -89,9 +85,20 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
   AST::InstrView::iterator PC = Start;
   AST::InstrView::iterator PCEnd = End;
 
+  // The gas cell of the activation. A host function can stop the call and let
+  // it go on in another thread, so each call instruction reads the cell of
+  // the present thread again.
+  Statistics::ExecutionBudget::Lease *Cell = nullptr;
+  const auto AfterCall = [&Cell](Expect<void> Res) noexcept {
+    if (Cell) {
+      Cell = topLease();
+    }
+    return Res;
+  };
+
   // Force the per-instruction dispatch inline; otherwise the compiler may emit
   // this switch out-of-line as one call per instruction (MSVC: see use site).
-  auto Dispatch = [this, &PC, &StackMgr]()
+  auto Dispatch = [this, &PC, &StackMgr, &Cell, &AfterCall]()
 #if defined(__GNUC__) || defined(__clang__)
                       __attribute__((always_inline))
 #endif
@@ -111,23 +118,8 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
     case OpCode::Loop:
       return {};
     case OpCode::If:
-      return runIfElseOp(StackMgr, Instr, PC);
+      return runIfElseOp(StackMgr, Instr, PC, Cell);
     case OpCode::Else:
-      if (Stat && Conf.getStatisticsConfigure().isCostMeasuring()) {
-        // Reach here means end of if-statement.
-        if (unlikely(!Stat->subInstrCost(Instr.getOpCode()))) {
-          spdlog::error(ErrCode::Value::CostLimitExceeded);
-          spdlog::error(
-              ErrInfo::InfoInstruction(Instr.getOpCode(), Instr.getOffset()));
-          return Unexpect(ErrCode::Value::CostLimitExceeded);
-        }
-        if (unlikely(!Stat->addInstrCost(OpCode::End))) {
-          spdlog::error(ErrCode::Value::CostLimitExceeded);
-          spdlog::error(
-              ErrInfo::InfoInstruction(Instr.getOpCode(), Instr.getOffset()));
-          return Unexpect(ErrCode::Value::CostLimitExceeded);
-        }
-      }
       PC += PC->getJumpEnd() - 1;
       return {};
     case OpCode::End:
@@ -154,17 +146,17 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
     case OpCode::Return:
       return runReturnOp(StackMgr, PC);
     case OpCode::Call:
-      return runCallOp(StackMgr, Instr, PC);
+      return AfterCall(runCallOp(StackMgr, Instr, PC));
     case OpCode::Call_indirect:
-      return runCallIndirectOp(StackMgr, Instr, PC);
+      return AfterCall(runCallIndirectOp(StackMgr, Instr, PC));
     case OpCode::Return_call:
-      return runCallOp(StackMgr, Instr, PC, true);
+      return AfterCall(runCallOp(StackMgr, Instr, PC, true));
     case OpCode::Return_call_indirect:
-      return runCallIndirectOp(StackMgr, Instr, PC, true);
+      return AfterCall(runCallIndirectOp(StackMgr, Instr, PC, true));
     case OpCode::Call_ref:
-      return runCallRefOp(StackMgr, Instr, PC);
+      return AfterCall(runCallRefOp(StackMgr, Instr, PC));
     case OpCode::Return_call_ref:
-      return runCallRefOp(StackMgr, Instr, PC, true);
+      return AfterCall(runCallRefOp(StackMgr, Instr, PC, true));
     case OpCode::Try_table:
       return runTryTableOp(StackMgr, Instr, PC);
 
@@ -2237,32 +2229,27 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
     }
   };
 
-  // The statistics configuration is fixed during the execution, therefore the
-  // per-instruction accounting is decided once outside the loop.
-  const bool IsCounting =
-      Stat && Conf.getStatisticsConfigure().isInstructionCounting();
-  const bool IsCostMeasuring =
-      Stat && Conf.getStatisticsConfigure().isCostMeasuring();
-
+  const auto LocalMeter = Meter;
+  const bool Metered = LocalMeter.InstrCount || LocalMeter.Budget;
+  LeaseScope Gas(PC != PCEnd ? LocalMeter.Budget : nullptr);
+  Cell = Gas.get();
   while (PC != PCEnd) {
-    if (unlikely(IsCounting || IsCostMeasuring)) {
-      if (IsCounting) {
-        Stat->incInstrCount();
-      }
-      // Add cost. Note: if-else cases should be processed additionally.
-      if (IsCostMeasuring && unlikely(!Stat->addInstrCost(PC->getOpCode()))) {
-        const AST::Instruction &Instr = *PC;
-        spdlog::error(ErrCode::Value::CostLimitExceeded);
-        spdlog::error(
-            ErrInfo::InfoInstruction(Instr.getOpCode(), Instr.getOffset()));
-        return Unexpect(ErrCode::Value::CostLimitExceeded);
-      }
+    if (unlikely(Metered) &&
+        unlikely(!LocalMeter.account(Cell, PC->getOpCode()))) {
+      spdlog::error(ErrCode::Value::CostLimitExceeded);
+      spdlog::error(ErrInfo::InfoInstruction(PC->getOpCode(), PC->getOffset()));
+      return Unexpect(ErrCode::Value::CostLimitExceeded);
     }
 #if defined(_MSC_VER) && !defined(__clang__) &&                                \
     __has_cpp_attribute(msvc::forceinline_calls)
     [[msvc::forceinline_calls]]
 #endif
     if (auto Res = Dispatch(); unlikely(!Res)) {
+      // A thread does not hold a part while it writes the stack trace and the
+      // coredump. A pending exception for compiled code takes this branch too.
+      if (Cell) {
+        LocalMeter.Budget->giveBack(*Cell);
+      }
       StackTraceSize = interpreterStackTrace(StackMgr, StackTrace).size();
       if (Conf.getRuntimeConfigure().isEnableCoredump() &&
           Res.error().getErrCodePhase() == WasmPhase::Execution) {

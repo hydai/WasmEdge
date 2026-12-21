@@ -8,9 +8,11 @@
 namespace WasmEdge {
 namespace Executor {
 
-Expect<void> Executor::runIfElseOp(Runtime::StackManager &StackMgr,
-                                   const AST::Instruction &Instr,
-                                   AST::InstrView::iterator &PC) noexcept {
+Expect<void>
+Executor::runIfElseOp(Runtime::StackManager &StackMgr,
+                      const AST::Instruction &Instr,
+                      AST::InstrView::iterator &PC,
+                      Statistics::ExecutionBudget::Lease *Cell) noexcept {
   // Get condition.
   uint32_t Cond = StackMgr.pop().get<uint32_t>();
 
@@ -20,12 +22,9 @@ Expect<void> Executor::runIfElseOp(Runtime::StackManager &StackMgr,
       // No else-statement case. Jump to right before the End instruction.
       PC += (Instr.getJumpEnd() - 1);
     } else {
-      if (Stat) {
-        Stat->incInstrCount();
-        if (unlikely(!Stat->addInstrCost(OpCode::Else))) {
-          spdlog::error(ErrCode::Value::CostLimitExceeded);
-          return Unexpect(ErrCode::Value::CostLimitExceeded);
-        }
+      if (unlikely(!Meter.account(Cell, OpCode::Else))) {
+        spdlog::error(ErrCode::Value::CostLimitExceeded);
+        return Unexpect(ErrCode::Value::CostLimitExceeded);
       }
       // Else-statement case. Jump to the Else instruction to continue.
       PC += Instr.getJumpElse();
