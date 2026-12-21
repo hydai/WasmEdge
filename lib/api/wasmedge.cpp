@@ -1321,6 +1321,19 @@ WASMEDGE_CAPI_EXPORT bool WasmEdge_ConfigureStatisticsIsTimeMeasuring(
 }
 
 WASMEDGE_CAPI_EXPORT void
+WasmEdge_ConfigureStatisticsSetAutomaticLogging(WasmEdge_ConfigureContext *Cxt,
+                                                const bool Enable) noexcept {
+  if (Cxt) {
+    Cxt->Conf.getStatisticsConfigure().setAutomaticLogging(Enable);
+  }
+}
+
+WASMEDGE_CAPI_EXPORT bool WasmEdge_ConfigureStatisticsIsAutomaticLogging(
+    const WasmEdge_ConfigureContext *Cxt) noexcept {
+  return Cxt && Cxt->Conf.getStatisticsConfigure().isAutomaticLogging();
+}
+
+WASMEDGE_CAPI_EXPORT void
 WasmEdge_ConfigureDelete(WasmEdge_ConfigureContext *Cxt) noexcept {
   delete Cxt;
 }
@@ -1337,6 +1350,16 @@ WasmEdge_StatisticsCreate(void) noexcept {
     handleCAPIError();
     return nullptr;
   }
+}
+
+WASMEDGE_CAPI_EXPORT WasmEdge_StatisticsSnapshot
+WasmEdge_StatisticsGetSnapshot(const WasmEdge_StatisticsContext *Cxt) noexcept {
+  if (!Cxt) {
+    return {};
+  }
+  const auto Data = fromStatCxt(Cxt)->getSnapshot();
+  return {Data.InstrCount, Data.TotalCost, Data.WasmTimeNs, Data.HostTimeNs,
+          Data.getTotalTimeNs()};
 }
 
 WASMEDGE_CAPI_EXPORT uint64_t WasmEdge_StatisticsGetInstrCount(

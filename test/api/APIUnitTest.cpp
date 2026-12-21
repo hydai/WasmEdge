@@ -2277,6 +2277,109 @@ TEST(APIUnitTest, Validator) {
   WasmEdge_ConfigureDelete(Conf);
 }
 
+TEST(APIUnitTest, StatisticsSnapshot) {
+  // Test cumulative statistics and automatic logging.
+  //
+  //   1.  Read a null context.
+  //   2.  Log start, success and failure by default.
+  //   3.  Keep measuring and enforcing the limit with reports disabled.
+  //   4.  Report a failed start only once.
+
+  // Null contexts return zero values.
+  WasmEdge_ConfigureStatisticsSetAutomaticLogging(nullptr, true);
+  EXPECT_FALSE(WasmEdge_ConfigureStatisticsIsAutomaticLogging(nullptr));
+  const auto Empty = WasmEdge_StatisticsGetSnapshot(nullptr);
+  EXPECT_EQ(Empty.InstrCount, 0U);
+  EXPECT_EQ(Empty.TotalCost, 0U);
+  EXPECT_EQ(Empty.WasmTimeNs, 0U);
+  EXPECT_EQ(Empty.HostTimeNs, 0U);
+  EXPECT_EQ(Empty.TotalTimeNs, 0U);
+
+  // (module (func (export "run") nop) (start 0))
+  const std::array<uint8_t, 37> Wasm{
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04,
+      0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07,
+      0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00, 0x08, 0x01, 0x00,
+      0x0a, 0x05, 0x01, 0x03, 0x00, 0x01, 0x0b};
+  const auto Run = WasmEdge_StringWrap("run", 3);
+  static unsigned Reports;
+  static unsigned Durations;
+  WasmEdge_LogSetCallback([](const WasmEdge_LogMessage *Log) {
+    const std::string_view Message(Log->Message.Buf, Log->Message.Length);
+    if (Message.find("  Statistics  "sv) != std::string_view::npos) {
+      ++Reports;
+    }
+    if (Message.find("execution time:"sv) != std::string_view::npos) {
+      ++Durations;
+    }
+  });
+  WasmEdge_LogSetLevel(WasmEdge_LogLevel_Info);
+
+  // Each invocation attempts two instructions, including the start function.
+  for (bool Automatic : {true, false}) {
+    SCOPED_TRACE(Automatic);
+    auto *Conf = WasmEdge_ConfigureCreate();
+    EXPECT_TRUE(WasmEdge_ConfigureStatisticsIsAutomaticLogging(Conf));
+    if (!Automatic) {
+      WasmEdge_ConfigureStatisticsSetAutomaticLogging(Conf, false);
+    }
+    EXPECT_EQ(WasmEdge_ConfigureStatisticsIsAutomaticLogging(Conf), Automatic);
+    WasmEdge_ConfigureStatisticsSetInstructionCounting(Conf, true);
+    WasmEdge_ConfigureStatisticsSetCostMeasuring(Conf, true);
+    WasmEdge_ConfigureStatisticsSetTimeMeasuring(Conf, true);
+    auto *VM = WasmEdge_VMCreate(Conf, nullptr);
+    WasmEdge_ConfigureDelete(Conf);
+    auto *Stats = WasmEdge_VMGetStatisticsContext(VM);
+    WasmEdge_StatisticsSetCostLimit(Stats, 5);
+    Reports = Durations = 0;
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMLoadWasmFromBytes(
+        VM,
+        WasmEdge_BytesWrap(Wasm.data(), static_cast<uint32_t>(Wasm.size())))));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMValidate(VM)));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMInstantiate(VM)));
+    EXPECT_EQ(WasmEdge_StatisticsGetSnapshot(Stats).TotalCost, 2U);
+    EXPECT_EQ(Reports, Automatic ? 1U : 0U);
+    EXPECT_TRUE(
+        WasmEdge_ResultOK(WasmEdge_VMExecute(VM, Run, nullptr, 0, nullptr, 0)));
+    EXPECT_EQ(WasmEdge_StatisticsGetSnapshot(Stats).TotalCost, 4U);
+    EXPECT_EQ(Reports, Automatic ? 2U : 0U);
+
+    // Disabling reports preserves the failed attempt and the accepted prefix.
+    EXPECT_TRUE(
+        isErrMatch(WasmEdge_ErrCode_CostLimitExceeded,
+                   WasmEdge_VMExecute(VM, Run, nullptr, 0, nullptr, 0)));
+    const auto Data = WasmEdge_StatisticsGetSnapshot(Stats);
+    EXPECT_EQ(Data.InstrCount, 6U);
+    EXPECT_EQ(Data.TotalCost, 5U);
+    EXPECT_EQ(Data.HostTimeNs, 0U);
+    EXPECT_EQ(Data.TotalTimeNs, Data.WasmTimeNs);
+    EXPECT_EQ(WasmEdge_StatisticsGetInstrCount(Stats), Data.InstrCount);
+    EXPECT_EQ(WasmEdge_StatisticsGetTotalCost(Stats), Data.TotalCost);
+    WasmEdge_StatisticsClear(Stats);
+    const auto Cleared = WasmEdge_StatisticsGetSnapshot(Stats);
+    EXPECT_EQ(Cleared.TotalCost, 0U);
+    EXPECT_EQ(Cleared.InstrCount, 0U);
+    EXPECT_EQ(Cleared.TotalTimeNs, 0U);
+    EXPECT_EQ(Reports, Automatic ? 3U : 0U);
+    EXPECT_EQ(Durations, Automatic ? 9U : 0U);
+
+    // A failed start also fails instantiation.
+    WasmEdge_StatisticsSetCostLimit(Stats, 1);
+    Reports = Durations = 0;
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMLoadWasmFromBytes(
+        VM,
+        WasmEdge_BytesWrap(Wasm.data(), static_cast<uint32_t>(Wasm.size())))));
+    EXPECT_TRUE(WasmEdge_ResultOK(WasmEdge_VMValidate(VM)));
+    EXPECT_TRUE(isErrMatch(WasmEdge_ErrCode_CostLimitExceeded,
+                           WasmEdge_VMInstantiate(VM)));
+    EXPECT_EQ(Reports, Automatic ? 1U : 0U);
+    EXPECT_EQ(WasmEdge_StatisticsGetSnapshot(Stats).TotalCost, 1U);
+    WasmEdge_VMDelete(VM);
+  }
+  WasmEdge_LogOff();
+  WasmEdge_LogSetCallback(nullptr);
+}
+
 TEST(APIUnitTest, ExecutorWithStatistics) {
   // Create contexts
   WasmEdge_ConfigureContext *Conf = WasmEdge_ConfigureCreate();
@@ -2678,6 +2781,14 @@ TEST(APIUnitTest, ExecutorWithStatistics) {
   // Statistics get total cost
   EXPECT_GT(WasmEdge_StatisticsGetTotalCost(Stat), 0ULL);
   EXPECT_EQ(WasmEdge_StatisticsGetTotalCost(nullptr), 0ULL);
+
+  // The snapshot includes completed Wasm and host calls.
+  const auto Data = WasmEdge_StatisticsGetSnapshot(Stat);
+  EXPECT_EQ(Data.InstrCount, WasmEdge_StatisticsGetInstrCount(Stat));
+  EXPECT_EQ(Data.TotalCost, WasmEdge_StatisticsGetTotalCost(Stat));
+  EXPECT_GT(Data.WasmTimeNs, 0U);
+  EXPECT_GT(Data.HostTimeNs, 0U);
+  EXPECT_EQ(Data.TotalTimeNs, Data.WasmTimeNs + Data.HostTimeNs);
 
   // Statistics clear
   WasmEdge_StatisticsClear(Stat);
