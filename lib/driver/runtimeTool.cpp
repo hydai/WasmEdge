@@ -6,6 +6,7 @@
 #include "common/configure.h"
 #include "common/filesystem.h"
 #include "common/spdlog.h"
+#include "common/statistics.h"
 #include "common/types.h"
 #include "common/version.h"
 #include "driver/tool.h"
@@ -211,13 +212,40 @@ int getFailedExitCode(const VM::VM &VM, const ErrCode &Err) {
   // It indicates that the execution of wasm has been aborted.
   return 128 + SIGABRT;
 }
+
+/// Writes the statistics of a command to the log once: before the results of
+/// its call, else when the command ends. Without a measurement it writes none.
+class StatisticsReport {
+public:
+  StatisticsReport(const Statistics::Statistics &S, const Configure &C) noexcept
+      : Stat(S), Conf(C) {}
+  StatisticsReport(const StatisticsReport &) = delete;
+  StatisticsReport &operator=(const StatisticsReport &) = delete;
+  ~StatisticsReport() noexcept { write(); }
+
+  void write() noexcept {
+    if (std::exchange(Written, true)) {
+      return;
+    }
+    const auto Data = Stat.getSnapshot();
+    if (Data.InstrCount != 0 || Data.TotalCost != 0 ||
+        Data.getTotalTimeNs() != 0) {
+      Stat.dumpToLog(Conf);
+    }
+  }
+
+private:
+  const Statistics::Statistics &Stat;
+  const Configure &Conf;
+  bool Written = false;
+};
 } // namespace
 
 static int
 ToolOnModule(WasmEdge::VM::VM &VM, const std::string &FuncName,
              std::optional<std::chrono::system_clock::time_point> Timeout,
-             struct DriverToolOptions &Opt,
-             const AST::FunctionType &FuncType) noexcept {
+             struct DriverToolOptions &Opt, const AST::FunctionType &FuncType,
+             StatisticsReport &Report) noexcept {
   std::vector<ValVariant> FuncArgs;
   std::vector<ValType> FuncArgTypes;
 
@@ -273,6 +301,7 @@ ToolOnModule(WasmEdge::VM::VM &VM, const std::string &FuncName,
 
   if (auto Result = getAsyncResult(
           VM.asyncExecute(FuncName, FuncArgs, FuncArgTypes), Timeout)) {
+    Report.write();
     // Print results.
     for (size_t I = 0; I < Result->size(); ++I) {
       switch ((*Result)[I].second.getCode()) {
@@ -325,7 +354,8 @@ static int
 ToolOnComponent(WasmEdge::VM::ComponentVM &VM, const std::string &FuncName,
                 std::optional<std::chrono::system_clock::time_point> Timeout,
                 struct DriverToolOptions &Opt,
-                const AST::Component::FuncType &FuncType) noexcept {
+                const AST::Component::FuncType &FuncType,
+                StatisticsReport &Report) noexcept {
   std::vector<ComponentValVariant> FuncArgs;
   std::vector<ComponentValType> FuncArgTypes;
 
@@ -403,6 +433,7 @@ ToolOnComponent(WasmEdge::VM::ComponentVM &VM, const std::string &FuncName,
 
   if (auto Result = getAsyncResult(
           VM.asyncExecute(FuncName, FuncArgs, FuncArgTypes), Timeout)) {
+    Report.write();
     // Print results.
     for (auto &&Val : *Result) {
       switch (Val.second.getCode()) {
@@ -445,6 +476,7 @@ static int runComponent(
     struct DriverToolOptions &Opt,
     std::optional<std::chrono::system_clock::time_point> Timeout) noexcept {
   VM::ComponentVM CompVM(Conf);
+  StatisticsReport Report(CompVM.getStatistics(), Conf);
 
   if (!registerLinkedModules(Opt, CompVM)) {
     return EXIT_FAILURE;
@@ -480,13 +512,14 @@ static int runComponent(
                FuncName);
     return EXIT_FAILURE;
   }
-  return ToolOnComponent(CompVM, FuncName, Timeout, Opt, *FuncType);
+  return ToolOnComponent(CompVM, FuncName, Timeout, Opt, *FuncType, Report);
 }
 
 int Tool(struct DriverToolOptions &Opt) noexcept {
   std::ios::sync_with_stdio(false);
 
   Configure Conf = createConfigure(Opt);
+  Conf.getStatisticsConfigure().setAutomaticLogging(false);
 
   std::optional<std::chrono::system_clock::time_point> Timeout;
   if (Opt.TimeLim.value() > 0) {
@@ -570,6 +603,7 @@ int Tool(struct DriverToolOptions &Opt) noexcept {
     return runComponent(Conf, std::move(*CompAST), Opt, Timeout);
   }
   const auto &ModAST = std::get<std::unique_ptr<AST::Module>>(*Unit);
+  StatisticsReport Report(VM.getStatistics(), Conf);
 
   // Get WASI module instance.
   Host::WasiModule *WasiMod = dynamic_cast<Host::WasiModule *>(
@@ -671,7 +705,7 @@ int Tool(struct DriverToolOptions &Opt) noexcept {
       return getFailedExitCode(VM, Result.error());
     }
   }
-  return ToolOnModule(VM, FuncName, Timeout, Opt, *FuncType);
+  return ToolOnModule(VM, FuncName, Timeout, Opt, *FuncType, Report);
 }
 
 } // namespace Driver
