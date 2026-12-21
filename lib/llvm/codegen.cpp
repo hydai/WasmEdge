@@ -308,7 +308,7 @@ Expect<void> outputNativeLibrary(const std::filesystem::path &OutputPath,
 
 Expect<void> outputWasmLibrary(LLVM::Context LLContext,
                                const std::filesystem::path &OutputPath,
-                               Span<const Byte> Data,
+                               Span<const Byte> Data, AOT::Metering Metering,
                                const LLVM::MemoryBuffer &OSVec) noexcept {
   std::filesystem::path SharedObjectName;
   {
@@ -351,7 +351,7 @@ Expect<void> outputWasmLibrary(LLVM::Context LLContext,
   {
     std::ostringstream OS;
     WriteName(OS, "wasmedge"sv);
-    WriteU32(OS, AOT::kBinaryVersion);
+    WriteU32(OS, Metering.getBinaryVersion());
 
 #if WASMEDGE_OS_LINUX
     WriteByte(OS, UINT8_C(1));
@@ -492,6 +492,7 @@ Expect<void> outputWasmLibrary(LLVM::Context LLContext,
       WriteU64(OS, Content.size());
       WriteName(OS, std::string_view(Content.data(), Content.size()));
     }
+    WriteU32(OS, Metering.encode());
     OSCustomSecVec = OS.str();
   }
 
@@ -587,6 +588,10 @@ Expect<void> CodeGen::codegen(Span<const Byte> WasmData, Data D,
     LLModule.addGlobal(Int32Ty, true, LLVMExternalLinkage,
                        LLVM::Value::getConstInt(Int32Ty, WasmData.size()),
                        "wasm.size");
+    LLModule.addGlobal(
+        Int32Ty, true, LLVMExternalLinkage,
+        LLVM::Value::getConstInt(Int32Ty, D.extract().Metering.encode()),
+        "wasmedge.metering");
     for (auto Fn = LLModule.getFirstFunction(); Fn; Fn = Fn.getNextFunction()) {
       if (Fn.getLinkage() == LLVMInternalLinkage) {
         Fn.setLinkage(LLVMExternalLinkage);
@@ -643,7 +648,8 @@ Expect<void> CodeGen::codegen(Span<const Byte> WasmData, Data D,
 
     if (Conf.getCompilerConfigure().getOutputFormat() ==
         CompilerConfigure::OutputFormat::Wasm) {
-      EXPECTED_TRY(outputWasmLibrary(LLContext, OutputPath, WasmData, OSVec));
+      EXPECTED_TRY(outputWasmLibrary(LLContext, OutputPath, WasmData,
+                                     D.extract().Metering, OSVec));
     } else {
       EXPECTED_TRY(outputNativeLibrary(OutputPath, OSVec));
     }

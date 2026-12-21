@@ -251,10 +251,10 @@ struct Compiler::CompileContext {
     CallTrap.addCallSiteAttribute(NoReturn);
     Builder.createUnreachable();
   }
-  void addVersionGlobal() noexcept {
-    LLModule.get().addGlobal(
-        Int32Ty, true, LLVMExternalLinkage,
-        LLVM::Value::getConstInt(Int32Ty, AOT::kBinaryVersion), "version");
+  void addVersionGlobal(uint32_t Version) noexcept {
+    LLModule.get().addGlobal(Int32Ty, true, LLVMExternalLinkage,
+                             LLVM::Value::getConstInt(Int32Ty, Version),
+                             "version");
   }
   void finalizeIntrinsicsTable() noexcept {
     if (auto Table = LLModule.get().getNamedGlobal("intrinsics")) {

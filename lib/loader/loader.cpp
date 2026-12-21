@@ -120,26 +120,19 @@ Loader::parseWasmUnit(const std::filesystem::path &FilePath) {
     std::shared_ptr<SharedLibrary> Library = std::make_shared<SharedLibrary>();
     EXPECTED_TRY(Library->load(FilePath).map_error(ReportError));
     EXPECTED_TRY(auto Version, Library->getVersion().map_error(ReportError));
-    if (Version != AOT::kBinaryVersion) {
+    if (!AOT::supportsBinaryVersion(Version)) {
       spdlog::error(ErrInfo::InfoMismatch(AOT::kBinaryVersion, Version));
+      spdlog::error("    AOT binary version {} is also accepted."sv,
+                    AOT::kLegacyBinaryVersion);
       spdlog::error(ErrInfo::InfoFile(FilePath));
       return Unexpect(ErrCode::Value::MalformedVersion);
     }
 
     EXPECTED_TRY(auto Code, Library->getWasm().map_error(ReportError));
 
-    // Keep the library alive and load executable symbols.
+    Library->loadMetering(Version);
     EXPECTED_TRY(FMgr.setCode(Code).map_error(ReportError));
-    EXPECTED_TRY(auto Unit, loadUnit().map_error(ReportError));
-    if (auto Ptr = std::get_if<std::unique_ptr<AST::Module>>(&Unit);
-        likely(!!Ptr)) {
-      EXPECTED_TRY(loadExecutable(**Ptr, Library).map_error(ReportError));
-    } else {
-      spdlog::error("Component Module is not supported in AOT."sv);
-      spdlog::error(ErrInfo::InfoFile(FilePath));
-      return Unexpect(ErrCode::Value::IllegalGrammar);
-    }
-    return Unit;
+    return loadUnit(std::move(Library)).map_error(ReportError);
   }
   default: {
     // Universal WASM, WASM, or other cases. Load and parse the module directly.
@@ -270,30 +263,43 @@ Loader::parseComponent(Span<const uint8_t> Code) {
 // Load module or component unit. See "include/loader/loader.h".
 Expect<std::variant<std::unique_ptr<AST::Component::Component>,
                     std::unique_ptr<AST::Module>>>
-Loader::loadUnit() {
+Loader::loadUnit(std::shared_ptr<SharedLibrary> Library) {
   EXPECTED_TRY(auto Preamble, loadPreamble());
   auto &[WasmMagic, Ver] = Preamble;
   if (Ver == ModuleVersion) {
     auto Mod = std::make_unique<AST::Module>();
     Mod->getMagic() = WasmMagic;
     Mod->getVersion() = Ver;
+    bool NoArtifact = false;
     if (Conf.getRuntimeConfigure().getRunMode() == RunMode::AOT) {
-      EXPECTED_TRY(loadModuleAOT(Mod->getAOTSection()));
+      if (!Library) {
+        EXPECTED_TRY(loadModuleAOT(Mod->getAOTSection()));
+      }
+      const auto &Options = Conf.getStatisticsConfigure();
+      const auto Metering =
+          Library ? Library->getMetering() : Mod->getAOTSection().getMetering();
+      NoArtifact = WASMType == InputType::WASM;
+      // The module loader skips the function bodies of an AOT artifact, so
+      // the choice comes before it.
+      if (!NoArtifact && !Metering.supports(Options.isInstructionCounting(),
+                                            Options.isCostMeasuring())) {
+        spdlog::warn("AOT code lacks compatible metering for the requested "
+                     "statistics, falling back to interpreter."sv);
+        WASMType = InputType::WASM;
+      }
     }
     // Seek to the position after the binary header.
     FMgr.seek(8);
     EXPECTED_TRY(loadModule(*Mod));
 
-    // Load library from AOT Section for the universal WASM case only when the
-    // configured run mode is AOT.
-    if (Conf.getRuntimeConfigure().getRunMode() == RunMode::AOT) {
-      if (WASMType == InputType::UniversalWASM) {
-        EXPECTED_TRY(loadUniversalWASM(*Mod));
-      } else if (WASMType == InputType::WASM) {
-        // AOT requested on a plain .wasm with no AOT artifact.
-        spdlog::warn("AOT was requested but the input has no AOT artifact, "
-                     "falling back to interpreter."sv);
-      }
+    if (WASMType == InputType::SharedLibrary) {
+      EXPECTED_TRY(loadExecutable(*Mod, std::move(Library)));
+    } else if (WASMType == InputType::UniversalWASM) {
+      EXPECTED_TRY(loadUniversalWASM(*Mod));
+    } else if (NoArtifact) {
+      // AOT requested on a plain .wasm with no AOT artifact.
+      spdlog::warn("AOT was requested but the input has no AOT artifact, "
+                   "falling back to interpreter."sv);
     }
     return Mod;
   } else if (Ver == ComponentVersion) {
@@ -308,6 +314,10 @@ Loader::loadUnit() {
     Comp->getVersion() = {Ver[0], Ver[1]};
     Comp->getLayer() = {Ver[2], Ver[3]};
     EXPECTED_TRY(loadComponent(*Comp));
+    if (Library) {
+      spdlog::error("Component Module is not supported in AOT."sv);
+      return Unexpect(ErrCode::Value::IllegalGrammar);
+    }
     return Comp;
   } else {
     return logLoadError(ErrCode::Value::MalformedVersion, FMgr.getLastOffset(),

@@ -128,6 +128,7 @@ Expect<void> AOTSection::load(const AST::AOTSection &AOTSec) noexcept {
     }
   }
 
+  Metering = AOTSec.getMetering();
   IntrinsicsAddress = AOTSec.getIntrinsicsAddress();
   TypesAddress = AOTSec.getTypesAddress();
   CodesAddress = AOTSec.getCodesAddress();

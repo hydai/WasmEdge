@@ -222,7 +222,10 @@ Expect<void> Compiler::optimize(LLVM::Module &LLModule,
 
 // Initialize the LLVM module held by the data for compilation: set the
 // target triple and the PIC level, and return the LLVM context.
-static LLVM::Context initLLVMModule(LLVM::Data &D) noexcept {
+static LLVM::Context
+initLLVMModule(LLVM::Data &D, const StatisticsConfigure &Options) noexcept {
+  D.extract().Metering =
+      AOT::Metering(Options.isInstructionCounting(), Options.isCostMeasuring());
   auto LLContext = D.extract().getLLContext();
   LLVM::Core::init(LLContext.unwrap());
   auto &LLModule = D.extract().LLModule;
@@ -242,13 +245,13 @@ Expect<Data> Compiler::compile(const AST::Module &Module) noexcept {
   spdlog::info("compile start"sv);
 
   LLVM::Data D;
-  auto LLContext = initLLVMModule(D);
+  auto LLContext = initLLVMModule(D, Conf.getStatisticsConfigure());
   auto &LLModule = D.extract().LLModule;
 
   CompileContext NewContext(LLContext, LLModule,
                             Conf.getCompilerConfigure().isGenericBinary());
   RAIICleanup Cleanup(Context, &NewContext);
-  Context->addVersionGlobal();
+  Context->addVersionGlobal(D.extract().Metering.getBinaryVersion());
 
   // Compile all sections and the function declarations.
   compileSections(Module, false);
@@ -697,13 +700,13 @@ LLVM::Compiler::compileInfrastructure(const AST::Module &Module) noexcept {
   spdlog::info("[lazy-jit]: compile infrastructure start"sv);
 
   Data D;
-  auto LLContext = initLLVMModule(D);
+  auto LLContext = initLLVMModule(D, Conf.getStatisticsConfigure());
   auto &LLModule = D.extract().LLModule;
 
   CompileContext NewContext(LLContext, LLModule,
                             Conf.getCompilerConfigure().isGenericBinary());
   RAIICleanup Cleanup(Context, &NewContext);
-  Context->addVersionGlobal();
+  Context->addVersionGlobal(D.extract().Metering.getBinaryVersion());
 
   // Compile all sections and the function declarations without bodies.
   compileSections(Module, false);
@@ -749,7 +752,7 @@ Compiler::compileFunctions(Data &&LLData, const AST::Module &Module,
   // and after a failed batch the leftover module must be discarded so its
   // declarations are not re-added on top of themselves.
   LLData.extract().resetModule();
-  auto LLContext = initLLVMModule(LLData);
+  auto LLContext = initLLVMModule(LLData, Conf.getStatisticsConfigure());
   auto &LLModule = LLData.extract().LLModule;
 
   CompileContext NewContext(LLContext, LLModule,
