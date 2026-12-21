@@ -404,8 +404,8 @@ Executor::atomicWait(Runtime::Instance::MemoryInstance &MemInst,
   }
 
   // A thread does not hold a part of the budget while it waits.
-  if (Meter.Budget && TopLease && TopLease->budget() == Meter.Budget) {
-    Meter.Budget->giveBack(*TopLease);
+  if (Meter.Budget) {
+    giveBackGas();
   }
 
   WaitingMemory.store(&MemInst, std::memory_order_release);

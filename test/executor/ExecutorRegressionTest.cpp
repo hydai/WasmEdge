@@ -16,6 +16,7 @@
 #include "common/spdlog.h"
 #include "common/types.h"
 #include "experimental/bit.hpp"
+#include "system/fault.h"
 #include "vm/vm.h"
 
 #include <array>
@@ -589,6 +590,7 @@ TEST(ExecutorRegressionTest, CostLimit) {
   //   6.  A host function invoked without a Wasm frame is charged its cost.
   //   7.  A host function changes the limit during the call.
   //   8.  A thread-local destructor runs Wasm when its thread ends.
+  //   9.  A fault in a host function ends its compiled caller.
 
   // Host function with a cost of 10.
   class Costly : public Runtime::HostFunction<Costly> {
@@ -846,6 +848,47 @@ TEST(ExecutorRegressionTest, CostLimit) {
     EXPECT_TRUE(Last);
     EXPECT_EQ(VM.getStatistics().getTotalCost(), 12U);
   }
+
+#ifdef WASMEDGE_USE_LLVM
+  // The fault handler lands in the compiled caller, so the host function does
+  // not return. The limit is the exact cost of the two calls that follow.
+  {
+    class Faulty : public Runtime::HostFunction<Faulty> {
+    public:
+      Faulty() : HostFunction(10) {}
+      Expect<void> body(const Runtime::CallingFrame &) {
+        Fault::emitFault(ErrCode::Value::MemoryOutOfBounds);
+      }
+    };
+    Configure Conf;
+    Conf.getRuntimeConfigure().setRunMode(RunMode::JIT);
+    Conf.getStatisticsConfigure().setCostMeasuring(true);
+    Runtime::Instance::ModuleInstance HostMod("host");
+    HostMod.addHostFunc("f", std::make_unique<Faulty>());
+    VM::VM VM(Conf);
+    ASSERT_TRUE(VM.registerModule(HostMod));
+    ASSERT_TRUE(VM.loadWasm(Wasm));
+    ASSERT_TRUE(VM.validate());
+    ASSERT_TRUE(VM.instantiate());
+    auto &Stats = VM.getStatistics();
+    const auto Res = VM.execute("host");
+    ASSERT_FALSE(Res);
+    EXPECT_EQ(Res.error(), ErrCode::Value::MemoryOutOfBounds);
+    EXPECT_EQ(Stats.getTotalCost(), 11U);
+    const auto Call = [&VM] {
+      return VM
+          .execute("else", {ValVariant(UINT32_C(0))}, {ValType(TypeCode::I32)})
+          .has_value();
+    };
+    Stats.setCostLimit(23);
+    EXPECT_TRUE(Call());
+    bool Other = false;
+    std::thread Worker([&] { Other = Call(); });
+    Worker.join();
+    EXPECT_TRUE(Other);
+    EXPECT_EQ(Stats.getTotalCost(), 23U);
+  }
+#endif
 }
 
 TEST(ExecutorRegressionTest, SharedCostLimit) {
@@ -1210,9 +1253,9 @@ TEST(ExecutorRegressionTest, SharedCostLimit) {
       spdlog::set_default_logger(Logger);
     }
 
-    // The log call does not end the host call: the inner call gets a new cell.
-    // The level keeps the statistics report of the inner call from the
-    // callback.
+    // A log call in a host function finds no cell of the thread: the inner
+    // call takes a new one. The level keeps the statistics report of the
+    // inner call from the callback.
     {
       const auto Logger = spdlog::default_logger();
       WasmEdge::Log::setLoggingCallback(

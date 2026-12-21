@@ -404,7 +404,7 @@ TEST(StatisticsTest, Lease) {
     A.run([&] {
       Bud.enroll(LB);
       EXPECT_TRUE(Bud.enterHost(&LA, 0));
-      Bud.leaveHost(&LA, true);
+      Bud.enroll(LA);
     });
     EXPECT_FALSE(LB.holdsPart());
     EXPECT_FALSE(LA.holdsPart());
@@ -449,14 +449,14 @@ TEST(StatisticsTest, Lease) {
     Budget::Lease LA, LB;
     A.run([&] {
       Bud.enroll(LA);
-      EXPECT_TRUE(Bud.enterHost(&LA, 0));
+      Bud.giveBack(LA);
       Bud.enroll(LB);
     });
     EXPECT_EQ(LB.unused(), 100U);
     A.run([&] {
       EXPECT_TRUE(LB.charge(10));
       Bud.withdraw(LB);
-      Bud.leaveHost(&LA, true);
+      EXPECT_TRUE(LA.charge(0));
     });
     EXPECT_EQ(LA.unused(), 90U);
     A.run([&] { Bud.withdraw(LA); });
@@ -509,7 +509,7 @@ TEST(StatisticsTest, Lease) {
         std::this_thread::yield();
       }
       EXPECT_TRUE(Bud.enterHost(&LA, 0));
-      Bud.leaveHost(&LA, true);
+      Bud.enroll(LA);
       Bud.enroll(LC);
     });
     EXPECT_FALSE(LA.holdsPart());
@@ -530,89 +530,78 @@ TEST(StatisticsTest, Lease) {
 TEST(StatisticsTest, LeaseHostCalls) {
   // Test the host call rules of a leased cell.
   //
-  //   1.  Give the part back for a host call and take one after it.
-  //   2.  Take no part while an outer host call is in progress.
-  //   3.  Keep the count when the cost is refused.
-  //   4.  Take no part after a failed host function.
-  //   5.  Charge without a cell.
-  //   6.  Drop a stale count at the next charge.
-  //   7.  Give the part back although the cost fits beside it.
+  //   1.  Remove the cell for a host call and enroll it after the call.
+  //   2.  Keep the cell when the cost is refused.
+  //   3.  Enroll without a part after a failed host function.
+  //   4.  Charge without a cell.
+  //   5.  Count a thread only while it has a cell.
+  //   6.  Take the part of the cell back at a host call.
 
   Statistics S(100);
   auto &Bud = S.getBudget();
   Budget::Lease LA;
   Bud.enroll(LA);
 
-  // The cost is charged without a part. The return takes the remainder.
+  // The cost is charged and the cell leaves the budget. The return takes the
+  // remainder.
   EXPECT_TRUE(Bud.enterHost(&LA, 10));
+  EXPECT_EQ(LA.budget(), nullptr);
   EXPECT_FALSE(LA.holdsPart());
-  EXPECT_TRUE(LA.inHost());
   EXPECT_EQ(S.getTotalCost(), 10U);
-  Bud.leaveHost(&LA, true);
-  EXPECT_FALSE(LA.inHost());
+  Bud.enroll(LA);
   EXPECT_EQ(LA.unused(), 90U);
 
-  // The return of the inner call takes no part.
-  EXPECT_TRUE(Bud.enterHost(&LA, 10));
-  EXPECT_TRUE(Bud.enterHost(&LA, 5));
-  Bud.leaveHost(&LA, true);
-  EXPECT_FALSE(LA.holdsPart());
-  EXPECT_TRUE(LA.inHost());
-  Bud.leaveHost(&LA, true);
-  EXPECT_EQ(LA.unused(), 75U);
-
-  // A refused inner call has no return.
-  EXPECT_TRUE(Bud.enterHost(&LA, 1));
+  // A refused cost adds nothing, and the cell stays without a part.
   EXPECT_FALSE(Bud.enterHost(&LA, 1000));
-  EXPECT_TRUE(Bud.enterHost(&LA, 1));
-  Bud.leaveHost(&LA, true);
+  EXPECT_EQ(LA.budget(), &Bud);
   EXPECT_FALSE(LA.holdsPart());
-  Bud.leaveHost(&LA, true);
-  EXPECT_EQ(LA.unused(), 73U);
+  EXPECT_EQ(S.getTotalCost(), 10U);
+  EXPECT_TRUE(LA.charge(1));
+  EXPECT_EQ(LA.unused(), 89U);
 
   // The next charge takes the part after a failed host function.
   EXPECT_TRUE(Bud.enterHost(&LA, 1));
-  Bud.leaveHost(&LA, false);
+  Bud.enroll(LA, false);
+  EXPECT_EQ(LA.budget(), &Bud);
   EXPECT_FALSE(LA.holdsPart());
-  EXPECT_FALSE(LA.inHost());
+  EXPECT_EQ(S.getTotalCost(), 12U);
   EXPECT_TRUE(LA.charge(1));
-  EXPECT_EQ(LA.unused(), 71U);
+  EXPECT_EQ(LA.unused(), 87U);
+  Bud.withdraw(LA);
 
   // A host function without a Wasm caller has no cell.
   {
     Statistics Plain(10);
     EXPECT_TRUE(Plain.getBudget().enterHost(nullptr, 10));
     EXPECT_FALSE(Plain.getBudget().enterHost(nullptr, 1));
-    Plain.getBudget().leaveHost(nullptr, true);
     EXPECT_EQ(Plain.getTotalCost(), 10U);
   }
 
-  // A charge shows that no host call is in progress.
-  EXPECT_TRUE(Bud.enterHost(&LA, 1));
-  EXPECT_TRUE(LA.charge(1));
-  EXPECT_FALSE(LA.inHost());
-  EXPECT_EQ(LA.unused(), 69U);
-  Bud.withdraw(LA);
-
-  // The peak is two, so the cell holds a part of the remainder.
+  // The second thread takes the remainder while the first one is in a host
+  // function. The return of the first one makes the parts small. The next
+  // host call of the first one takes its small part back.
   {
     Statistics Two(1000);
     Budget::Lease LT, Other;
     Two.getBudget().enroll(LT);
-    Stepper Second;
-    Second.run([&] {
-      Two.getBudget().enroll(Other);
-      Two.getBudget().withdraw(Other);
-    });
-    Two.getBudget().giveBack(LT);
-    EXPECT_TRUE(LT.charge(0));
-    ASSERT_TRUE(LT.holdsPart());
-    EXPECT_LE(LT.unused(), 500U);
     EXPECT_TRUE(Two.getBudget().enterHost(&LT, 10));
-    EXPECT_FALSE(LT.holdsPart());
+    Stepper Second;
+    Second.run([&] { Two.getBudget().enroll(Other); });
+    EXPECT_EQ(Other.unused(), 990U);
     EXPECT_EQ(Two.getTotalCost(), 10U);
-    Two.getBudget().leaveHost(&LT, false);
-    Two.getBudget().withdraw(LT);
+    Two.getBudget().enroll(LT);
+    EXPECT_FALSE(LT.holdsPart());
+    Second.run([&] { EXPECT_TRUE(Other.charge(1)); });
+    ASSERT_TRUE(Other.holdsPart());
+    EXPECT_LE(Other.unused(), 495U);
+    EXPECT_TRUE(LT.charge(1));
+    ASSERT_TRUE(LT.holdsPart());
+    EXPECT_LE(LT.unused() + Other.unused(), 988U);
+    EXPECT_EQ(Two.getTotalCost(), 12U);
+    EXPECT_TRUE(Two.getBudget().enterHost(&LT, 5));
+    EXPECT_FALSE(LT.holdsPart());
+    EXPECT_EQ(Two.getTotalCost(), 17U);
+    Second.run([&] { Two.getBudget().withdraw(Other); });
   }
 }
 

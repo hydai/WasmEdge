@@ -7,6 +7,14 @@
 #include <cstdint>
 #include <deque>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define WASMEDGE_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define WASMEDGE_NOINLINE __declspec(noinline)
+#else
+#define WASMEDGE_NOINLINE
+#endif
+
 namespace WasmEdge {
 namespace Executor {
 
@@ -16,8 +24,6 @@ thread_local Executor::ExecutorContext Executor::ExecutionContext;
 thread_local Executor::PendingExnStruct Executor::PendingExn;
 thread_local std::array<StackTraceEntry, 256> Executor::StackTrace;
 thread_local size_t Executor::StackTraceSize = 0;
-thread_local Statistics::ExecutionBudget::Lease *Executor::TopLease = nullptr;
-thread_local size_t Executor::LeaseDepth = 0;
 
 namespace {
 
@@ -25,10 +31,60 @@ namespace {
 /// that an activation left is used again.
 using LeaseStack = std::deque<Statistics::ExecutionBudget::Lease>;
 
-/// The pointer and the flag have no destructor: a call that runs after the
+/// These variables have no destructor: a call that runs after the
 /// thread-local destructors of its thread finds no cells and makes new ones.
 thread_local LeaseStack *ThreadLeases = nullptr;
 thread_local bool ThreadEnded = false;
+/// Innermost gas cell in use on this thread, of any budget. Null when none.
+thread_local Statistics::ExecutionBudget::Lease *TopLease = nullptr;
+/// Number of gas cells in use on this thread.
+thread_local size_t LeaseDepth = 0;
+
+/// Takes the next gas cell of the thread, enrolls it and makes it the
+/// innermost one.
+Statistics::ExecutionBudget::Lease &
+pushLease(Statistics::ExecutionBudget &Budget, bool Grant) noexcept {
+  if (unlikely(!ThreadLeases)) {
+    // Frees the cells when the thread ends. Cells in use stay, because their
+    // budgets still point at them.
+    struct Keeper {
+      ~Keeper() noexcept {
+        ThreadEnded = true;
+        if (LeaseDepth == 0) {
+          delete ThreadLeases;
+          ThreadLeases = nullptr;
+        }
+      }
+    };
+    if (!ThreadEnded) {
+      thread_local Keeper AtThreadExit;
+    }
+    ThreadLeases = new LeaseStack;
+  }
+  auto &Cells = *ThreadLeases;
+  if (LeaseDepth == Cells.size()) {
+    Cells.emplace_back();
+  }
+  auto &Cell = Cells[LeaseDepth++];
+  Budget.enroll(Cell, Grant);
+  TopLease = &Cell;
+  return Cell;
+}
+
+/// Withdraws the gas cells of the thread above a depth.
+void popLeases(size_t Depth) noexcept {
+  auto &Cells = *ThreadLeases;
+  while (LeaseDepth > Depth) {
+    auto &Cell = Cells[--LeaseDepth];
+    Cell.budget()->withdraw(Cell);
+  }
+  TopLease = Depth ? &Cells[Depth - 1] : nullptr;
+  // An ended thread has no destructor left that frees the cells.
+  if (unlikely(ThreadEnded) && Depth == 0) {
+    delete ThreadLeases;
+    ThreadLeases = nullptr;
+  }
+}
 
 /// Helper for the call proxies: keep an escaped exception pending for the
 /// post-call check in the compiled caller and skip the results.
@@ -84,54 +140,79 @@ struct Executor::ProxyHelper<Expect<RetT> (Executor::*)(Runtime::StackManager &,
   }
 };
 
-void Executor::giveBackGas() noexcept {
+WASMEDGE_NOINLINE void Executor::giveBackGas() noexcept {
   // Only the top cell of a thread can hold a part.
-  if (TopLease && TopLease->holdsPart()) {
+  if (TopLease) {
     TopLease->budget()->giveBack(*TopLease);
   }
 }
 
-Statistics::ExecutionBudget::Lease &
-Executor::pushLease(Statistics::ExecutionBudget &Budget) noexcept {
-  if (unlikely(!ThreadLeases)) {
-    // Frees the cells when the thread ends. Cells in use stay, because their
-    // budgets still point at them.
-    struct Keeper {
-      ~Keeper() noexcept {
-        ThreadEnded = true;
-        if (LeaseDepth == 0) {
-          delete ThreadLeases;
-          ThreadLeases = nullptr;
-        }
-      }
-    };
-    if (!ThreadEnded) {
-      thread_local Keeper AtThreadExit;
-    }
-    ThreadLeases = new LeaseStack;
-  }
-  auto &Cells = *ThreadLeases;
-  if (LeaseDepth == Cells.size()) {
-    Cells.emplace_back();
-  }
-  auto &Cell = Cells[LeaseDepth++];
-  Budget.enroll(Cell);
-  TopLease = &Cell;
-  return Cell;
+WASMEDGE_NOINLINE Statistics::ExecutionBudget::Lease *
+Executor::topLease() noexcept {
+  return TopLease;
 }
 
-void Executor::popLeases(size_t Depth) noexcept {
-  auto &Cells = *ThreadLeases;
-  while (LeaseDepth > Depth) {
-    auto &Cell = Cells[--LeaseDepth];
-    Cell.budget()->withdraw(Cell);
+WASMEDGE_NOINLINE Executor::LeaseState
+Executor::beginLease(Statistics::ExecutionBudget *Budget) noexcept {
+  bool Pushed = false;
+  if (Budget && (!TopLease || TopLease->budget() != Budget)) {
+    pushLease(*Budget, true);
+    Pushed = true;
   }
-  TopLease = Depth ? &Cells[Depth - 1] : nullptr;
-  // An ended thread has no destructor left that frees the cells.
-  if (unlikely(ThreadEnded) && Depth == 0) {
-    delete ThreadLeases;
-    ThreadLeases = nullptr;
+  return {Budget ? TopLease : nullptr, TopLease ? TopLease->budget() : nullptr,
+          LeaseDepth, Pushed};
+}
+
+WASMEDGE_NOINLINE void Executor::endLease() noexcept {
+  if (likely(LeaseDepth != 0)) {
+    popLeases(LeaseDepth - 1);
   }
+}
+
+WASMEDGE_NOINLINE void
+Executor::restoreLeases(const LeaseState &Begin) noexcept {
+  // Inner activations that the jump skipped left their cells.
+  if (LeaseDepth > Begin.Depth) {
+    popLeases(Begin.Depth);
+  }
+  if (!Begin.Top) {
+    return;
+  }
+  // A host call that the jump skipped took the innermost cell away, and an
+  // inner activation can have a cell in its place.
+  if (LeaseDepth == Begin.Depth && TopLease->budget() != Begin.Top) {
+    popLeases(Begin.Depth - 1);
+  }
+  if (LeaseDepth < Begin.Depth) {
+    pushLease(*Begin.Top, false);
+  } else {
+    Begin.Top->giveBack(*TopLease);
+  }
+}
+
+WASMEDGE_NOINLINE bool
+Executor::enterHostCall(Statistics::ExecutionBudget &Budget, uint64_t Cost,
+                        bool &Left) noexcept {
+  auto *Cell = TopLease;
+  if (Cell && Cell->budget() != &Budget) {
+    Cell = nullptr;
+  }
+  if (unlikely(!Budget.enterHost(Cell, Cost))) {
+    return false;
+  }
+  if (Cell) {
+    // The budget removed the cell, so the thread only forgets it.
+    --LeaseDepth;
+    TopLease = LeaseDepth ? &(*ThreadLeases)[LeaseDepth - 1] : nullptr;
+    Left = true;
+  }
+  return true;
+}
+
+WASMEDGE_NOINLINE void
+Executor::leaveHostCall(Statistics::ExecutionBudget &Budget,
+                        bool Grant) noexcept {
+  pushLease(Budget, Grant);
 }
 
 #if defined(__clang_major__) && __clang_major__ >= 10

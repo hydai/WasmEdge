@@ -48,7 +48,7 @@ Executor::SavedThreadLocal::SavedThreadLocal(
     ExecutionContext.UnitCosts = Budget->hasUnitCosts();
     // The cell holds UINT64_MAX minus its unused units, so the limit of the
     // budget is not in the context.
-    ExecutionContext.Gas = TopLease->counter();
+    ExecutionContext.Gas = topLease()->counter();
     ExecutionContext.GasLimit = UINT64_MAX;
   } else {
     // Every cost is zero, and the state lets the inline check accept it.
@@ -185,29 +185,25 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
                        IsNativeEntry     // For native entry
     );
 
-    // The cell of the caller holds no part during the host function. Every
-    // way out leaves the host call once.
+    // The thread has no gas cell during the host function, which can stop
+    // the call and let it go on in another thread. Every way out takes a cell
+    // on the thread that the call is in then.
     struct HostCall {
       Statistics::ExecutionBudget *Budget;
-      Statistics::ExecutionBudget::Lease *Cell;
       bool Succeeded;
       ~HostCall() noexcept {
         if (Budget) {
-          Budget->leaveHost(Cell, Succeeded);
+          leaveHostCall(*Budget, Succeeded);
         }
       }
     };
-    Statistics::ExecutionBudget::Lease *Cell = nullptr;
-    if (Meter.Budget) {
-      if (TopLease && TopLease->budget() == Meter.Budget) {
-        Cell = TopLease;
-      }
-      if (unlikely(!Meter.Budget->enterHost(Cell, HostFunc.getCost()))) {
-        spdlog::error(ErrCode::Value::CostLimitExceeded);
-        return Unexpect(ErrCode::Value::CostLimitExceeded);
-      }
+    bool Left = false;
+    if (Meter.Budget &&
+        unlikely(!enterHostCall(*Meter.Budget, HostFunc.getCost(), Left))) {
+      spdlog::error(ErrCode::Value::CostLimitExceeded);
+      return Unexpect(ErrCode::Value::CostLimitExceeded);
     }
-    HostCall Exit{Meter.Budget, Cell, false};
+    HostCall Exit{Left ? Meter.Budget : nullptr, false};
     if (Meter.Timing) {
       Meter.Timing->stopRecordWasm();
       Meter.Timing->startRecordHost();
@@ -309,8 +305,8 @@ Expect<AST::InstrView::iterator> Executor::enterFunction(
     }
     if (unlikely(Err)) {
       // A thread does not hold a part while it reports a failure.
-      if (auto *Cell = Gas.get()) {
-        Meter.Budget->giveBack(*Cell);
+      if (Meter.Budget) {
+        giveBackGas();
       }
       if (Err != ErrCode::Value::Terminated) {
         spdlog::error(Err);

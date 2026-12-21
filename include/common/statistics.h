@@ -166,8 +166,6 @@ public:
         Slot.Count.Total.store(Total + Cost, std::memory_order_relaxed);
         return true;
       }
-      // A charge shows that no host call is in progress below the cell.
-      HostCalls = 0;
       return Owner->settle(this, Cost, true);
     }
 
@@ -181,8 +179,6 @@ public:
                  ? UINT64_MAX - Slot.Count.Total.load(std::memory_order_relaxed)
                  : 0;
     }
-    /// A host call is in progress below this cell.
-    bool inHost() const noexcept { return HostCalls != 0; }
     /// Compiled code charges on this word. The state word follows it.
     std::atomic_uint64_t *counter() noexcept { return &Slot.Count.Total; }
 
@@ -199,19 +195,18 @@ public:
     Lease *Next = nullptr;
     Lease *Prev = nullptr;
     std::thread::id Thread;
-    uint32_t HostCalls = 0;
     // The total is UINT64_MAX minus the unused units. Only ledger code that
     // holds the lock writes the state word.
     Isolated Slot;
   };
 
-  /// Register a cell of the calling thread and give it a part.
+  /// Register a cell of the calling thread. With Grant, give it a part.
 #if defined(__GNUC__) || defined(__clang__)
   __attribute__((noinline))
 #elif defined(_MSC_VER)
   __declspec(noinline)
 #endif
-  void enroll(Lease &Cell) noexcept {
+  void enroll(Lease &Cell, bool Grant = true) noexcept {
     const auto Self = std::this_thread::get_id();
     Guard Hold(*this);
     // A thread counts once. A second thread ends the whole-remainder parts.
@@ -223,7 +218,6 @@ public:
     }
     Cell.Owner = this;
     Cell.Thread = Self;
-    Cell.HostCalls = 0;
     Cell.Slot.Count.Total.store(UINT64_MAX, std::memory_order_relaxed);
     Cell.Slot.Count.State.store(Empty, std::memory_order_relaxed);
     Cell.Prev = nullptr;
@@ -232,7 +226,7 @@ public:
       Cells->Prev = &Cell;
     }
     Cells = &Cell;
-    if (mayGrant()) {
+    if (Grant && mayGrant()) {
       grant(Cell, 0);
     }
   }
@@ -247,55 +241,23 @@ public:
   void withdraw(Lease &Cell) noexcept {
     Guard Hold(*this);
     takeBack(Cell);
-    if (Cell.Prev) {
-      Cell.Prev->Next = Cell.Next;
-    } else {
-      Cells = Cell.Next;
-    }
-    if (Cell.Next) {
-      Cell.Next->Prev = Cell.Prev;
-    }
-    Cell.Owner = nullptr;
-    Cell.HostCalls = 0;
-    if (!hasCellOf(Cell.Thread)) {
-      --Threads;
-    }
+    unlink(Cell);
   }
 
   /// Take the part of a cell back. The owner thread calls it while it runs
   /// Wasm on the cell, before it blocks or reports a failure.
   void giveBack(Lease &Cell) noexcept {
-    Cell.HostCalls = 0;
     if (Cell.holdsPart()) {
       Guard Hold(*this);
       takeBack(Cell);
     }
   }
 
-  /// Charge the cost of a host function. The cell, if any, holds no part
-  /// until the matching leaveHost. A refused cost has no matching leaveHost.
+  /// Charge the cost of a host function and remove the cell of its caller, if
+  /// any. A host function can go on in another thread, so a thread has no cell
+  /// while one runs. A refused cost keeps the cell.
   bool enterHost(Lease *Cell, uint64_t Cost) noexcept {
-    if (!settle(Cell, Cost, false)) {
-      return false;
-    }
-    if (Cell) {
-      ++Cell->HostCalls;
-    }
-    return true;
-  }
-
-  /// Leave a host function. With Renew, the cell takes a part when no outer
-  /// host call is in progress.
-  void leaveHost(Lease *Cell, bool Renew) noexcept {
-    if (!Cell || Cell->HostCalls == 0) {
-      return;
-    }
-    if (--Cell->HostCalls == 0 && Renew) {
-      Guard Hold(*this);
-      if (mayGrant()) {
-        grant(*Cell, 0);
-      }
-    }
+    return settle(Cell, Cost, false);
   }
 
 private:
@@ -332,6 +294,23 @@ private:
       }
     }
     return false;
+  }
+
+  /// Remove a cell that holds no part. The lock is held, and the thread of the
+  /// cell calls it.
+  void unlink(Lease &Cell) noexcept {
+    if (Cell.Prev) {
+      Cell.Prev->Next = Cell.Next;
+    } else {
+      Cells = Cell.Next;
+    }
+    if (Cell.Next) {
+      Cell.Next->Prev = Cell.Prev;
+    }
+    Cell.Owner = nullptr;
+    if (!hasCellOf(Cell.Thread)) {
+      --Threads;
+    }
   }
 
   /// Unused units of every cell that holds a part. The lock is held.
@@ -373,7 +352,13 @@ private:
   }
 
   /// Take back the parts of the calling thread, so that no thread waits for
-  /// itself. The lock is held.
+  /// itself. The lock is held. Not inline: a caller that changes its thread
+  /// must not keep the identifier of the old one.
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#elif defined(_MSC_VER)
+  __declspec(noinline)
+#endif
   bool takeBackOwn() noexcept {
     const auto Self = std::this_thread::get_id();
     bool Found = false;
@@ -422,8 +407,9 @@ private:
     }
   }
 
-  /// The slow path of a charge. The cell gives its part back and, with Renew,
-  /// takes a new one. Only a ledger with no part out refuses a cost.
+  /// The slow path of a charge. The cell gives its part back. With Renew it
+  /// takes a new one, else an accepted cost removes it. Only a ledger with no
+  /// part out refuses a cost.
 #if defined(__GNUC__) || defined(__clang__)
   __attribute__((noinline))
 #elif defined(_MSC_VER)
@@ -447,8 +433,12 @@ private:
       }
       recall();
     }
-    if (Renew && mayGrant()) {
-      grant(*Cell, Cost);
+    if (Cell) {
+      if (!Renew) {
+        unlink(*Cell);
+      } else if (mayGrant()) {
+        grant(*Cell, Cost);
+      }
     }
     unlock();
     return true;
