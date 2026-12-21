@@ -23,6 +23,7 @@ Expect<void> Executor::runIfElseOp(Runtime::StackManager &StackMgr,
       if (Stat) {
         Stat->incInstrCount();
         if (unlikely(!Stat->addInstrCost(OpCode::Else))) {
+          spdlog::error(ErrCode::Value::CostLimitExceeded);
           return Unexpect(ErrCode::Value::CostLimitExceeded);
         }
       }

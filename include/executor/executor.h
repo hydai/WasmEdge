@@ -1077,7 +1077,7 @@ private:
   /// Execution context for compiled functions.
   struct ExecutorContext {
     std::atomic_uint64_t *InstrCount;
-    uint64_t *CostTable;
+    const uint64_t *CostTable;
     std::atomic_uint64_t *Gas;
     uint64_t GasLimit;
     std::atomic_uint32_t *StopToken;

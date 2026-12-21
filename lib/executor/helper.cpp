@@ -41,7 +41,7 @@ Executor::SavedThreadLocal::SavedThreadLocal(
       reinterpret_cast<void *const *>(&PendingExn.TagInst);
   if (Ex.Stat) {
     ExecutionContext.InstrCount = &Ex.Stat->getInstrCountRef();
-    ExecutionContext.CostTable = Ex.Stat->getCostTable().data();
+    ExecutionContext.CostTable = std::as_const(*Ex.Stat).getCostTable().data();
     ExecutionContext.Gas = &Ex.Stat->getTotalCostRef();
     ExecutionContext.GasLimit = Ex.Stat->getCostLimit();
   } else {

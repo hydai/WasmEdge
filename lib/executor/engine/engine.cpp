@@ -2252,6 +2252,7 @@ Expect<void> Executor::execute(Runtime::StackManager &StackMgr,
       // Add cost. Note: if-else cases should be processed additionally.
       if (IsCostMeasuring && unlikely(!Stat->addInstrCost(PC->getOpCode()))) {
         const AST::Instruction &Instr = *PC;
+        spdlog::error(ErrCode::Value::CostLimitExceeded);
         spdlog::error(
             ErrInfo::InfoInstruction(Instr.getOpCode(), Instr.getOffset()));
         return Unexpect(ErrCode::Value::CostLimitExceeded);
