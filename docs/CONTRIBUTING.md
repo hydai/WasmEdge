@@ -18,6 +18,27 @@ Issue forms include `s-triage`.
 The [Flag unlabeled issues] workflow checks every newly opened issue.
 If it has no label, the workflow comments with the issue template requirements and closes it, regardless of the author.
 
+### Claim an issue
+
+To claim an open, unassigned issue labeled `help wanted`, comment `/assign` on it.
+You can also claim an issue you opened.
+The [assignment workflow](../.github/workflows/assign-issue.yml) assigns you and replies with a deadline.
+
+- Open a pull request that links the issue within 7 days, for example with `Fixes #1234`.
+  An open pull request, even a draft, keeps your claim. If it is closed, the 7 days start again.
+- If you cannot continue, comment `/unassign`.
+- A claim without an open pull request is released after the deadline.
+  Maintainers can release a claim at any time with `/unassign @username`.
+
+The workflow ignores a claim without a reply if:
+
+- you already hold an open issue,
+- you have an open pull request for something else,
+- you were unassigned from this issue before, or
+- another contributor's open pull request links the issue.
+
+In these cases, or if the issue has no `help wanted` label, comment with a short plan and ask a maintainer to assign you.
+
 [issue templates]: https://github.com/WasmEdge/WasmEdge/issues/new/choose
 [silently drops labels]: https://docs.github.com/en/rest/issues/issues#create-an-issue
 [Flag unlabeled issues]: ../.github/workflows/flag-unlabeled-issues.yml
