@@ -125,19 +125,6 @@ jobs:
               (issueData.assignees ?? []).some(
                 (assignee) => assignee.login.toLowerCase() === target.toLowerCase(),
               );
-            const isOwner = async (login) => {
-              try {
-                const { data: user } = await github.rest.users.getByUsername({
-                  username: login,
-                });
-                return owners.has(user.id);
-              } catch (error) {
-                if (error?.status === 404) {
-                  return false;
-                }
-                throw error;
-              }
-            };
 
             try {
               const { data: issue } = await github.rest.issues.get(issueParams);
@@ -169,22 +156,25 @@ jobs:
                 return;
               }
 
+              let targetId;
               try {
-                await github.rest.issues.checkUserCanBeAssignedToIssue({
-                  ...issueParams,
-                  assignee: target,
-                });
+                const { data: user } = await github.rest.users.getByUsername({ username: target });
+                if (!Number.isSafeInteger(user.id) || user.id <= 0 ||
+                    user.login.toLowerCase() !== target.toLowerCase()) {
+                  throw new Error('Cannot verify the target account.');
+                }
+                targetId = user.id;
               } catch (error) {
                 if (error?.status !== 404) {
                   throw error;
                 }
                 await reply(
-                  `@${actor}, GitHub does not allow \`@${target}\` to be assigned to this issue.`,
+                  `@${actor}, GitHub could not find the account \`@${target}\`.`,
                 );
                 return;
               }
 
-              if (!(await isOwner(target))) {
+              if (!owners.has(targetId)) {
                 const assignedIssues = await github.paginate(
                   github.rest.issues.listForRepo,
                   {
@@ -220,15 +210,15 @@ jobs:
                   ...issueParams,
                   assignees: [target],
                 });
-              if (!hasAssignee(assignedIssue)) {
+              if (!assignedIssue.assignees.some((user) => user.id === targetId)) {
+                core.setFailed('GitHub did not return the requested assignee.');
                 await reply(
-                  `@${actor}, GitHub did not allow \`@${target}\` to be assigned to this issue.`,
+                  `@${actor}, GitHub did not confirm the assignment of \`@${target}\`. Please check the issue.`,
                 );
                 return;
               }
-              const otherAssignees = (assignedIssue.assignees ?? []).filter(
-                (assignee) =>
-                  assignee.login.toLowerCase() !== target.toLowerCase(),
+              const otherAssignees = assignedIssue.assignees.filter(
+                (assignee) => assignee.id !== targetId,
               );
               if (otherAssignees.length > 0) {
                 const others = otherAssignees

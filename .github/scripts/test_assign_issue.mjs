@@ -120,7 +120,7 @@ const workflowOwnerUserIds = ownerUserIdsMatch[1];
 const makeIssue = (assignees = [], state = 'open', number = 1) => ({
   number,
   state,
-  assignees: assignees.map((login) => ({ login })),
+  assignees: assignees.map((login) => ({ login, id: login === 'Alice' ? 4242 : 4243 })),
   html_url: `https://github.com/WasmEdge/WasmEdge/issues/${number}`,
 });
 
@@ -134,8 +134,7 @@ async function runScenario({
   issueError,
   commentError,
   conflictingIssues = [],
-  assignable = true,
-  eligibilityStatus = 404,
+  assignmentError,
   assignmentResult = makeIssue(['Alice']),
   targetUserId = 4242,
   targetLookupError,
@@ -150,7 +149,6 @@ async function runScenario({
   const failures = [];
   const warnings = [];
   let issueFetches = 0;
-  let eligibilityChecks = 0;
   const listForRepo = async () => {};
   const github = {
     rest: {
@@ -171,16 +169,11 @@ async function runScenario({
           return { data: structuredClone(issue) };
         },
         listForRepo,
-        checkUserCanBeAssignedToIssue: async () => {
-          eligibilityChecks += 1;
-          if (!assignable) {
-            const error = new Error('Not assignable');
-            error.status = eligibilityStatus;
-            throw error;
-          }
-        },
         addAssignees: async (params) => {
           addAssigneeCalls.push(structuredClone(params));
+          if (assignmentError) {
+            throw assignmentError;
+          }
           return { data: structuredClone(assignmentResult) };
         },
       },
@@ -240,7 +233,6 @@ async function runScenario({
     commentCalls,
     comments,
     conflictScanParams,
-    eligibilityChecks,
     failures,
     issueFetches,
     targetLookups,
@@ -425,7 +417,7 @@ test('rejects assignment on a closed issue', async () => {
   assert.equal(result.workflowError, undefined);
   assert.equal(result.issueFetches, 1);
   assert.deepEqual(result.conflictScanParams, []);
-  assert.equal(result.eligibilityChecks, 0);
+  assert.deepEqual(result.targetLookups, []);
   assert.equal(result.added, 0);
   assert.deepEqual(result.comments, [
     '@hydai, only open issues can be assigned.',
@@ -436,7 +428,7 @@ test('reports when the target is already the sole assignee', async () => {
   const result = await runScenario({ issue: makeIssue(['Alice']) });
 
   assert.equal(result.workflowError, undefined);
-  assert.equal(result.eligibilityChecks, 0);
+  assert.deepEqual(result.targetLookups, []);
   assert.equal(result.added, 0);
   assert.deepEqual(result.comments, [
     '@hydai, `@alice` is already assigned to this issue.',
@@ -447,7 +439,7 @@ test('rejects an issue that is already assigned to someone else', async () => {
   const result = await runScenario({ issue: makeIssue(['Bob']) });
 
   assert.equal(result.workflowError, undefined);
-  assert.equal(result.eligibilityChecks, 0);
+  assert.deepEqual(result.targetLookups, []);
   assert.equal(result.added, 0);
   assert.deepEqual(result.comments, [
     '@hydai, this issue is already assigned to `@Bob`. Each issue can be assigned to only one contributor.',
@@ -479,7 +471,6 @@ test('rejects a target who already holds another open issue', async () => {
   });
 
   assert.equal(result.workflowError, undefined);
-  assert.equal(result.eligibilityChecks, 1);
   assert.deepEqual(result.targetLookups, [{ username: 'alice' }]);
   assert.equal(result.added, 0);
   assert.deepEqual(result.comments, [
@@ -490,11 +481,11 @@ test('rejects a target who already holds another open issue', async () => {
 test('lets an owner target hold more than one open issue', async () => {
   const result = await runScenario({
     targetUserId: 2776756,
+    assignmentResult: { assignees: [{ login: 'Alice', id: 2776756 }] },
     conflictingIssues: [makeIssue(['Alice'], 'open', 2)],
   });
 
   assert.equal(result.workflowError, undefined);
-  assert.equal(result.eligibilityChecks, 1);
   assert.deepEqual(result.targetLookups, [{ username: 'alice' }]);
   assert.deepEqual(result.conflictScanParams, []);
   assert.equal(result.added, 1);
@@ -514,22 +505,25 @@ test('keeps the one open issue limit for a target outside the owner allowlist', 
   assert.match(result.comments[0], /^@hydai, `@alice` is already assigned to /);
 });
 
-test('keeps the one open issue limit when the target account cannot be resolved', async () => {
+test('stops before assignment when the target account cannot be resolved', async () => {
   const targetLookupError = new Error('Not Found');
   targetLookupError.status = 404;
-  const result = await runScenario({
-    targetLookupError,
-    conflictingIssues: [makeIssue(['Alice'], 'open', 2)],
-  });
+  const result = await runScenario({ targetLookupError });
 
   assert.equal(result.workflowError, undefined);
-  assert.equal(result.conflictScanParams.length, 1);
+  assert.deepEqual(result.conflictScanParams, []);
   assert.equal(result.added, 0);
-  assert.equal(result.comments.length, 1);
-  assert.match(result.comments[0], /^@hydai, `@alice` is already assigned to /);
+  assert.deepEqual(result.comments, ['@hydai, GitHub could not find the account `@alice`.']);
 });
 
-test('reports an unexpected owner lookup failure', async () => {
+test('requires a valid account ID before scanning or assigning', async () => {
+  const result = await runScenario({ targetUserId: null });
+  assert.deepEqual(result.conflictScanParams, []);
+  assert.equal(result.added, 0);
+  assert.deepEqual(result.failures, ['The /assign command failed: Cannot verify the target account.']);
+});
+
+test('reports an unexpected account lookup failure', async () => {
   const targetLookupError = new Error('Server Error');
   targetLookupError.status = 500;
   const result = await runScenario({ targetLookupError });
@@ -570,27 +564,23 @@ test('reports a malformed owner allowlist without assigning', async () => {
   assert.match(result.failures[0], /^The \/assign command failed: /);
 });
 
-test('reports a target that cannot be assigned before scanning for conflicts', async () => {
-  const result = await runScenario({ assignable: false });
+test('assigns the reporter without a separate eligibility endpoint', async () => {
+  const issue = { ...makeIssue(), user: { login: 'Alice', id: 4242 } };
+  const result = await runScenario({ issue, payloadIssue: issue });
 
-  assert.equal(result.workflowError, undefined);
-  assert.equal(result.eligibilityChecks, 1);
-  assert.deepEqual(result.conflictScanParams, []);
-  assert.equal(result.added, 0);
-  assert.deepEqual(result.comments, [
-    '@hydai, GitHub does not allow `@alice` to be assigned to this issue.',
-  ]);
+  assert.equal(result.added, 1);
+  assert.equal(result.conflictScanParams.length, 1);
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(result.comments, ['Assigned this issue to @alice.']);
 });
 
-test('reports an unexpected eligibility-check failure', async () => {
-  const result = await runScenario({
-    assignable: false,
-    eligibilityStatus: 403,
-  });
+test('reports an assignment rejected by GitHub', async () => {
+  const assignmentError = Object.assign(new Error('Not assignable'), { status: 403 });
+  const result = await runScenario({ assignmentError });
 
   assert.equal(result.workflowError, undefined);
-  assert.deepEqual(result.conflictScanParams, []);
-  assert.equal(result.added, 0);
+  assert.equal(result.conflictScanParams.length, 1);
+  assert.equal(result.added, 1);
   assert.deepEqual(result.comments, [
     '@hydai, the `/assign` command failed unexpectedly. Please try again later.',
   ]);
@@ -605,7 +595,7 @@ test('reports an unexpected issue-lookup failure', async () => {
   const result = await runScenario({ issueError });
 
   assert.equal(result.workflowError, undefined);
-  assert.equal(result.eligibilityChecks, 0);
+  assert.deepEqual(result.targetLookups, []);
   assert.equal(result.added, 0);
   assert.deepEqual(result.comments, [
     '@hydai, the `/assign` command failed unexpectedly. Please try again later.',
@@ -615,14 +605,16 @@ test('reports an unexpected issue-lookup failure', async () => {
   ]);
 });
 
-test('reports when GitHub silently ignores the assignee', async () => {
-  const result = await runScenario({ assignmentResult: makeIssue() });
-
-  assert.equal(result.workflowError, undefined);
-  assert.equal(result.added, 1);
-  assert.deepEqual(result.comments, [
-    '@hydai, GitHub did not allow `@alice` to be assigned to this issue.',
-  ]);
+test('fails when GitHub omits the requested account or returns a different ID', async () => {
+  for (const assignmentResult of [makeIssue(), { assignees: [{ login: 'Alice', id: 99 }] }]) {
+    const result = await runScenario({ assignmentResult });
+    assert.equal(result.workflowError, undefined);
+    assert.equal(result.added, 1);
+    assert.deepEqual(result.failures, ['GitHub did not return the requested assignee.']);
+    assert.deepEqual(result.comments, [
+      '@hydai, GitHub did not confirm the assignment of `@alice`. Please check the issue.',
+    ]);
+  }
 });
 
 test('reports when a concurrent assignment left another assignee in place', async () => {
@@ -660,7 +652,7 @@ test('assigns an eligible target and excludes pull requests and this issue from 
 
   assert.equal(result.workflowError, undefined);
   assert.equal(result.issueFetches, 1);
-  assert.equal(result.eligibilityChecks, 1);
+  assert.deepEqual(result.targetLookups, [{ username: 'alice' }]);
   assert.deepEqual(result.conflictScanParams, [
     {
       owner: 'WasmEdge',
