@@ -3,6 +3,9 @@ name: Assign issue contributors
 on:
   issue_comment:
     types: [created]
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
 
 permissions: {}
 
@@ -10,9 +13,8 @@ jobs:
   assign-issue:
     name: Process /assign command
     # User IDs of the maintainers, committers, and reviewers in docs/OWNER.md;
-    # update this list manually when that list changes, and keep it identical to
-    # the OWNER_USER_IDS environment variable of the "Assign contributor" step
-    # because a job-level "if" cannot read the env context.
+    # update this list manually when that list changes, and keep every copy in
+    # this file identical because a job-level "if" cannot read the env context.
     #   10806 = juntao
     #   251849 = ibmibmibm
     #   274041 = dm4
@@ -67,6 +69,22 @@ jobs:
         with:
           retries: 3
           script: |
+            const { issue: targetIssue, comment, action } = context.payload;
+            if (context.eventName !== 'issue_comment' || action !== 'created' ||
+                !targetIssue || targetIssue.pull_request || comment?.user?.type !== 'User' ||
+                !Number.isSafeInteger(comment.user.id)) {
+              return;
+            }
+            let owners;
+            try {
+              owners = new Set(JSON.parse(process.env.OWNER_USER_IDS));
+            } catch {
+              core.setFailed('The /assign command failed: invalid owner list.');
+              return;
+            }
+            if (!owners.has(comment.user.id)) {
+              return;
+            }
             const command = context.payload.comment.body
               .replace(/[\u200B\u200C\u200D\u2060\uFEFF]/g, '')
               .trim()
@@ -108,9 +126,6 @@ jobs:
                 (assignee) => assignee.login.toLowerCase() === target.toLowerCase(),
               );
             const isOwner = async (login) => {
-              const owners = new Set(
-                JSON.parse(process.env.OWNER_USER_IDS || '[]'),
-              );
               try {
                 const { data: user } = await github.rest.users.getByUsername({
                   username: login,
@@ -126,6 +141,9 @@ jobs:
 
             try {
               const { data: issue } = await github.rest.issues.get(issueParams);
+              if (issue.pull_request || issue.number !== issueParams.issue_number) {
+                return;
+              }
               if (issue.state !== 'open') {
                 await reply(`@${actor}, only open issues can be assigned.`);
                 return;
@@ -229,4 +247,480 @@ jobs:
               await reply(
                 `@${actor}, the \`/assign\` command failed unexpectedly. Please try again later.`,
               );
+            }
+
+  claim-issue:
+    name: Process a contributor claim
+    # Everything that the event payload can decide is checked here, so an
+    # ineligible comment starts no runner and never enters the queue. The label
+    # must match CLAIM_LABEL below.
+    if: >-
+      github.event.issue.pull_request == null &&
+      github.event.issue.state == 'open' &&
+      github.event.issue.assignees[0] == null &&
+      contains(github.event.issue.labels.*.name, 'help wanted') &&
+      github.event.comment.user.type == 'User' &&
+      !contains(
+        fromJSON('[10806,251849,274041,2776756,3313947,4726889,7088579,14789875,16274282,22004511,23314210,24819143,30090427,34829253,36074633,40065278,45785633,53310459,56215747,61797109,94267867]'),
+        github.event.comment.user.id
+      ) &&
+      startsWith(github.event.comment.body, '/assign')
+    # Claims run one at a time so that two of them cannot pass the checks
+    # together. The group differs from the maintainers' group above, so claims
+    # cannot delay maintainer commands.
+    concurrency:
+      group: wasmedge-claim-issue
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      issues: write
+      # Without this, the issue list silently leaves out pull requests and the
+      # check for another open pull request never matches.
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden the runner (Block unauthorized outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+
+      # .github/scripts/test_claim_issue.mjs extracts the script below by the
+      # literal step name and the "script: |" line; update that test when
+      # renaming either.
+      - name: Claim issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          OWNER_USER_IDS: '[10806,251849,274041,2776756,3313947,4726889,7088579,14789875,16274282,22004511,23314210,24819143,30090427,34829253,36074633,40065278,45785633,53310459,56215747,61797109,94267867]'
+          CLAIM_LABEL: 'help wanted'
+          # Days that a claim lasts without a linked pull request. '0' makes new
+          # claims permanent. A claim keeps the value it was made with.
+          CLAIM_DAYS: '7'
+        with:
+          retries: 3
+          script: |
+            const { owner, repo } = context.repo;
+            const { issue: targetIssue, comment, action } = context.payload;
+            const actor = comment?.user;
+            if (context.eventName !== 'issue_comment' || action !== 'created' ||
+                !targetIssue || targetIssue.pull_request || actor?.type !== 'User' ||
+                !Number.isSafeInteger(actor.id) || actor.id <= 0 || !actor.login ||
+                JSON.parse(process.env.OWNER_USER_IDS).includes(actor.id)) {
+              return;
+            }
+            const issueParams = { owner, repo, issue_number: targetIssue.number };
+            const days = Number(process.env.CLAIM_DAYS);
+            if (!/^\d+$/.test(process.env.CLAIM_DAYS) || !Number.isSafeInteger(days) || days > 3650) {
+              throw new Error('Invalid claim duration.');
+            }
+            const ignore = (reason) =>
+              core.info(`Ignored the claim by ${actor.login}: ${reason}.`);
+
+            const command = context.payload.comment.body.split('\n', 1)[0].trim();
+            const match = command.match(/^\/assign(?:\s+@([a-z\d-]+))?$/i);
+            if (!match) {
+              return ignore('not a claim command');
+            }
+            if (match[1] && match[1].toLowerCase() !== actor.login.toLowerCase()) {
+              return ignore('contributors can claim an issue only for themselves');
+            }
+
+            const available = async () => {
+              const { data: issue } = await github.rest.issues.get(issueParams);
+              return !issue.pull_request && issue.number === targetIssue.number &&
+                issue.state === 'open' && Array.isArray(issue.assignees) &&
+                issue.assignees.length === 0 &&
+                issue.labels.some((label) => label.name === process.env.CLAIM_LABEL);
+            };
+            if (!(await available())) {
+              return ignore('the issue is not available');
+            }
+
+            let pages = 20;
+            const readPage = ({ data, headers }) => {
+              if (--pages < 0 || !(Number(headers['x-ratelimit-remaining']) >= 50)) {
+                throw new Error('Claim API budget exhausted.');
+              }
+              return data;
+            };
+            const findOtherIssue = async () => {
+              const items = await github.paginate(github.rest.issues.listForRepo, {
+                owner,
+                repo,
+                assignee: actor.login,
+                state: 'open',
+                per_page: 100,
+              }, readPage);
+              return items.find(
+                (item) => !item.pull_request && item.number !== issueParams.issue_number,
+              );
+            };
+            const held = await findOtherIssue();
+            if (held) {
+              return ignore(`the contributor already holds #${held.number}`);
+            }
+
+            const timeline = await github.paginate(
+              github.rest.issues.listEventsForTimeline,
+              { ...issueParams, per_page: 100 },
+              readPage,
+            );
+            if (
+              timeline.some(
+                (event) => event.event === 'unassigned' && event.assignee?.id === actor.id,
+              )
+            ) {
+              return ignore('the contributor was unassigned from this issue before');
+            }
+            const repoPath = `/repos/${owner}/${repo}`.toLowerCase();
+            const linkedPullRequests = timeline
+              .filter((event) => event.event === 'cross-referenced')
+              .map((event) => event.source?.issue)
+              .filter(
+                (source) =>
+                  source?.pull_request &&
+                  source.state === 'open' &&
+                  source.repository_url.toLowerCase().endsWith(repoPath),
+              );
+            const otherPullRequest = linkedPullRequests.find(
+              (pull) => pull.user?.id !== actor.id,
+            );
+            if (otherPullRequest) {
+              return ignore(`#${otherPullRequest.number} already links this issue`);
+            }
+            // Contributors can have only one open pull request, so they could
+            // not open one for this issue while another is open.
+            const createdItems = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              creator: actor.login,
+              state: 'open',
+              per_page: 100,
+            }, readPage);
+            const unrelatedPullRequest = createdItems.find(
+              (item) =>
+                item.pull_request &&
+                !linkedPullRequests.some((pull) => pull.number === item.number),
+            );
+            if (unrelatedPullRequest) {
+              return ignore(
+                `the contributor has #${unrelatedPullRequest.number} open for something else`,
+              );
+            }
+
+            const { data: user } = await github.rest.users.getByUsername({ username: actor.login });
+            if (user.id !== actor.id || user.type !== 'User') {
+              return ignore('the account identity changed');
+            }
+            if (!(await available())) {
+              return ignore('the issue is no longer available');
+            }
+            const { data: assigned } = await github.rest.issues.addAssignees({
+              ...issueParams,
+              assignees: [actor.login],
+            });
+            const assignees = assigned.assignees ?? [];
+            if (!assignees.some((assignee) => assignee.id === actor.id)) {
+              core.warning(`GitHub did not allow ${actor.login} to be assigned.`);
+              return;
+            }
+            const lines = [`Assigned this issue to @${actor.login}.`];
+            if (days > 0) {
+              const deadline = new Date(Date.now() + days * 24 * 60 * 60 * 1000)
+                .toISOString()
+                .slice(0, 10);
+              lines.push(
+                `Please open a pull request that links this issue by ${deadline}, or the claim is released automatically. An open pull request keeps the claim. Use \`/unassign\` if you cannot continue.`,
+                // The "Release expired claims" step reads this marker.
+                `<!-- wasmedge-claim user=${actor.id} days=${days} -->`,
+              );
+            }
+            const undo = async () => {
+              const { data: current } = await github.rest.issues.get(issueParams);
+              if (current.pull_request || current.number !== targetIssue.number ||
+                  !current.assignees.some((user) => user.id === actor.id && user.login === actor.login)) {
+                throw new Error('Cannot confirm the assignee for rollback.');
+              }
+              const { data } = await github.rest.issues.removeAssignees({
+                ...issueParams, assignees: [actor.login],
+              });
+              if (data.assignees.some((user) => user.id === actor.id)) {
+                throw new Error('Failed to roll back the claim.');
+              }
+            };
+            try {
+              if (assignees.length === 1 && !(await findOtherIssue())) {
+                await github.rest.issues.createComment({
+                  ...issueParams,
+                  body: lines.join('\n\n'),
+                });
+                return;
+              }
+            } catch (error) {
+              await undo();
+              throw error;
+            }
+            await undo();
+            return ignore('a maintainer made another assignment at the same time');
+
+  unassign-issue:
+    name: Process /unassign command
+    # Only the users listed in docs/OWNER.md and the current assignees pass.
+    if: >-
+      github.event.issue.pull_request == null &&
+      startsWith(github.event.comment.body, '/unassign') &&
+      (
+        contains(
+          fromJSON('[10806,251849,274041,2776756,3313947,4726889,7088579,14789875,16274282,22004511,23314210,24819143,30090427,34829253,36074633,40065278,45785633,53310459,56215747,61797109,94267867]'),
+          github.event.comment.user.id
+        ) ||
+        contains(github.event.issue.assignees.*.id, github.event.comment.user.id)
+      )
+    concurrency:
+      group: wasmedge-unassign-issue-${{ github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden the runner (Block unauthorized outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+
+      # .github/scripts/test_claim_issue.mjs extracts the script below by the
+      # literal step name and the "script: |" line; update that test when
+      # renaming either.
+      - name: Unassign contributor
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          OWNER_USER_IDS: '[10806,251849,274041,2776756,3313947,4726889,7088579,14789875,16274282,22004511,23314210,24819143,30090427,34829253,36074633,40065278,45785633,53310459,56215747,61797109,94267867]'
+        with:
+          retries: 3
+          script: |
+            const { issue: targetIssue, comment, action } = context.payload;
+            const actor = comment?.user;
+            if (context.eventName !== 'issue_comment' || action !== 'created' ||
+                !targetIssue || targetIssue.pull_request || actor?.type !== 'User' ||
+                !Number.isSafeInteger(actor.id) || actor.id <= 0 || !actor.login) {
+              return;
+            }
+            const issueParams = { ...context.repo, issue_number: targetIssue.number };
+            const isOwner = JSON.parse(process.env.OWNER_USER_IDS).includes(actor.id);
+            // Only owners get an explanation; everyone else is ignored silently.
+            const refuse = async (reason) => {
+              core.info(`Ignored /unassign by ${actor.login}: ${reason}`);
+              if (isOwner) {
+                await github.rest.issues.createComment({
+                  ...issueParams,
+                  body: `@${actor.login}, ${reason}`,
+                });
+              }
+            };
+
+            const command = context.payload.comment.body.split('\n', 1)[0].trim();
+            if (!/^\/unassign(?![\w-])/i.test(command)) {
+              return;
+            }
+            const match = command.match(/^\/unassign(?:\s+@([a-z\d-]+))?$/i);
+            if (!match) {
+              return refuse('use `/unassign @username`, or `/unassign` to release your own issue.');
+            }
+            const target = match[1] ?? actor.login;
+            const isTarget = (user) => user.login.toLowerCase() === target.toLowerCase();
+            if (!isOwner && !isTarget(actor)) {
+              return refuse('contributors can release only their own issue.');
+            }
+
+            const { data: issue } = await github.rest.issues.get(issueParams);
+            if (issue.pull_request || issue.number !== targetIssue.number) {
+              return;
+            }
+            const assignee = (issue.assignees ?? []).find(isTarget);
+            if (!isOwner && assignee?.id !== actor.id) {
+              return;
+            }
+            if (!assignee) {
+              return refuse(`\`@${target}\` is not assigned to this issue.`);
+            }
+            const { data: updated } = await github.rest.issues.removeAssignees({
+              ...issueParams,
+              assignees: [assignee.login],
+            });
+            if ((updated.assignees ?? []).some(isTarget)) {
+              throw new Error(`GitHub did not unassign ${assignee.login}.`);
+            }
+            await github.rest.issues.createComment({
+              ...issueParams,
+              body: `Unassigned @${assignee.login} from this issue.`,
+            });
+
+  release-expired-claims:
+    name: Release expired claims
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    concurrency:
+      group: wasmedge-release-expired-claims
+      cancel-in-progress: false
+    permissions:
+      issues: write
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Harden the runner (Block unauthorized outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+
+      # Only claims announced by the "Claim issue" step expire. Assignments made
+      # by a maintainer, or before that step existed, have no marker comment and
+      # are never touched. .github/scripts/test_claim_issue.mjs extracts the
+      # script below by the literal step name and the "script: |" line; update
+      # that test when renaming either.
+      - name: Release expired claims
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          retries: 3
+          script: |
+            if (!['schedule', 'workflow_dispatch'].includes(context.eventName)) {
+              return;
+            }
+            const DAY = 24 * 60 * 60 * 1000;
+            const isBot = (user) => user?.id === 41898282 && user.type === 'Bot';
+            const { owner, repo } = context.repo;
+            const repoPath = `/repos/${owner}/${repo}`.toLowerCase();
+
+            const findExpiredClaim = (timeline, assignee) => {
+              const assignment = timeline.findLastIndex(
+                (event) =>
+                  ['assigned', 'unassigned'].includes(event.event) &&
+                  event.assignee?.id === assignee.id,
+              );
+              if (timeline[assignment]?.event !== 'assigned' ||
+                  !isBot(timeline[assignment].actor) || !Number.isSafeInteger(assignee.id)) {
+                return null;
+              }
+              const marker = new RegExp(`\\n\\n<!-- wasmedge-claim user=${assignee.id} days=([1-9]\\d{0,3}) -->$`);
+              const claim = timeline.findLast(
+                (event, index) =>
+                  index > assignment &&
+                  event.event === 'commented' &&
+                  isBot(event.user) &&
+                  event.created_at === event.updated_at &&
+                  Number.isSafeInteger(event.id) &&
+                  marker.test(event.body ?? ''),
+              );
+              if (!claim || !Number.isFinite(Date.parse(claim.created_at))) {
+                return null;
+              }
+              const references = timeline
+                .filter((event) => event.event === 'cross-referenced')
+                .map((event) => event.source?.issue);
+              let start = Date.parse(claim.created_at);
+              for (const source of references) {
+                if (!source) {
+                  return null;
+                }
+                if (!source.pull_request) {
+                  continue;
+                }
+                if (!source.repository_url || !Number.isSafeInteger(source.user?.id)) {
+                  return null;
+                }
+                if (source.user.id !== assignee.id ||
+                    !source.repository_url.toLowerCase().endsWith(repoPath)) {
+                  continue;
+                }
+                const closed = Date.parse(source.closed_at);
+                if (source.state !== 'closed' || !Number.isFinite(closed)) {
+                  return null;
+                }
+                start = Math.max(start, closed);
+              }
+              const days = Number(claim.body.match(marker)[1]);
+              return Date.now() >= start + days * DAY ? { id: claim.id, days, start } : null;
+            };
+
+            let pages = 500;
+            const readPage = ({ data, headers }) => {
+              if (--pages < 0 || !(Number(headers['x-ratelimit-remaining']) >= 100)) {
+                pages = 0;
+                throw new Error('Sweep API budget exhausted.');
+              }
+              return data;
+            };
+            const items = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              assignee: '*',
+              state: 'open',
+              per_page: 100,
+            }, readPage);
+            let failed = 0;
+            const issues = items.filter((item) => !item.pull_request);
+            const offset = Math.floor(Date.now() / DAY) % Math.max(1, issues.length);
+            for (let index = 0; index < issues.length; index++) {
+              const issue = issues[(offset + index) % issues.length];
+              const issueParams = { owner, repo, issue_number: issue.number };
+              try {
+                const readTimeline = () => {
+                  let timelinePages = 20;
+                  return github.paginate(
+                    github.rest.issues.listEventsForTimeline,
+                    { ...issueParams, per_page: 100 },
+                    (response) => {
+                      const data = readPage(response);
+                      if (--timelinePages < 0) {
+                        throw new Error('Timeline exceeds the page limit.');
+                      }
+                      return data;
+                    },
+                  );
+                };
+                const timeline = await readTimeline();
+                for (const assignee of issue.assignees) {
+                  const expired = findExpiredClaim(timeline, assignee);
+                  if (!expired) {
+                    continue;
+                  }
+                  const { data: live } = await github.rest.issues.get(issueParams);
+                  if (live.pull_request || live.number !== issue.number || live.state !== 'open' ||
+                      !live.assignees.some((user) => user.id === assignee.id && user.login === assignee.login)) {
+                    continue;
+                  }
+                  const current = findExpiredClaim(await readTimeline(), assignee);
+                  if (current?.id !== expired.id || current.start !== expired.start ||
+                      current.days !== expired.days) {
+                    continue;
+                  }
+                  const { data: updated } = await github.rest.issues.removeAssignees({
+                    ...issueParams,
+                    assignees: [assignee.login],
+                  });
+                  if (updated.assignees.some((user) => user.id === assignee.id)) {
+                    throw new Error(`GitHub did not unassign ${assignee.login}.`);
+                  }
+                  await github.rest.issues.createComment({
+                    ...issueParams,
+                    body: `Released the claim by @${assignee.login}: they had no open pull request linked to this issue for ${expired.days} days. A maintainer can assign it to them again.`,
+                  });
+                }
+              } catch (error) {
+                failed += 1;
+                core.error(`Failed to check issue #${issue.number}.`);
+                if (pages <= 0 || error.status === 429 || error.status === 403) {
+                  break;
+                }
+              }
+            }
+            if (failed > 0) {
+              core.setFailed(`Failed to process ${failed} issue(s).`);
             }

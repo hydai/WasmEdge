@@ -277,11 +277,26 @@ workflows are called by the entries below and are not listed here; see
 | Build WasmEdge on Nix | `build_for_nix.yml` | `push` (`master`), `pull_request` (`master`, `proposal/**`); paths: workflow, `flake.nix`, `flake.lock`, `include/`, `lib/`, `thirdparty/`, `tools/`, `cmake/`, `CMakeLists.txt` | `nix build` + `nix flake check` |
 | Pull Request Labeler | `labeler.yml` | `pull_request_target` (opened/synchronize/reopened/closed); no path filter | auto-labels by path; runs in base-repo context |
 | Cleanup PR caches | `cleanup-pr-caches.yml` | `pull_request_target` (closed); no path filter | deletes the closed PR's Actions caches to free the repository cache quota; runs in base-repo context |
-| Assign issue contributors | `assign-issue.yml` | `issue_comment` (created comments starting with `/assign` on issues) | lets maintainers, committers, and reviewers listed in `docs/OWNER.md` use `/assign @username`; allows one assignee per issue and one assigned open issue per contributor, except that the users listed in `docs/OWNER.md` may hold several open issues; comments from users outside the allowlist are ignored without a reply |
+| Assign issue contributors | `assign-issue.yml` | `issue_comment` (created comments starting with `/assign` or `/unassign` on issues), daily `schedule`, `workflow_dispatch` | lets maintainers, committers, and reviewers listed in `docs/OWNER.md` use `/assign @username`; allows one assignee per issue and one assigned open issue per contributor, except that the users listed in `docs/OWNER.md` may hold several open issues; other contributors can use `/assign` to claim an unassigned `help wanted` issue for themselves, unless they already hold an open issue, have another open pull request, were unassigned from it before, or another contributor's open pull request links it; ineligible claims are ignored without a reply; an assignee can release their own issue with `/unassign`, and the users listed in `docs/OWNER.md` can release anyone's with `/unassign @username`; the daily run releases claims that have had no open linked pull request for 7 days (`CLAIM_DAYS`) and never touches assignments made by a maintainer |
 | Flag unlabeled issues | `flag-unlabeled-issues.yml` | `issues` (opened) | comments with the issue template requirements and closes new issues that have no label, regardless of the author |
 | Issue workflow checks | `issue-workflow-checks.yml` | `push` (`master`), `pull_request` (both with paths: the `assign-issue.yml` and `flag-unlabeled-issues.yml` workflows, their scripts and tests, and this workflow), `workflow_dispatch` | runs the issue automation tests with `node --test` and lints those workflows with `actionlint` |
 | release | `release.yml` | `workflow_dispatch`, `push` tags `X.Y.Z*` | creates release, tarball, release builds |
 | Submit WasmEdge MSI package to the Windows Package Manager Community Repository | `winget-submit.yml` | `workflow_dispatch`, `release` (released) | submits the MSI to the Windows Package Manager |
+
+### Issue assignment safeguards
+
+The assignment jobs run inline scripts without checking out contributor code.
+Keep the workflow tests in the separate read-only `issue-workflow-checks.yml` job.
+The expiry job requires both a GitHub Actions bot assignment and an unedited
+claim announcement from that bot. If either record is missing or the linked
+pull request status is uncertain, review the assignment manually.
+
+Claim checks allow 20 pages of results in total. The daily sweep allows 500
+pages across issues and at most 20 pages per timeline read. The sweep rotates
+its starting issue daily. Pagination stops when the reported API quota drops
+below 50 requests for claims or 100 for the sweep. After a quota failure,
+wait for the quota to reset before dispatching the sweep again. Review
+oversized timelines manually rather than relying on partial results.
 
 ## Interpreting failures
 

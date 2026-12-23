@@ -140,6 +140,7 @@ async function runScenario({
   targetUserId = 4242,
   targetLookupError,
   ownerUserIds = OWNER_USER_IDS,
+  actor = { login: 'hydai', id: 2776756, type: 'User' },
 }) {
   const comments = [];
   const commentCalls = [];
@@ -202,13 +203,15 @@ async function runScenario({
     },
   };
   const context = {
+    eventName: 'issue_comment',
     repo: { owner: 'WasmEdge', repo: 'WasmEdge' },
     payload: {
+      action: 'created',
       comment: {
         id: 12345,
         body,
         created_at: '2026-07-31T00:00:00Z',
-        user: { login: 'hydai' },
+        user: actor,
       },
       issue: structuredClone(payloadIssue),
     },
@@ -246,8 +249,8 @@ async function runScenario({
   };
 }
 
-test('declares the assign job as the only job in the workflow', () => {
-  assert.deepEqual(jobNames, ['assign-issue']);
+test('declares only the known jobs in the workflow', () => {
+  assert.deepEqual(jobNames, ['assign-issue', 'claim-issue', 'unassign-issue', 'release-expired-claims']);
 });
 
 test('bounds runtime and blocks unauthorized egress', () => {
@@ -286,6 +289,12 @@ test('shares one owner allowlist between the job gate and the assign script', ()
     assignJobCondition.includes(`fromJSON('${OWNER_USER_IDS}')`),
     'a job-level "if" cannot read the env context, so the gate repeats the OWNER_USER_IDS list and both copies must stay identical',
   );
+});
+
+test('keeps every copy of the owner allowlist in the workflow identical', () => {
+  const copies = workflow.match(/\[\d+(?:,\d+)+\]/g);
+  assert.equal(copies.length, 6);
+  assert.deepEqual([...new Set(copies)], [OWNER_USER_IDS]);
 });
 
 test('ignores a comment that only mentions /assign mid-text', async () => {
@@ -536,6 +545,19 @@ test('reports an unexpected owner lookup failure', async () => {
   ]);
 });
 
+test('checks the owner ID and issue type inside the assignment script', async () => {
+  for (const options of [
+    { actor: { login: 'hydai', id: 101, type: 'User' } },
+    { payloadIssue: { ...makeIssue(), pull_request: {} } },
+    { issue: { ...makeIssue(), pull_request: {} } },
+  ]) {
+    const result = await runScenario(options);
+    assert.equal(result.workflowError, undefined);
+    assert.equal(result.added, 0);
+    assert.deepEqual(result.comments, []);
+  }
+});
+
 test('reports a malformed owner allowlist without assigning', async () => {
   const result = await runScenario({ ownerUserIds: 'not-json' });
 
@@ -543,9 +565,7 @@ test('reports a malformed owner allowlist without assigning', async () => {
   assert.deepEqual(result.targetLookups, []);
   assert.deepEqual(result.conflictScanParams, []);
   assert.equal(result.added, 0);
-  assert.deepEqual(result.comments, [
-    '@hydai, the `/assign` command failed unexpectedly. Please try again later.',
-  ]);
+  assert.deepEqual(result.comments, []);
   assert.equal(result.failures.length, 1);
   assert.match(result.failures[0], /^The \/assign command failed: /);
 });

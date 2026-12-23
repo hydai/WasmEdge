@@ -5,6 +5,7 @@ on:
     branches:
       - master
     paths:
+      - '.github/scripts/test_claim_issue.mjs'
       - '.github/scripts/test_assign_issue.mjs'
       - '.github/scripts/test_flag_unlabeled_issues.mjs'
       - '.github/workflows/assign-issue.yml'
@@ -12,6 +13,7 @@ on:
       - '.github/workflows/issue-workflow-checks.yml'
   pull_request:
     paths:
+      - '.github/scripts/test_claim_issue.mjs'
       - '.github/scripts/test_assign_issue.mjs'
       - '.github/scripts/test_flag_unlabeled_issues.mjs'
       - '.github/workflows/assign-issue.yml'
@@ -43,9 +45,12 @@ jobs:
             release-assets.githubusercontent.com:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Test issue workflows
         run: |
           node --test \
+            .github/scripts/test_claim_issue.mjs \
             .github/scripts/test_assign_issue.mjs \
             .github/scripts/test_flag_unlabeled_issues.mjs
       - name: Lint issue workflows
